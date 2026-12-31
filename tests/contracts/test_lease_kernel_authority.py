@@ -1,11 +1,13 @@
 """Lease wait instances, delegated execution and runner authority."""
 
 from dataclasses import replace
+import json
 import os
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _lease_state
 from boxes.worktree_occ._state import State, file_lock
+from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.runner_contract import (
     AttemptIdentity, PoolBinding, StopConfirmation, TurnResult, runner_authority_for,
 )
@@ -193,10 +195,22 @@ class DelegatedLeaseExam(LeaseKernelBase):
         _lease_state.pool_lost(state, "pool", parent.lease_id)
         for branch in ("delivery", self.branch):
             self.assertEqual(self.engine.open_leases(self.repo, branch)[0].state, "UNKNOWN")
-        self.check_error("OPEN_CHILD_LEASES", self.engine.escalate_delegation, self.repo, branch=self.branch)
+        delegation, = self.engine.list_delegations(self.repo, "delivery")
+        with self.assertRaises(BbxError) as raised:
+            self.engine.escalate_delegation(self.repo, branch=self.branch)
+        self.assertEqual(raised.exception.code, "OPEN_CHILD_LEASES")
         blocked = self.engine.abort_delegation(self.repo, branch=self.branch)
-        self.assertFalse(blocked["ok"])
-        self.assertEqual(blocked["open_child_leases"][0]["state"], "UNKNOWN")
+        for action, payload in (("escalate", raised.exception.to_payload()), ("abort", blocked)):
+            for profile in ("cli", "mcp"):
+                with self.subTest(action=action, profile=profile):
+                    receipt = json.loads(encode_cli_receipt(payload, profile, command="delegate"))
+                    self.assertIs(receipt["ok"], False)
+                    self.assertEqual(receipt["code"], "OPEN_CHILD_LEASES")
+                    for key in ("delegation_id", "parent_instance_id", "child_instance_id",
+                                "parent_branch", "child_branch", "generation", "state"):
+                        self.assertEqual(receipt[key], getattr(delegation, key), key)
+                    child, = receipt["open_child_leases"]
+                    self.assertEqual((child["lease_id"], child["state"]), (ticket.lease_id, "UNKNOWN"))
         self.check_error("OPEN_LEASES", self.engine.merge_branch, self.repo, self.branch, self.base)
         with patch.object(State, "policy_lock", side_effect=AssertionError("status took a lock")):
             rows = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
