@@ -1,0 +1,304 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "cases": [
+    {
+      "args": {
+        "allow": [
+          "src/a"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          },
+          {
+            "slice_id": "two",
+            "scope": {
+              "allowed": [
+                "src/other"
+              ]
+            }
+          }
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Slice write scopes conflict at src/other.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.branch_protect"
+      }
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/a"
+              ]
+            }
+          },
+          {
+            "slice_id": "two",
+            "scope": {
+              "allowed": [
+                "docs/**"
+              ]
+            }
+          }
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/a"
+                ]
+              }
+            }
+          },
+          {
+            "slice_id": "two",
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/a"
+                ]
+              }
+            }
+          }
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Tool paths or arguments cannot be verified.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          },
+          {
+            "slice_id": "two",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          }
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Slice write scopes conflict at src/a.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.branch_protect"
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          ".git/config"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Slice targets a protected path.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.branch_protect"
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          "src/**",
+          "other/file"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          "../bad"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Invalid or unverifiable slice scope.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.branch_protect"
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          "docs/**"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          "src/a",
+          "src/b"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "args": {
+        "allow": [
+          "docs/**",
+          "docs/a"
+        ],
+        "repo": "/example",
+        "branch": "feat/job",
+        "request_id": "a",
+        "verify_cmd": "true"
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    }
+  ]
+}
