@@ -193,7 +193,7 @@ func (t *Turn) QueueWait(ms float64) { t.mu.Lock(); defer t.mu.Unlock(); t.usage
 func (t *Turn) UsageSnapshot() (time.Time, Message) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.usage.Started, t.usage.Snapshot(false)
+	return t.usage.LastUpdated, t.usage.Snapshot(false)
 }
 
 func (t *Turn) Binding() runner.PoolBinding {

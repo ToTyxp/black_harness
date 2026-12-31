@@ -55,9 +55,13 @@ func TestTurnState(t *testing.T) {
 		t.Fatal("state not published")
 	}
 	tr.QueueWait(45)
-	started, usage := tr.UsageSnapshot()
-	if started.IsZero() || usage["queue_wait_ms"] != float64(45) {
-		t.Fatalf("usage %v %v", started, usage)
+	updated, usage := tr.UsageSnapshot()
+	if !updated.IsZero() || usage["queue_wait_ms"] != float64(45) {
+		t.Fatalf("unmeasured usage %v %v", updated, usage)
+	}
+	tr.usage.LastUpdated = tr.usage.Started.Add(1)
+	if updated, _ := tr.UsageSnapshot(); updated != tr.usage.LastUpdated {
+		t.Fatal("not reporting last measured usage")
 	}
 	tr.MarkSettled()
 	tr.MarkSettled()
