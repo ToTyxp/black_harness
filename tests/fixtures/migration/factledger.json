@@ -1,0 +1,13 @@
+{
+  "package": "boxes/fact_ledger",
+  "suite": "cli-and-protocol",
+  "source": [
+    "boxes/fact_ledger/storage.py",
+    "boxes/fact_ledger/_index.py",
+    "boxes/fact_ledger/ledger.py",
+    "boxes/fact_ledger/__init__.py"
+  ],
+  "fixture": "tests/fixtures/factledger.json",
+  "contract": "TestFactLedgerContract",
+  "integration": "tests/integration/factledger_test.go"
+}

@@ -1,0 +1,249 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0
+        }
+      ],
+      "receipts": [
+        0,
+        1
+      ],
+      "stats": {
+        "total_events": 2,
+        "anomaly_count": 0,
+        "recent_anomalies": [],
+        "avg_tok_per_sec": null,
+        "cache_hit_rate": null
+      },
+      "references": {
+        "branch": false,
+        "ordinary": false,
+        "reserve": false,
+        "merge_sess_Team_A_ABCDEF123456": false,
+        "merge_sess_Team_A_abcdef123456": false
+      }
+    },
+    {
+      "events": [
+        {
+          "component": "codex_runner",
+          "action": "turn_preflight",
+          "exit_code": 0,
+          "preflight_event_id": "branch",
+          "idempotency_key": "reserve",
+          "correlation_id": "attempt"
+        },
+        {
+          "component": "codex_runner",
+          "action": "turn_complete",
+          "exit_code": 0,
+          "preflight_event_id": "branch",
+          "idempotency_key": "done",
+          "correlation_id": "attempt"
+        },
+        {
+          "component": "codex_runner",
+          "action": "turn_preflight",
+          "exit_code": 0,
+          "preflight_event_id": "branch",
+          "idempotency_key": "reserve",
+          "correlation_id": "attempt"
+        }
+      ],
+      "receipts": [
+        0,
+        1,
+        0
+      ],
+      "stats": {
+        "total_events": 2,
+        "anomaly_count": 0,
+        "recent_anomalies": [],
+        "avg_tok_per_sec": null,
+        "cache_hit_rate": null
+      },
+      "references": {
+        "branch": true,
+        "ordinary": false,
+        "reserve": false,
+        "merge_sess_Team_A_ABCDEF123456": false,
+        "merge_sess_Team_A_abcdef123456": false
+      }
+    },
+    {
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "preflight_event_id": "merge_sess_Team_A_ABCDEF123456"
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "idempotency_key": "merge_sess_Team_A_abcdef123456"
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "idempotency_key": "merge_sess_team_a_abcdef123456"
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "preflight_event_id": "merge_sess_team_a_abcdef123456"
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "idempotency_key": "ordinary"
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "preflight_event_id": "ordinary"
+        }
+      ],
+      "receipts": [
+        0,
+        0,
+        2,
+        2,
+        4,
+        5
+      ],
+      "stats": {
+        "total_events": 4,
+        "anomaly_count": 0,
+        "recent_anomalies": [],
+        "avg_tok_per_sec": null,
+        "cache_hit_rate": null
+      },
+      "references": {
+        "branch": false,
+        "ordinary": true,
+        "reserve": false,
+        "merge_sess_Team_A_ABCDEF123456": true,
+        "merge_sess_Team_A_abcdef123456": true
+      }
+    },
+    {
+      "events": [
+        {
+          "component": "bbx_cli",
+          "action": "delegate_abort",
+          "exit_code": 1,
+          "is_anomaly": true,
+          "idempotency_key": "hidden:abort",
+          "raw_diag": "private"
+        },
+        {
+          "component": "codex_runner",
+          "action": "turn_failed",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "anomaly_type": "TURN_EXEC_ERROR",
+          "metrics": {
+            "cache_hit_rate": 0.75,
+            "tok_per_sec": 14.5
+          }
+        },
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "metrics": {
+            "cache_hit_rate": 2,
+            "tok_per_sec": 10
+          }
+        }
+      ],
+      "receipts": [
+        0,
+        1,
+        2
+      ],
+      "stats": {
+        "total_events": 3,
+        "anomaly_count": 2,
+        "recent_anomalies": [
+          {
+            "event_id": 1,
+            "repo_hash": "unknown",
+            "component": "codex_runner",
+            "action": "turn_failed",
+            "exit_code": 2,
+            "duration_ms": 0,
+            "anomaly_type": "TURN_EXEC_ERROR",
+            "metrics": {
+              "tok_per_sec": 14.5,
+              "cache_hit_rate": 0.75
+            }
+          },
+          {
+            "event_id": 0,
+            "repo_hash": "unknown",
+            "component": "bbx_cli",
+            "action": "delegate_abort",
+            "exit_code": 1,
+            "duration_ms": 0,
+            "anomaly_type": "TOOL_EXEC_ERROR"
+          }
+        ],
+        "avg_tok_per_sec": 12.25,
+        "cache_hit_rate": 0.75
+      },
+      "references": {
+        "branch": false,
+        "ordinary": false,
+        "reserve": false,
+        "merge_sess_Team_A_ABCDEF123456": false,
+        "merge_sess_Team_A_abcdef123456": false
+      }
+    },
+    {
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "probe",
+          "exit_code": 0,
+          "idempotency_key": " "
+        }
+      ],
+      "error": "LEDGER_WRITE_FAILED"
+    },
+    {
+      "events": [],
+      "receipts": [],
+      "stats": {
+        "total_events": 0,
+        "anomaly_count": 0,
+        "recent_anomalies": [],
+        "avg_tok_per_sec": null,
+        "cache_hit_rate": null
+      },
+      "references": {
+        "branch": false,
+        "ordinary": false,
+        "reserve": false,
+        "merge_sess_Team_A_ABCDEF123456": false,
+        "merge_sess_Team_A_abcdef123456": false
+      }
+    }
+  ]
+}
