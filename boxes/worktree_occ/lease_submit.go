@@ -3,6 +3,7 @@ package worktree_occ
 import (
 	"maps"
 	"strings"
+	"unicode"
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
@@ -17,8 +18,13 @@ func leaseOptional[T any](v *T) any {
 	return *v
 }
 
+// The reference's str.strip also recognizes the four ASCII separators.
+func blankLeaseID(value string) bool {
+	return strings.TrimFunc(value, func(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }) == ""
+}
+
 func submitFingerprint(target string, options worktree.SubmitOptions) (string, error) {
-	if strings.TrimSpace(options.RequestID) == "" {
+	if blankLeaseID(options.RequestID) {
 		return "", vocab.NewError("lease", "BAD_REQUEST_ID", "")
 	}
 	for _, row := range options.Slices {

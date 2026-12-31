@@ -137,3 +137,17 @@ func TestOCCJobEvents(t *testing.T) {
 		t.Fatal("missing release error")
 	}
 }
+
+func TestOCCBlankLeaseIdentifiers(t *testing.T) {
+	e := &WorktreeOccEngine{}
+	for r := rune(0x1c); r <= 0x1f; r++ {
+		id := " \t" + string(r) + "\u3000"
+		_, err := e.RunJob("", id, 1)
+		leaseCode(t, err, "LEASE_MISMATCH")
+		_, err = submitFingerprint("refs/heads/feat/test", worktree.SubmitOptions{RequestID: id})
+		leaseCode(t, err, "BAD_REQUEST_ID")
+		if blankLeaseID(id + "X") {
+			t.Errorf("nonempty ID rejected at %U", r)
+		}
+	}
+}

@@ -3,7 +3,6 @@ package worktree_occ
 import (
 	"errors"
 	"os"
-	"strings"
 	"time"
 
 	"bbx-go/contracts/ports/runner"
@@ -110,7 +109,7 @@ func (j campJob) execute(dispatch func(RoundRequest) (map[string]any, error), ev
 }
 
 func (e *WorktreeOccEngine) RunJob(repo, id string, generation int) (map[string]any, error) {
-	if strings.TrimSpace(id) == "" || generation < 1 {
+	if blankLeaseID(id) || generation < 1 {
 		return nil, vocab.NewError("lease", "LEASE_MISMATCH", "")
 	}
 	repo, s, err := e.repository(repo)
