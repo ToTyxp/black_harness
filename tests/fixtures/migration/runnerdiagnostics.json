@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/diagnostics",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/_diagnostics.py"
+  ],
+  "fixture": "tests/fixtures/runnerdiagnostics.json",
+  "contract": "TestRunnerDiagnostics",
+  "integration": "tests/integration/runnerdiagnostics_test.go"
+}
