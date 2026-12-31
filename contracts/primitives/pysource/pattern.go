@@ -73,7 +73,10 @@ func (c captures) pattern(tokens []token, depth int, followed bool) *SyntaxError
 	if i := atDepth(tokens, depth, "("); i > 0 && i+1 < len(tokens) {
 		return c.sequence(tokens[i+1:len(tokens)-1], depth+1, first.line)
 	}
-	if len(tokens) == 1 && identifier(first.text) {
+	if len(tokens) == 1 && !literalPattern(first.text) {
+		if !identifier(first.text) {
+			return invalid(first.line, "invalid syntax")
+		}
 		if followed {
 			reason := "wildcard"
 			if first.text != "_" {
@@ -86,6 +89,12 @@ func (c captures) pattern(tokens []token, depth int, followed bool) *SyntaxError
 		}
 	}
 	return nil
+}
+
+// A single-token pattern can be a literal, wildcard or capture. Operators
+// have meaning only as part of a larger pattern.
+func literalPattern(text string) bool {
+	return number(text) || text == "'" || text == "True" || text == "False" || text == "None"
 }
 
 func invalidPatternAlias(alias []token) *SyntaxError {

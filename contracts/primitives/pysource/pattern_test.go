@@ -34,6 +34,8 @@ func TestPatternDiagnostics(t *testing.T) {
 		{"if condition", false, 2, "invalid syntax"},
 		{"[*]", false, 2, "invalid syntax"},
 		{"name |", false, 2, "invalid syntax"},
+		{"!", false, 2, "invalid syntax"},
+		{"!", true, 2, "invalid syntax"},
 	} {
 		source := "match value:\n    case " + tc.pattern + ": pass\n"
 		if tc.followed {
