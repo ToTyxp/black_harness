@@ -49,6 +49,13 @@ func (mode literalMode) escapeWidth(tail []rune) (int, string) {
 	if mode.raw {
 		return 1, ""
 	}
+	_, n, reason := mode.escapeValue(tail)
+	return n, reason
+}
+
+// Shared by literal validation and the byte source codecs. A literal needs
+// only the width and diagnostic, while a codec also emits the decoded rune.
+func (mode literalMode) escapeValue(tail []rune) (rune, int, string) {
 	// Byte strings accept hex escapes but leave Unicode escapes as text.
 	var digits int
 	switch {
@@ -61,26 +68,29 @@ func (mode literalMode) escapeWidth(tail []rune) (int, string) {
 	case !mode.binary && tail[0] == 'N':
 		return mode.namedEscape(tail)
 	default:
-		return 1, ""
+		return tail[0], 1, ""
 	}
 	n := 1
 	for n <= digits && n < len(tail) && strings.ContainsRune("0123456789abcdefABCDEF", tail[n]) {
 		n++
 	}
 	if n <= digits {
-		return n, fmt.Sprintf(`truncated \%c%s escape`, tail[0], strings.Repeat("X", digits))
+		return 0, n, fmt.Sprintf(`truncated \%c%s escape`, tail[0], strings.Repeat("X", digits))
 	}
 	value, _ := strconv.ParseUint(string(tail[1:n]), 16, 32)
 	if value > utf8.MaxRune {
-		return n, "illegal Unicode character"
+		if mode.raw {
+			return 0, n, `\Uxxxxxxxx out of range`
+		}
+		return 0, n, "illegal Unicode character"
 	}
-	return n, ""
+	return rune(value), n, ""
 }
 
-func (mode literalMode) namedEscape(tail []rune) (int, string) {
+func (mode literalMode) namedEscape(tail []rune) (rune, int, string) {
 	const malformed = `malformed \N character escape`
 	if len(tail) < 2 || tail[1] != '{' {
-		return 1, malformed
+		return 0, 1, malformed
 	}
 	// The braces belong to this named character, even in an f-string.
 	escaped := false
@@ -94,12 +104,13 @@ func (mode literalMode) namedEscape(tail []rune) (int, string) {
 		end++
 	}
 	if end == len(tail) || end == 2 || tail[end] != '}' {
-		return end, malformed
+		return 0, end, malformed
 	}
-	if !validUnicodeName(string(tail[2:end])) {
-		return end + 1, "unknown Unicode character name"
+	value, ok := lookupUnicodeName(string(tail[2:end]))
+	if !ok {
+		return 0, end + 1, "unknown Unicode character name"
 	}
-	return end + 1, ""
+	return value, end + 1, ""
 }
 
 func (mode literalMode) closes(tail []rune) bool {

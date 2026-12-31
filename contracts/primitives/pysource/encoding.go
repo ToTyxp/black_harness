@@ -95,6 +95,8 @@ func decodeSourceText(raw []byte) (string, *SyntaxError) {
 		switch name {
 		case "utf-7":
 			return decodeUTF7(compilerBytes(raw))
+		case "unicode-escape", "raw-unicode-escape":
+			return decodeEscapeSource(compilerBytes(raw), name == "raw-unicode-escape")
 		case "utf-8", "utf-8-sig":
 			if err := utf8AliasError(raw); err != nil {
 				return "", err
