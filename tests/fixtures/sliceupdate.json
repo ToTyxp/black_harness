@@ -1,0 +1,69 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "update-spec",
+      "result": {
+        "spec_version": 2
+      },
+      "receipt": {
+        "ok": true,
+        "spec_version": 2
+      },
+      "exit": 0,
+      "request": {
+        "patch": {
+          "intent": "refresh",
+          "verify_cmd": "go test ./..."
+        }
+      }
+    },
+    {
+      "command": "update-spec",
+      "result": {
+        "ok": false,
+        "reason": "held"
+      },
+      "receipt": {
+        "ok": false,
+        "reason": "held"
+      },
+      "exit": 0,
+      "request": {
+        "patch": {
+          "intent": "refresh",
+          "verify_cmd": "go test ./..."
+        }
+      }
+    },
+    {
+      "command": "recast",
+      "result": {
+        "spec_version": 2
+      },
+      "receipt": {
+        "ok": true,
+        "spec_version": 2
+      },
+      "exit": 0,
+      "request": {
+        "reason": "reset"
+      }
+    },
+    {
+      "command": "recast",
+      "result": {
+        "ok": false,
+        "reason": "held"
+      },
+      "receipt": {
+        "ok": false,
+        "reason": "held"
+      },
+      "exit": 0,
+      "request": {
+        "reason": "reset"
+      }
+    }
+  ]
+}

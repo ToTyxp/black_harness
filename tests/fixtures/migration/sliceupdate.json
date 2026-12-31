@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cli",
+  "suite": "cli-and-protocol",
+  "source": [
+    "assembly/bbx_cli.py"
+  ],
+  "fixture": "tests/fixtures/sliceupdate.json",
+  "contract": "TestSliceUpdateContract",
+  "integration": "tests/integration/sliceupdate_test.go"
+}
