@@ -1,0 +1,351 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.validate_bbx_paths",
+  "cases": [
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "create",
+                "path": "src/new",
+                "new": ""
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "rename",
+                "path": "src/new",
+                "from_path": "other/old"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": "Inline edit is outside the slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "slice_id": "one",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "rename",
+                "path": "out/new",
+                "from_path": "src/old"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": "Inline edit is outside the slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ],
+              "protected": [
+                "src/[ß].txt"
+              ]
+            },
+            "edits": [
+              {
+                "op": "rename",
+                "path": "src/new",
+                "from_path": "src/ẞ.txt"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": "Inline edit targets a protected path."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "delete",
+                "path": "src/batch"
+              }
+            ]
+          }
+        ],
+        "protect": [
+          "src/batch"
+        ]
+      },
+      "expected": "Inline edit targets a protected path."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              },
+              "edits": [
+                {
+                  "op": "replace",
+                  "path": "src/name",
+                  "new": "X"
+                }
+              ]
+            },
+            "slice_id": "one",
+            "read_pins": [
+              "api"
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              },
+              "edits": [
+                {
+                  "op": "create",
+                  "path": "src/new",
+                  "new": "x"
+                }
+              ]
+            },
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "spec": "invalid"
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          false
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": []
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "edits": []
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "unknown",
+                "path": "src/path"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": null
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "edits": [
+              {
+                "op": "delete",
+                "path": "src/.git/config"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "patch": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ]
+          },
+          "edits": [
+            {
+              "op": "delete",
+              "path": "src/path"
+            }
+          ]
+        }
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "args": {
+        "patch": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": []
+          },
+          "edits": [
+            {
+              "op": "delete",
+              "path": "src/path"
+            }
+          ]
+        }
+      },
+      "expected": null
+    },
+    {
+      "args": {
+        "patch": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": [
+              "src/**"
+            ]
+          },
+          "edits": [
+            {
+              "op": "delete",
+              "path": "src/path"
+            }
+          ]
+        }
+      },
+      "expected": "Inline edit targets a protected path."
+    },
+    {
+      "args": {
+        "patch": {
+          "verify_cmd": "check"
+        }
+      },
+      "expected": null
+    },
+    {
+      "args": {
+        "allow": [
+          "src/**"
+        ]
+      },
+      "expected": null
+    }
+  ]
+}
