@@ -113,6 +113,7 @@
       "patterns": [
         "tests/contracts/test_cleanroom_fences*.py",
         "tests/contracts/test_architecture_docs.py",
+        "tests/contracts/test_doc_governance.py",
         "tests/contracts/test_test_*.py"
       ]
     },
