@@ -26,11 +26,12 @@ func invalid(line int, msg string) *SyntaxError {
 }
 
 type token struct {
-	text         string
-	name         string // Normalized identity, distinct from the exact spelling of keywords.
-	line, depth  int
-	decisions    int
-	bytesLiteral bool
+	text            string
+	name            string // Normalized identity, distinct from the exact spelling of keywords.
+	line, depth     int
+	decisions       int
+	bytesLiteral    bool
+	templateLiteral bool
 }
 
 type statement struct {
@@ -46,6 +47,43 @@ func nameStart(r rune) bool {
 
 func namePart(r rune) bool {
 	return unicodecanon.IsIdentifierContinue(r)
+}
+
+// Byte literals may encode arbitrary bytes through escapes, but all literal
+// source characters (also in raw and triple-quoted strings) must be ASCII.
+func asciiByteLiteral(chars []rune) bool {
+	for _, r := range chars {
+		if r >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// CPython locates an incompatible concatenation at the last literal of
+// the group, including triples and adjacent literals on following lines.
+func checkLiteralGroups(tokens []token) *SyntaxError {
+	for i := 0; i < len(tokens); {
+		first := tokens[i]
+		i++
+		if first.text != "'" {
+			continue
+		}
+		var problem string
+		for i < len(tokens) && tokens[i].text == "'" {
+			next := tokens[i]
+			i++
+			if first.templateLiteral != next.templateLiteral {
+				problem = "cannot mix t-string literals with string or bytes literals"
+			} else if first.bytesLiteral != next.bytesLiteral && problem == "" {
+				problem = "cannot mix bytes and nonbytes literals"
+			}
+		}
+		if problem != "" {
+			return invalid(tokens[i-1].line, problem)
+		}
+	}
+	return nil
 }
 
 func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError) {
@@ -178,11 +216,15 @@ func scan(source string) ([]statement, *SyntaxError) {
 				case "f", "fr", "rf", "t", "tr", "rt":
 					current.tokens = current.tokens[:n-1]
 					formatted = true
+					t.templateLiteral = strings.Contains(prefix, "t")
 				}
 			}
 			n, end, cc, err := quoted(chars[start:], line, formatted)
 			if err != nil {
 				return nil, err
+			}
+			if t.bytesLiteral && !asciiByteLiteral(chars[start:start+n]) {
+				return nil, invalid(line, "bytes can only contain ASCII literal characters")
 			}
 			line, i = end, start+n
 			t.decisions = cc
@@ -239,6 +281,11 @@ func scan(source string) ([]statement, *SyntaxError) {
 	}
 	if len(current.tokens) > 0 {
 		lines = append(lines, current)
+	}
+	for _, stmt := range lines {
+		if err := checkLiteralGroups(stmt.tokens); err != nil {
+			return nil, err
+		}
 	}
 	return lines, nil
 }

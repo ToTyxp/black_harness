@@ -3592,6 +3592,97 @@
       "valid": true,
       "cc": 1,
       "function": "build"
+    },
+    {
+      "path": "src/strings_bytes_ascii.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"payload\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_bytes_utf8.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"你好\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_upper.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return B\"é\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_raw.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return rb\"é\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_escape_ascii.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"\\xff\\0\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_bytes_unicode_literal.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"\\u123\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_bytes_rawhex.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return br\"\\x0z\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_bytes_join.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"hi\" b\"ok\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_bytes_mix.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"hi\" \"ok\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_mix_reverse.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"ok\" b\"hi\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_fstring.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x}\" b\"end\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_multiline.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"\"\"data\n世界\"\"\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

@@ -48,9 +48,14 @@ func replacement(chars []rune, line int) (int, int, *SyntaxError) {
 			if end < 0 {
 				end = i
 			}
-			text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(string(chars[:end])), "="))
+			// Keep leading newlines so nested literal diagnostics retain their
+			// physical offset from the opening brace.
+			text := strings.TrimSuffix(strings.TrimRight(string(chars[:end]), " \r\n\t\f"), "=")
 			parts, err := scan("(" + text + ")")
-			if text == "" || err != nil || len(parts) != 1 || expression(parts[0].tokens) != nil {
+			if err != nil {
+				return 0, 0, invalid(line+err.Line-1, err.Message)
+			}
+			if strings.TrimSpace(text) == "" || len(parts) != 1 || expression(parts[0].tokens) != nil {
 				return 0, 0, invalid(line, "invalid replacement expression")
 			}
 			return i + 1, cc + expressionCC(parts[0].tokens), nil
