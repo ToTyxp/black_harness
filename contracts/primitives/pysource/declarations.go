@@ -110,7 +110,7 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 		p.preludeStarted = true
 		return nil
 	}
-	if first.text == "'" && !p.preludeStarted && !p.pastImports {
+	if first.text == "'" && !first.bytesLiteral && !p.preludeStarted && !p.pastImports {
 		p.preludeStarted = true
 	} else {
 		p.pastImports = true

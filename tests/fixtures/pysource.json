@@ -2219,6 +2219,1086 @@
       "valid": true,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "tupleassignment0.py",
+      "source": "x, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment1.py",
+      "source": "x,=values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment2.py",
+      "source": "x, y, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment3.py",
+      "source": "def f(rows):\n    row, = rows\n    return row if row else 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "tupleassignment4.py",
+      "source": "def f(rows):\n    row,=rows\n    def nested(): nonlocal row\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tupleassignment5.py",
+      "source": "target.value, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment6.py",
+      "source": "target[0], = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment7.py",
+      "source": "(left, right), = pairs\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment8.py",
+      "source": "item, *tail, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment9.py",
+      "source": "first = second, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment10.py",
+      "source": "call(x, = 1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment11.py",
+      "source": "call(x,=1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment12.py",
+      "source": "call(, = 1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment13.py",
+      "source": "1, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment14.py",
+      "source": "None,=values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment15.py",
+      "source": "x,, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment16.py",
+      "source": "x, =\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tupleassignment17.py",
+      "source": "x = = 2\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck18.py",
+      "source": "1, x, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck19.py",
+      "source": "x + y, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck20.py",
+      "source": "f(), = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck21.py",
+      "source": "x, *y, *z, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck22.py",
+      "source": "(1), = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck23.py",
+      "source": "x[0], y.attr, = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck24.py",
+      "source": "(a,(b,c)), = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck25.py",
+      "source": "a, = b, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck26.py",
+      "source": "a,=b,=values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck27.py",
+      "source": "*items, = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck28.py",
+      "source": "*items, *more, = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck29.py",
+      "source": "call(x, = 1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck31.py",
+      "source": "a, None, = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck32.py",
+      "source": "(f()).x, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck33.py",
+      "source": ", x, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck34.py",
+      "source": "[a, b], = pairs\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck35.py",
+      "source": "obj.name, = (1,)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck36.py",
+      "source": "f(a,=b)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck37.py",
+      "source": "t, *head, *tail,=data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck38.py",
+      "source": "x,*tail, = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck39.py",
+      "source": "(x, y[0]), = pairs\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck40.py",
+      "source": "def f(a):\n    x, = a\n    return x or 1\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck41.py",
+      "source": "def f():\n    1, x, = seq\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck42.py",
+      "source": "def f():\n    x += 1\n    return x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck43.py",
+      "source": "factory()[k], = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck44.py",
+      "source": "receiver.make(1).attr, = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck45.py",
+      "source": "(a + b).target, = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck46.py",
+      "source": "a + b[1], = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck47.py",
+      "source": "x, (1, y), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck48.py",
+      "source": "x, (f(),), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck49.py",
+      "source": "[x,*y], *z, = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck50.py",
+      "source": "x, (*y, *z), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck51.py",
+      "source": "x, [*y, *z], = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck52.py",
+      "source": "x, [y, *z], = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck53.py",
+      "source": "x[0, 1], = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck54.py",
+      "source": "(x, y[0]), (z, *tail), = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck55.py",
+      "source": "x, (*y), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck56.py",
+      "source": "x, *f(), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck57.py",
+      "source": "[x,,y], = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck58.py",
+      "source": "first = f(), = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck59.py",
+      "source": "a, = b, + c, = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck60.py",
+      "source": "f(a=1,)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck62.py",
+      "source": "def f():\n    a, *tail, *second, = data\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck63.py",
+      "source": "def f():\n    a, f(), = seq\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck64.py",
+      "source": "[] = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck65.py",
+      "source": "() = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck66.py",
+      "source": "def f():\n    a, *[b, c], = seq\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck67.py",
+      "source": "def f():\n    a, *[b, *c], = seq\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck68.py",
+      "source": "def f():\n    result = lambda a, b=0: (a, b)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck69.py",
+      "source": "x, y = pair\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck70.py",
+      "source": "def f():\n    x, y = pair\n    def g(): nonlocal x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck71.py",
+      "source": "x, y = (a,b)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck72.py",
+      "source": "def f():\n    (x,*y),*z = seq\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "tuplecheck73.py",
+      "source": "x[1:2], a.b.c, = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck74.py",
+      "source": "x, *, = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck75.py",
+      "source": "x, (), = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck76.py",
+      "source": "a, *b, *c = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck77.py",
+      "source": "a, values[0].method(), = seq\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck79.py",
+      "source": "x[1:2], (obj.make()).attr, = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck80.py",
+      "source": "obj., = xs\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck81.py",
+      "source": "obj[], = xs\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck82.py",
+      "source": "obj[1:3], = xs\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck83.py",
+      "source": "(x,), = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck84.py",
+      "source": "a(),obj.x, = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver0.py",
+      "source": "obj().x, = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver1.py",
+      "source": "a,b=rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver2.py",
+      "source": "a.b, c.d=e\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver3.py",
+      "source": "a[b,c],*d = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver4.py",
+      "source": "a[(b,c)],x.y = p\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver5.py",
+      "source": "a[1:10:2],*z=rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver6.py",
+      "source": "a, (b,*c), [d,e] = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver7.py",
+      "source": "[*[a,b], c] = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver8.py",
+      "source": "*x,=values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver9.py",
+      "source": "(a,*b), = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver10.py",
+      "source": "(*a,), = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver11.py",
+      "source": "a, *b, c = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver12.py",
+      "source": "obj.f(x=1).y, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver13.py",
+      "source": "[a,b][0], c = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver14.py",
+      "source": "(x+y)[0], = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver15.py",
+      "source": "(lambda: a)().x, = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver16.py",
+      "source": "f'a'.k,b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver17.py",
+      "source": "r'a'.k,b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver18.py",
+      "source": "b'a'.k,b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver19.py",
+      "source": "... .k,x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver20.py",
+      "source": "((a)), = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver21.py",
+      "source": "x, y = a, b = seq\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver22.py",
+      "source": "call(x=1, y=(a,b),)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver23.py",
+      "source": "call(a,b,=1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver25.py",
+      "source": "f(a=)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver26.py",
+      "source": "x, g(1), y = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver27.py",
+      "source": "a[0], *x, *y = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver28.py",
+      "source": "[a,,b], c = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver30.py",
+      "source": "(1, t) = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver31.py",
+      "source": "def f(rows):\n    x, y = rows\n    def nested(): nonlocal x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "literalreceiver32.py",
+      "source": "x, = lambda a,b=1:(a,b)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver33.py",
+      "source": "x = y, = lambda a, b=1:(a,b)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver34.py",
+      "source": "[a,b] = [c,d] = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver35.py",
+      "source": "[(obj.a, obj.b)], child = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver36.py",
+      "source": "obj()[0], *tail = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver37.py",
+      "source": "[x,*(y,z)] = rows\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver38.py",
+      "source": "(x+1).field, [a,b] = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver39.py",
+      "source": "a, (b, c[1:3]), *d = data\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver40.py",
+      "source": "r'a', b = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver41.py",
+      "source": "b'a', b = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver42.py",
+      "source": "..., x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver43.py",
+      "source": "r'a'[0],x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver44.py",
+      "source": "b'a'[0],x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver45.py",
+      "source": "...[0],x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver46.py",
+      "source": "R'a'.k, b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver47.py",
+      "source": "B'a'.k, b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver48.py",
+      "source": "rb'a'.k, x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver49.py",
+      "source": "Br'a'[0],x = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver50.py",
+      "source": "u'a'.k, b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver51.py",
+      "source": "'a'.k, b = values\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver52.py",
+      "source": "'a', x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver53.py",
+      "source": "b'a'(),x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver54.py",
+      "source": "r'a'(),x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver55.py",
+      "source": "...(),x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver56.py",
+      "source": "f'a',x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver57.py",
+      "source": "r 'a'.k, x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver58.py",
+      "source": "b 'a'.k, x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver59.py",
+      "source": "q'a'.k,x = values\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver60.py",
+      "source": "def f():\n    b'word', a = values\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver61.py",
+      "source": "def f():\n    ... .data, b = values\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "literalreceiver62.py",
+      "source": "def f():\n    r'a'.k,b = values\n    def g(): nonlocal b\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "literalreceiver63.py",
+      "source": "def f():\n    b'a'.k,c = values\n    def g(): nonlocal b\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "literalreceiver64.py",
+      "source": "b'not a docstring'\nfrom __future__ import annotations\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver65.py",
+      "source": "r'docstring'\nfrom __future__ import annotations\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

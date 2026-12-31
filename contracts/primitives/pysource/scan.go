@@ -26,10 +26,11 @@ func invalid(line int, msg string) *SyntaxError {
 }
 
 type token struct {
-	text        string
-	name        string // Normalized identity, distinct from the exact spelling of keywords.
-	line, depth int
-	decisions   int
+	text         string
+	name         string // Normalized identity, distinct from the exact spelling of keywords.
+	line, depth  int
+	decisions    int
+	bytesLiteral bool
 }
 
 type statement struct {
@@ -168,7 +169,12 @@ func scan(source string) ([]statement, *SyntaxError) {
 		case c == '\'' || c == '"':
 			formatted := false
 			if n := len(current.tokens); n > 0 && namePart(chars[start-1]) {
-				switch strings.ToLower(current.tokens[n-1].text) {
+				// Only an adjacent literal prefix is part of the same atom.
+				prefix := strings.ToLower(current.tokens[n-1].text)
+				switch prefix {
+				case "r", "u", "b", "rb", "br":
+					current.tokens = current.tokens[:n-1]
+					t.bytesLiteral = strings.Contains(prefix, "b")
 				case "f", "fr", "rf", "t", "tr", "rt":
 					current.tokens = current.tokens[:n-1]
 					formatted = true
@@ -218,7 +224,7 @@ func scan(source string) ([]statement, *SyntaxError) {
 				if i < len(chars) && chars[i] == '=' {
 					i++
 				}
-			} else if i < len(chars) && (chars[i] == '=' || c == '-' && chars[i] == '>') {
+			} else if i < len(chars) && (chars[i] == '=' && strings.ContainsRune("=+-*/%@&|^<>!:", c) || c == '-' && chars[i] == '>') {
 				i++
 			}
 			t.text = string(chars[start:i])

@@ -514,6 +514,9 @@ func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 	if last.text == "," && (first.text == "from" || first.text == "import") {
 		return invalid(last.line, "trailing comma requires parenthesized import")
 	}
+	if err := checkUnpacking(stmt, compile); err != nil {
+		return err
+	}
 	return expression(stmt)
 }
 
@@ -551,7 +554,7 @@ func expression(stmt []token) *SyntaxError {
 		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
 			return invalid(t.line, "unexpected identifier")
 		}
-		if t.text == "=" && invalidTarget(i, prev.text) {
+		if t.text == "=" && invalidTarget(i, prev.text, t.depth) {
 			return invalid(t.line, "invalid assignment")
 		}
 	}
@@ -568,8 +571,8 @@ func brokenAttribute(previous, next string) bool {
 
 // A literal at the start cannot be an assignment target. After a colon it
 // can be part of the annotation, e.g. a field declared as str | None.
-func invalidTarget(index int, prev string) bool {
-	return prev == "=" || prev == "(" || prev == "," ||
+func invalidTarget(index int, prev string, depth int) bool {
+	return prev == "=" || prev == "(" || prev == "," && depth != 0 ||
 		index == 1 && (number(prev) || prev == "'" || prev == "False" || prev == "True" || prev == "None")
 }
 
