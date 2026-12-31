@@ -1,0 +1,8 @@
+{
+  "package":"assembly/container",
+  "suite":"assembly-occ-delivery",
+  "source":["assembly/container.py"],
+  "fixture":"tests/fixtures/runtime.json",
+  "contract":"TestRuntimeCleanupContract",
+  "integration":"tests/integration/runtime_test.go"
+}

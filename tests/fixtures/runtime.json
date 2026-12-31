@@ -1,0 +1,71 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "NoneType",
+      "diag": ""
+    },
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "RuntimeError",
+      "diag": "merge cleanup failed: RuntimeError"
+    },
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "PermissionError",
+      "diag": "merge cleanup failed: PermissionError"
+    },
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "FileNotFoundError",
+      "diag": "merge cleanup failed: FileNotFoundError"
+    },
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "OSError",
+      "diag": "merge cleanup failed: OSError"
+    },
+    {
+      "instance": "instance",
+      "cleanup": {
+        "apply": true,
+        "instance_ids": [
+          "instance"
+        ]
+      },
+      "kind": "BbxError",
+      "diag": "merge cleanup failed: BbxError"
+    }
+  ]
+}
