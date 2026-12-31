@@ -561,7 +561,7 @@ func expression(stmt []token) *SyntaxError {
 	if conditions != 0 {
 		return invalid(last.line, "incomplete conditional expression")
 	}
-	return nil
+	return nestedElements(stmt)
 }
 
 func brokenAttribute(previous, next string) bool {

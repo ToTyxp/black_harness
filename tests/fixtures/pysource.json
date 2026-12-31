@@ -3339,6 +3339,107 @@
       "valid": true,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "nestedexpression04.py",
+      "source": "def build():\n    return outer(one,, two)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression05.py",
+      "source": "def build():\n    return outer(one, inner(,two))\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression06.py",
+      "source": "def build():\n    return outer(inner(1, key=), enabled=True)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression14.py",
+      "source": "def build():\n    return outer(1 +, nested(2))\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression15.py",
+      "source": "def build():\n    return [1 +, 2]\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression16.py",
+      "source": "def build():\n    return [x,,y]\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression24.py",
+      "source": "def build():\n    return values[::2], values[1:], values[:limit]\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression32.py",
+      "source": "def build():\n    return {'x': value + }\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression35.py",
+      "source": "def build():\n    return {1, 2, 3}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression100.py",
+      "source": "def build():\n    return outer(a +\n , b)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression101.py",
+      "source": "def build():\n    return outer(a + # note\n , b)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression102.py",
+      "source": "def build():\n    return [1 -\n , two]\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression103.py",
+      "source": "def build():\n    return outer(first\n + 1, second)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
     }
   ],
   "oracle": [
