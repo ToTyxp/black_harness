@@ -11,6 +11,7 @@ import (
 )
 
 func TestProtectedProfilesContract(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	data, err := os.ReadFile("../../tests/fixtures/guard_profiles.json")
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +31,19 @@ func TestProtectedProfilesContract(t *testing.T) {
 		if err != nil || !p.Host || !p.ProtectSliceWorktrees || p.RequireDirectBBX != tc.Direct || !slices.Equal(slices.Sorted(maps.Keys(p.Roots)), tc.Roots) || !slices.Equal(slices.Sorted(maps.Keys(p.ReadonlyRoots)), tc.Readonly) {
 			t.Fatalf("%s profile %+v %v", tc.Role, p, err)
 		}
+		t.Run(tc.Role+"/environment", func(t *testing.T) {
+			extra := additionalCodexRoots(t)
+			want := slices.Clone(tc.Roots)
+			if tc.Role != "coordinator" {
+				want = append(want, extra...)
+				slices.Sort(want)
+			}
+			got, err := ProtectedPathsForHost("/example", tc.Role)
+			if err != nil || !got.Host || !got.ProtectSliceWorktrees || got.RequireDirectBBX != tc.Direct ||
+				!slices.Equal(slices.Sorted(maps.Keys(got.Roots)), want) || !slices.Equal(slices.Sorted(maps.Keys(got.ReadonlyRoots)), tc.Readonly) {
+				t.Fatalf("%s profile with additional roots %+v, want %q, %v", tc.Role, got, want, err)
+			}
+		})
 	}
 	if _, err := ProtectedPathsForHost("/example", "unknown"); err == nil || err.Error() != "Invalid host role" {
 		t.Fatal(err)

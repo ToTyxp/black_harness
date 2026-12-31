@@ -9,11 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"bbx-go/contracts/policies/guardpolicy"
 	"bbx-go/contracts/primitives/runtimeenv"
 	"bbx-go/vocab"
 )
 
 func TestWorkerRootsContract(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	data, err := os.ReadFile("../../tests/fixtures/guard_workerroots.json")
 	if err != nil {
 		t.Fatal(err)
@@ -33,11 +35,36 @@ func TestWorkerRootsContract(t *testing.T) {
 		if err != nil || !slices.Equal(slices.Sorted(maps.Keys(denied)), tc.Denied) {
 			t.Fatalf("denied %v, want %v, %v", denied, tc.Denied, err)
 		}
+		if tc.CodexHome != "" {
+			t.Run("environment", func(t *testing.T) {
+				t.Setenv("CODEX_HOME", tc.CodexHome)
+				roots, err := workerDeniedPaths(tc.Config, tc.Home, "", "", "", "")
+				if err != nil || !slices.Equal(slices.Sorted(maps.Keys(roots)), tc.Denied) {
+					t.Fatalf("environment roots %v, want %v, %v", roots, tc.Denied, err)
+				}
+			})
+		}
 		readonly, err := WorkerReadonlyPaths(tc.Home)
 		if err != nil || !slices.Equal(slices.Sorted(maps.Keys(readonly)), tc.Readonly) {
 			t.Fatalf("readonly %v %v", readonly, err)
 		}
 	}
+}
+
+// The frozen fixtures describe default roots. An additional Codex home
+// protects the policy's entries there without removing the defaults.
+func additionalCodexRoots(t *testing.T) []string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", dir)
+	var roots []string
+	for _, entry := range guardpolicy.GetGuardPolicy().Paths.CodexHomeSensitiveEntries {
+		roots = append(roots, filepath.Join(dir, entry))
+	}
+	return roots
 }
 
 func TestApprovalPolicy(t *testing.T) {

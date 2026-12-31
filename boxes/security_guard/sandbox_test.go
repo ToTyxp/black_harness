@@ -2,9 +2,11 @@ package securityguard
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +28,7 @@ func turnFixture(t *testing.T) string {
 }
 
 func TestTurnSandboxContract(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	home := turnFixture(t)
 	data, err := os.ReadFile("../../tests/fixtures/guard_sandbox.json")
 	if err != nil {
@@ -41,6 +44,20 @@ func TestTurnSandboxContract(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s got %+v, %v; want %+v", want.ProfileName, got, err, want)
 		}
+		t.Run(want.ProfileName+"/environment", func(t *testing.T) {
+			extra := additionalCodexRoots(t)
+			overridden := want
+			overridden.DeniedRoots = slices.Concat(want.DeniedRoots, extra)
+			overridden.Filesystem = maps.Clone(want.Filesystem)
+			for _, path := range extra {
+				overridden.Filesystem[path] = "none"
+			}
+			slices.Sort(overridden.DeniedRoots)
+			got, err := ResolveTurnSandbox(req)
+			if err != nil || !reflect.DeepEqual(got, overridden) {
+				t.Fatalf("%s environment policy %+v, %v; want %+v", want.ProfileName, got, err, overridden)
+			}
+		})
 	}
 }
 
