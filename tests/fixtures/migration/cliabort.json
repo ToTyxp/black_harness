@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cli",
+  "suite": "assembly-occ-delivery",
+  "source": [
+    "assembly/bbx_cli.py"
+  ],
+  "fixture": "tests/fixtures/cliabort.json",
+  "contract": "TestAbortContract",
+  "integration": "tests/integration/cliabort_test.go"
+}
