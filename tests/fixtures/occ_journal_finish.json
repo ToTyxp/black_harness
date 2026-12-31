@@ -1,0 +1,31 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "finish_included_merges",
+  "precondition": "No matching run or snapshot. The pending receipt has cleanup=false.",
+  "receipt": {
+    "dest_ref": "refs/heads/main",
+    "instance_id": "i",
+    "main_after": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "run_ids": [
+      "run_1",
+      "run_2"
+    ],
+    "slice_dispositions": {},
+    "target_ref": "refs/heads/feat/topic",
+    "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "cases": [
+    {
+      "skip": true,
+      "recovered": []
+    },
+    {
+      "skip": false,
+      "recovered": [
+        "run_1",
+        "run_2"
+      ]
+    }
+  ]
+}
