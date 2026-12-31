@@ -1,0 +1,206 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ACTIVE",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": {
+        "branch": "branch",
+        "generation": 1,
+        "lease_id": "L",
+        "run_id": "run",
+        "slice_id": "one",
+        "state": "UNKNOWN"
+      },
+      "open": [
+        "UNKNOWN"
+      ]
+    },
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "SUBMITTED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": {
+        "branch": "branch",
+        "generation": 1,
+        "lease_id": "L",
+        "run_id": "run",
+        "slice_id": "one",
+        "state": "SUBMITTED"
+      },
+      "open": [
+        "SUBMITTED"
+      ]
+    },
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "UNKNOWN",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": {
+        "branch": "branch",
+        "generation": 1,
+        "lease_id": "L",
+        "run_id": "run",
+        "slice_id": "one",
+        "state": "UNKNOWN"
+      },
+      "open": [
+        "UNKNOWN"
+      ]
+    },
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ESCALATED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": null,
+      "open": []
+    },
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ABSORBED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": null,
+      "open": []
+    },
+    {
+      "run": {
+        "run_id": "run",
+        "target_ref": "refs/heads/branch",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "branch",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ABORTED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": null,
+              "attempt_id": "A"
+            }
+          }
+        }
+      },
+      "warning": null,
+      "stored": null,
+      "open": []
+    }
+  ]
+}
