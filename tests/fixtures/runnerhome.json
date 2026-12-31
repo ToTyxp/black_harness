@@ -26,6 +26,10 @@
     {"name":"project-duplicate","input":"model=\"first\"\nprojects.\"/Users/demo/repo\".trust_level=\"trusted\"\n[projects.\"/Users/demo/repo\"]\nflag=true\n","model":null,"effort":null,"rendered":""},
     {"name":"nul-in-comment","input":"model=\"chosen\"\n#\u0000x\n","model":null,"effort":null,"rendered":""},
     {"name":"tab-in-comment","input":"model=\"chosen\"\n#hello\tworld\n","model":"chosen","effort":null,"rendered":"model = \"chosen\"\n"},
-    {"name":"del-in-comment","input":"model=\"chosen\" #\n","model":null,"effort":null,"rendered":""}
+    {"name":"del-in-comment","input":"model=\"chosen\" #\n","model":null,"effort":null,"rendered":""},
+    {"name":"big-positive","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=9223372036854775808\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775808\n"},
+    {"name":"big-negative","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=-9223372036854775809\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = -9223372036854775809\n"},
+    {"name":"big-hex","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=0x8000_0000_0000_0000\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775808\n"},
+    {"name":"unrounded","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=9223372036854775809\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775809\n"}
   ]
 }

@@ -2,7 +2,9 @@ package home
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -171,8 +173,8 @@ func scalar(s string) any {
 		return math.Inf(1)
 	}
 	if numeric.MatchString(s) || integerBase.MatchString(s) {
-		if n, err := strconv.ParseInt(s, 0, 64); err == nil {
-			return n
+		if n, ok := new(big.Int).SetString(s, 0); ok {
+			return json.Number(n.String())
 		}
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
 			return f
