@@ -128,6 +128,12 @@ func sourceAlias(name string) string {
 		return "utf-16-be"
 	case "unicodelittleunmarked", "utf-16le":
 		return "utf-16-le"
+	case "u32", "utf32":
+		return "utf-32"
+	case "utf-32be":
+		return "utf-32-be"
+	case "utf-32le":
+		return "utf-32-le"
 	case "037", "csibm037", "ebcdic-cp-ca", "ebcdic-cp-nl", "ebcdic-cp-us", "ebcdic-cp-wt", "ibm037", "ibm039":
 		return "cp037"
 	case "1026", "csibm1026", "ibm1026":

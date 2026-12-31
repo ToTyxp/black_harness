@@ -86,16 +86,17 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		var table []rune
 		switch name {
 		case "utf-8", "utf-8-sig":
-			if !utf8.Valid(raw) {
-				return "", invalid(0, "invalid UTF-8 source")
+			if err := utf8AliasError(raw); err != nil {
+				return "", err
 			}
 			return text, nil
-		case "utf-16":
-			return decodeWide(raw, binary.NativeEndian)
-		case "utf-16-le":
-			return decodeWide(raw, binary.LittleEndian)
-		case "utf-16-be":
-			return decodeWide(raw, binary.BigEndian)
+		case "utf-16", "utf-16-le", "utf-16-be":
+			return decodeWide(compilerBytes(raw), codecOrder(name))
+		case "utf-32", "utf-32-le", "utf-32-be":
+			// A coding declaration supplies at least four bytes. Without
+			// NUL, even the first unit exceeds U+10FFFF in either order.
+			codec := "utf-32" + orderSuffix(codecOrder(name))
+			return "", codecDecodeError(codec, raw, 0, 4, "code point not in range(0x110000)")
 		case "ascii":
 			if pos := strings.IndexFunc(text, func(r rune) bool { return r > 127 }); pos >= 0 {
 				return "", codecDecodeError(name, raw, pos, 1, "ordinal not in range(128)")
@@ -135,26 +136,46 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 	return text, nil
 }
 
+func codecOrder(name string) binary.ByteOrder {
+	if strings.HasSuffix(name, "-be") {
+		return binary.BigEndian
+	}
+	if strings.HasSuffix(name, "-le") {
+		return binary.LittleEndian
+	}
+	return binary.NativeEndian
+}
+
+func orderSuffix(order binary.ByteOrder) string {
+	if order.Uint16([]byte{0, 1}) == 1 {
+		return "-be"
+	}
+	return "-le"
+}
+
 // An ASCII coding declaration can request a UTF-16 decoder even though
 // ordinary UTF-16 source files contain forbidden NUL bytes. Distinguish a
 // failed decode from a successfully decoded but ill-formed first statement.
 func decodeWide(raw []byte, order binary.ByteOrder) (string, *SyntaxError) {
-	if len(raw)%2 != 0 {
-		return "", invalid(0, "truncated UTF-16 source")
-	}
+	codec := "utf-16" + orderSuffix(order)
 	var decoded strings.Builder
-	for len(raw) > 0 {
-		r := rune(order.Uint16(raw))
-		raw = raw[2:]
+	for i := 0; i < len(raw); i += 2 {
+		if len(raw)-i < 2 {
+			return "", codecDecodeError(codec, raw, i, 1, "truncated data")
+		}
+		r := rune(order.Uint16(raw[i:]))
 		if utf16.IsSurrogate(r) {
-			if len(raw) == 0 {
-				return "", invalid(0, "truncated UTF-16 pair")
+			if r >= 0xdc00 {
+				return "", codecDecodeError(codec, raw, i, 2, "illegal encoding")
 			}
-			r = utf16.DecodeRune(r, rune(order.Uint16(raw)))
+			if len(raw)-i < 4 {
+				return "", codecDecodeError(codec, raw, i, len(raw)-i, "unexpected end of data")
+			}
+			r = utf16.DecodeRune(r, rune(order.Uint16(raw[i+2:])))
 			if r == utf8.RuneError {
-				return "", invalid(0, "invalid UTF-16 pair")
+				return "", codecDecodeError(codec, raw, i, 2, "illegal UTF-16 surrogate")
 			}
-			raw = raw[2:]
+			i += 2
 		}
 		decoded.WriteRune(r)
 	}

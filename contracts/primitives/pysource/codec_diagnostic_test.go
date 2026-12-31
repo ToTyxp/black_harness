@@ -35,3 +35,21 @@ func TestChineseCodecDiagnostics(t *testing.T) {
 	checkSourceDiagnostic(t, "# coding: gb18030\n# \xff0", 0, "'gb18030' codec can't decode bytes in position 20-22: incomplete multibyte sequence")
 	checkSourceDiagnostic(t, "# coding: gb18030\n# \x810\x80", 0, "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence")
 }
+
+func TestUTFCodecDiagnostics(t *testing.T) {
+	checkSourceDiagnostic(t, "# coding: cp65001\n# \x80", 0, "'utf-8' codec can't decode byte 0x80 in position 20: invalid start byte")
+	checkSourceDiagnostic(t, "# coding: utf8\n# \xed\xa0", 0, "'utf-8' codec can't decode byte 0xed in position 17: invalid continuation byte")
+	checkSourceDiagnostic(t, "# coding: utf8\n# \xf0\x91\x82", 0, "'utf-8' codec can't decode bytes in position 17-19: invalid continuation byte")
+	checkSourceDiagnostic(t, "# coding: utf8\n# \xef\xbf\xbd\xff", 0, "'utf-8' codec can't decode byte 0xff in position 20: invalid start byte")
+	if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/name.py": []byte("# coding: utf8\n# \xef\xbf\xbd")}); err != nil {
+		t.Errorf("encoded replacement character: %v", err)
+	}
+	checkSourceDiagnostic(t, "# coding: utf-16-le\r\n# \x81\xd8", 0, "'utf-16-le' codec can't decode bytes in position 22-24: unexpected end of data")
+	checkSourceDiagnostic(t, "# coding: utf-16-be\n# \xd8\x81\x81\x81", 0, "'utf-16-be' codec can't decode bytes in position 22-23: illegal UTF-16 surrogate")
+	checkSourceDiagnostic(t, "# coding: utf-16-be\n# \xdc\x81", 0, "'utf-16-be' codec can't decode bytes in position 22-23: illegal encoding")
+	checkSourceDiagnostic(t, "# coding: utf-16-le\n# \x81\xd8\x81\xdc\n", 0, "'utf-16-le' codec can't decode byte 0x0a in position 26: truncated data")
+	for _, name := range []string{"utf-32", "u32", "utf32", "utf-32le"} {
+		checkSourceDiagnostic(t, "# coding: "+name+"\npass\n", 0, "'utf-32-le' codec can't decode bytes in position 0-3: code point not in range(0x110000)")
+	}
+	checkSourceDiagnostic(t, "# coding: utf.32be\npass\n", 0, "'utf-32-be' codec can't decode bytes in position 0-3: code point not in range(0x110000)")
+}
