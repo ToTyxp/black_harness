@@ -1,0 +1,4 @@
+{
+  "package":"assembly/release","suite":"assembly-release-smoke","source":["assembly/build_release.py"],
+  "fixture":"tests/fixtures/release.json","contract":"TestReleaseContract","integration":"tests/integration/release_test.go"
+}

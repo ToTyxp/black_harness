@@ -1,0 +1,11 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"assembly.build_release.BUNDLES + RUNTIME_PLUGIN_JSON + RUNTIME_HOOKS_JSON, contracts.cli.cli_contract",
+  "cases":[{
+    "bundles":["bbx-runtime","bbx-conductor"],
+    "version":"10.0.0",
+    "hookTimeout":10,
+    "hostTimeout":6560,
+    "tools":["bbx_branch","bbx_delegate","bbx_submit","bbx_wait","bbx_abort","bbx_review","bbx_exec","bbx_consult","bbx_merge_main","bbx_merge_branch","bbx_status","bbx_run","bbx_land_batch","bbx_update_spec","bbx_reverify"]
+  }]
+}
