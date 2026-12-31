@@ -4,7 +4,7 @@ import { QueryError, agyDetailId, count, detailId, goalSummary, identifier, loca
   positiveCount, shortText } from './projection.mjs';
 import { JsonlTailCursor, decode, inspect, names, read, roots, systemPath } from './vault.mjs';
 import { createTraceCaches, detailBuffer, embedded, fact, invalid, list, object, stamp,
-  unavailable } from './trace_common.mjs';
+  tokens, unavailable } from './trace_common.mjs';
 
 async function directoryNames(path, cache) {
   let stat;
@@ -80,17 +80,6 @@ function newIndex() {
   return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0,
     usage: Object.create(null), pendingUsage: {}, startedMs: null, childResponses: Object.create(null),
     roots: Object.create(null), responses: Object.create(null), baseline: null };
-}
-
-function tokens(data) {
-  const result = {};
-  for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens']) {
-    if (count(data?.[key]) != null) result[key] = data[key];
-  }
-  if (data && !Object.hasOwn(data, 'cached_input_tokens') && count(data.cache_read_tokens) != null) {
-    result.cached_input_tokens = data.cache_read_tokens;
-  }
-  return result;
 }
 
 function usageTokens(p) {
