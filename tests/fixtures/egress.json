@@ -1,0 +1,150 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "op": "cli",
+      "input": {
+        "branches": [],
+        "metrics": 42,
+        "ok": true,
+        "proxy_ok": false
+      },
+      "profile": "cli",
+      "command": "status",
+      "frame": "{\"branches\":[],\"metrics\":42,\"ok\":true,\"proxy_ok\":false}\n"
+    },
+    {
+      "op": "cli",
+      "input": {
+        "branches": [],
+        "metrics": 42,
+        "ok": true,
+        "proxy_ok": false
+      },
+      "profile": "mcp",
+      "command": "status",
+      "frame": "{\"branches\":[],\"ok\":true,\"proxy_ok\":false}\n"
+    },
+    {
+      "op": "cli",
+      "input": {
+        "exit_code": -9,
+        "gate_result": {
+          "exit_code": -9,
+          "reason": "failed"
+        },
+        "ok": false,
+        "reason": "REVIEW_GATE_FAILED"
+      },
+      "profile": "mcp",
+      "command": "review",
+      "exit": 247,
+      "frame": "{\"ok\":false,\"reason\":\"REVIEW_GATE_FAILED\",\"gate_result\":{\"exit_code\":-9,\"reason\":\"failed\"},\"exit_code\":247}\n"
+    },
+    {
+      "op": "cli",
+      "input": {
+        "code": "INVALID_ARGUMENTS",
+        "error": "参数错误",
+        "internal": 1,
+        "ok": false
+      },
+      "profile": "mcp",
+      "command": "error",
+      "exit": 7,
+      "frame": "{\"ok\":false,\"code\":\"INVALID_ARGUMENTS\",\"error\":\"参数错误\",\"exit_code\":7}\n"
+    },
+    {
+      "op": "cli",
+      "input": {
+        "ok": true,
+        "out": "result.txt",
+        "raw_text": "正文"
+      },
+      "profile": "mcp",
+      "command": "exec",
+      "frame": "{\"out\":\"result.txt\",\"ok\":true}\n"
+    },
+    {
+      "op": "error",
+      "input": {
+        "exit_code": 7,
+        "internal": 1,
+        "ok": false,
+        "request_id": "req"
+      },
+      "frame": "{\"ok\":false,\"exit_code\":7,\"request_id\":\"req\"}\n"
+    },
+    {
+      "op": "mcp",
+      "input": {
+        "error": {
+          "code": -32600,
+          "message": "参数错误\n🎫"
+        },
+        "id": 1,
+        "jsonrpc": "2.0"
+      },
+      "frame": "{\"error\": {\"code\": -32600, \"message\": \"\\u53c2\\u6570\\u9519\\u8bef\\n\\ud83c\\udfab\"}, \"id\": 1, \"jsonrpc\": \"2.0\"}\n"
+    },
+    {
+      "op": "mcp",
+      "input": [
+        {
+          "id": 1,
+          "jsonrpc": "2.0",
+          "result": "答"
+        },
+        {
+          "id": 2,
+          "jsonrpc": "2.0",
+          "result": "复"
+        }
+      ],
+      "frame": "[{\"id\": 1, \"jsonrpc\": \"2.0\", \"result\": \"\\u7b54\"}, {\"id\": 2, \"jsonrpc\": \"2.0\", \"result\": \"\\u590d\"}]\n"
+    },
+    {
+      "op": "hook",
+      "input": {
+        "hook": "参数错误\n🎫"
+      },
+      "frame": "{\"hook\": \"参数错误\\n🎫\"}\n"
+    },
+    {
+      "op": "hook",
+      "input": {
+        "hook": "参数错误\n🎫"
+      },
+      "ascii": true,
+      "frame": "{\"hook\": \"\\u53c2\\u6570\\u9519\\u8bef\\n\\ud83c\\udfab\"}\n"
+    },
+    {
+      "op": "hook",
+      "input": "{\"ok\":true}\n",
+      "frame": "{\"ok\":true}\n"
+    },
+    {
+      "op": "diag",
+      "input": {
+        "message": "参数错误\n🎫"
+      },
+      "frame": "{\"message\": \"\\u53c2\\u6570\\u9519\\u8bef\\n\\ud83c\\udfab\"}\n"
+    },
+    {
+      "op": "diag",
+      "input": "诊断\n\n",
+      "frame": "诊断\n\n"
+    },
+    {
+      "op": "file",
+      "input": "正文\n第二行\n",
+      "frame": "正文\n第二行\n"
+    },
+    {
+      "op": "link",
+      "input": "untouched",
+      "error": "nested/out.txt: Output path must be a regular file"
+    }
+  ],
+  "source": "assembly.egress"
+}

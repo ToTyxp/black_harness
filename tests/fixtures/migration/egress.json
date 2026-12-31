@@ -1,0 +1,8 @@
+{
+  "package": "assembly/egress",
+  "suite": "assembly-mcp-and-hooks",
+  "source": ["assembly/egress.py"],
+  "fixture": "tests/fixtures/egress.json",
+  "contract": "TestEgressContract",
+  "integration": "tests/integration/egress_test.go"
+}
