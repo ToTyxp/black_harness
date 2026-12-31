@@ -45,8 +45,12 @@ func TestMCPMainHandover(t *testing.T) {
 	successor := filepath.Join(releases, "new", "bbx-runtime")
 	helper := filepath.Join(root, "successor.go")
 	put(helper, `package main
-import("bufio";"os";"fmt";"strings")
+import("bufio";"os";"fmt";"strings";"path/filepath")
 func main(){
+ for key,dir:=range map[string]string{"BBX_CONFIG_DIR":"config","BBX_LOG_DIR":"logs","BBX_CACHE_DIR":"cache","XDG_CACHE_HOME":"xdg","CODEX_HOME":"empty","CODEX_BIN":"absent"}{
+   if os.Getenv(key)!=filepath.Join(os.Getenv("HOME"),dir){os.Exit(2)}
+ }
+ if os.Getenv("BBX_PROXY_HOST")!="127.0.0.1" || os.Getenv("BBX_PROXY_PORT")!="18765" || os.Getenv("TZ")!="Asia/Shanghai" || os.Getenv("UNRELATED")!=""{os.Exit(3)}
  line,err:=bufio.NewReader(os.Stdin).ReadString('\n')
  if err!=nil || !strings.Contains(line,"ping") || len(os.Args)!=2 {os.Exit(1)}
  fmt.Println(os.Args[1])
@@ -76,7 +80,11 @@ func main(){
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, first)
-	cmd.Env, cmd.Dir = env, root
+	cmd.Dir = root
+	cmd.Env = append(env, "BBX_PROXY_HOST=127.0.0.1", "BBX_PROXY_PORT=18765", "TZ=Asia/Shanghai",
+		"BBX_CONFIG_DIR="+filepath.Join(root, "config"), "BBX_LOG_DIR="+filepath.Join(root, "logs"),
+		"BBX_CACHE_DIR="+filepath.Join(root, "cache"), "XDG_CACHE_HOME="+filepath.Join(root, "xdg"),
+		"CODEX_HOME="+filepath.Join(root, "empty"), "CODEX_BIN="+filepath.Join(root, "absent"), "UNRELATED=unrelated")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

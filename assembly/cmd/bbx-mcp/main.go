@@ -57,7 +57,9 @@ func protocolVersion(args []string) (string, error) {
 func runtimeEnvironment() map[string]string {
 	env := map[string]string{}
 	for _, key := range []string{
-		"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "BBX_RUNTIME_BIN", "BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_RELEASES_DIR",
+		"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+		"BBX_PROXY_HOST", "BBX_PROXY_PORT", "XDG_CACHE_HOME",
+		"BBX_RUNTIME_BIN", "BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_RELEASES_DIR",
 		"BBX_PLUGINS_DIR", "BBX_CACHE_DIR", "BBX_SMOKE_TMPDIR", "CODEX_HOME", "CODEX_BIN",
 	} {
 		if value, ok := os.LookupEnv(key); ok {

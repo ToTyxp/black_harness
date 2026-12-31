@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"bbx-go/contracts/primitives/runtimeenv"
 )
 
 func TestMCPMainContract(t *testing.T) {
@@ -92,5 +94,44 @@ func TestLaunchInputs(t *testing.T) {
 	in.Close()
 	if code, err := run(nil, in, io.Discard, io.Discard, os.Executable, os.Getwd); code != 1 || err == nil {
 		t.Fatalf("closed stdin: %d %v", code, err)
+	}
+}
+
+func TestRuntimeEnvironmentHandoff(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	expected := map[string]string{
+		"BBX_PROXY_HOST": "127.0.0.1", "BBX_PROXY_PORT": "18765", "TZ": "Asia/Shanghai",
+		"XDG_CACHE_HOME": "xdg", "BBX_CONFIG_DIR": "cfg", "BBX_LOG_DIR": "logs", "BBX_CACHE_DIR": "cache",
+		"CODEX_HOME": "code", "CODEX_BIN": filepath.Join(root, "missing"),
+	}
+	for key, value := range expected {
+		t.Setenv(key, value)
+	}
+	denied := []string{"BBX_OUTPUT_PROFILE", "GIT_DIR", "BBX_UNRELATED", "HTTP_PROXY"}
+	for _, key := range denied {
+		t.Setenv(key, "unrelated")
+	}
+	env := runtimeEnvironment()
+	for key, want := range expected {
+		if env[key] != want {
+			t.Errorf("missing or changed %s", key)
+		}
+	}
+	for _, key := range denied {
+		if _, ok := env[key]; ok {
+			t.Errorf("unexpected %s", key)
+		}
+	}
+	if err := runtimeenv.AnchorRuntimePaths(env); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_CACHE_DIR", "CODEX_HOME"} {
+		if env[key] != filepath.Join(root, expected[key]) {
+			t.Errorf("lost launch directory for %s", key)
+		}
+	}
+	if env["XDG_CACHE_HOME"] != expected["XDG_CACHE_HOME"] {
+		t.Error("changed literal XDG override")
 	}
 }
