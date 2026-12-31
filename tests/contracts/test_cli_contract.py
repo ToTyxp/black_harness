@@ -55,7 +55,7 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(decoded.lead_repo, Path("PROJECT").resolve())
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "15.0")
+        self.assertEqual(CLI_CONTRACT_VERSION, "16.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
             "branch", "delegate", "lead", "submit", "wait", "abort", "review", "exec", "consult", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
@@ -224,6 +224,40 @@ class CliContractTests(unittest.TestCase):
         self.assertIn("repo", validate_bbx_subcommand_options("status", {}, positionals=("", "run")))
         self.assertIsNone(validate_bbx_subcommand_options("status", {}, positionals=("/repo", "run", "slice")))
 
+    def test_status_branch_and_history_round_trip(self):
+        defaults = decode_bbx_namespace(self.parser.parse_args(["status", "."]))
+        self.assertIsNone(defaults.branch)
+        self.assertFalse(defaults.history)
+        for arguments in (
+            dict(repo="/repo", branch="feat/test"),
+            dict(repo="/repo", branch="feat/test", history=True),
+            dict(repo="/repo", run_id="run", history=True),
+            dict(stats=True, history=True),
+        ):
+            with self.subTest(arguments=arguments):
+                argv, stdin = mcp_args_to_cli_argv("status", arguments)
+                self.assertIsNone(stdin)
+                decoded = decode_bbx_namespace(self.parser.parse_args(argv))
+                self.assertEqual(decoded.branch, arguments.get("branch"))
+                self.assertIs(decoded.history, arguments.get("history", False))
+                options, operands = parse_bbx_subcommand_args("status", argv[1:])
+                self.assertIsNone(validate_bbx_subcommand_options("status", options, positionals=operands))
+
+    def test_status_rejects_incompatible_selectors(self):
+        for arguments, argv in (
+            (dict(branch="feat/test"), ["--branch=feat/test"]),
+            (dict(history=True), ["--history"]),
+            (dict(probe=True, history=True), ["--probe", "--history"]),
+            (dict(repo="/repo", branch="feat/test", run_id="run"), ["/repo", "run", "--branch=feat/test"]),
+            (dict(repo="/repo", branch="feat/test", probe=True), ["/repo", "--branch=feat/test", "--probe"]),
+            (dict(repo="/repo", branch="feat/test", stats=True), ["/repo", "--branch=feat/test", "--stats"]),
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(ValueError):
+                    mcp_args_to_cli_argv("status", arguments)
+                with self.assertRaises(ValueError):
+                    decode_bbx_namespace(self.parser.parse_args(["status", *argv]))
+
     def test_shared_parser_rejects_unknown_options_and_missing_values(self):
         for args in (["--unknown"], ["--sandbox"], ["--sandbox", "--multi-agent"], ["--sandbox=unknown"]):
             with self.subTest(args=args):
@@ -298,6 +332,18 @@ class CliContractTests(unittest.TestCase):
             for payload, error in (("-", "JSON object"), ({"scope": {"allowed": []}}, "allowed and protected")):
                 with self.subTest(payload=payload):
                     self.assertIn(error, validate_bbx_decoded_options("update-spec", {"--patch": payload}))
+
+    def test_status_port_keyword_defaults(self):
+        status = signature(WorktreeOccPort.status)
+        self.assertEqual(tuple(status.parameters),
+                         ("self", "repo", "run_id", "slice_id", "branch", "include_history"))
+        arguments = status.bind(None, Path("/repo"))
+        arguments.apply_defaults()
+        self.assertIsNone(arguments.arguments["branch"])
+        self.assertIs(arguments.arguments["include_history"], True)
+        status.bind(None, Path("/repo"), branch="feat/test", include_history=False)
+        with self.assertRaises(TypeError):
+            status.bind(None, Path("/repo"), None, None, "feat/test")
 
     def test_worktree_port_defaults(self):
         arguments = signature(WorktreeOccPort.submit).bind(None, Path("/repo"), branch="feat/test", request_id="req-1",
