@@ -263,6 +263,43 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual((accepted["round"], accepted["verdict"], accepted["out"]), (1, "PASS", str(export)))
         self.assertEqual(Path(accepted["out_path"]).read_bytes(), export.read_bytes())
 
+    def test_review_out_symlink_preserves_target_archive_and_rounds(self) -> None:
+        repo = self.tmp / "review-symlink"
+        self.init_repo(repo)
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        rt = self.runtime
+        branch = "feat/review-symlink"
+        args = (str(repo), "--branch", branch)
+        registered = self._local_bbx(rt, "branch", *args, "--goal", "Deliver feature.txt", "--gate", "test -s feature.txt")
+        child = Path(registered["child_wt"])
+        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(child, "add", "feature.txt")
+        commit(child, "-m", "Deliver feature")
+
+        with patch.object(rt.runner, "run_turn", return_value=PASS):
+            first = self._local_bbx(rt, "review", *args)
+        self.assertEqual(first["round"], 1)
+        reviews = rt.occ.active_branch(repo, branch).reviews
+        archive = resolve_cache_dir("bbx-reviews")
+
+        def archived_files():
+            return {path: path.read_bytes() for path in archive.rglob("*") if path.is_file()}
+
+        before = archived_files()
+        self.assertIn(Path(first["out_path"]), before)
+        target = self.tmp / "original.json"
+        original = b'{"keep": true}\n'
+        target.write_bytes(original)
+        export = self.tmp / "review.json"
+        export.symlink_to(target)
+        with patch.object(rt.runner, "run_turn", return_value=ISSUES):
+            denied = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=1)
+        self.assertEqual(denied["code"], "OUTPUT_WRITE_FAILED")
+        self.assertEqual(export.readlink(), target)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(archived_files(), before)
+        self.assertEqual(rt.occ.active_branch(repo, branch).reviews, reviews)
+
     def test_protect_and_conflict_markers_stop_review_before_gate_and_archive(self) -> None:
         repo = self.tmp / "preflight"
         self.init_repo(repo)
