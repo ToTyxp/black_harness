@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_clones.py"],
+  "fixture": "tests/fixtures/occcow.json",
+  "contract": "TestCowSandboxContract",
+  "integration": "tests/integration/occcow_test.go"
+}
