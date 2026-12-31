@@ -1,0 +1,82 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "role": "coordinator",
+      "roots": [
+        "/example/.aws",
+        "/example/.codex/.env",
+        "/example/.codex/config.toml",
+        "/example/.codex/proxy-switcher-backups",
+        "/example/.netrc",
+        "/example/.ssh"
+      ],
+      "readonly": [],
+      "direct": false
+    },
+    {
+      "role": "subagent",
+      "roots": [
+        "/example/.agents/skills",
+        "/example/.aws",
+        "/example/.codex/.env",
+        "/example/.codex/auth.json",
+        "/example/.codex/config.toml",
+        "/example/.codex/proxy-switcher-backups",
+        "/example/.config/bbx-runtime",
+        "/example/.gemini-codex-runs/logs",
+        "/example/.gemini/antigravity/agyhub_summaries_proto.pb",
+        "/example/.gemini/antigravity/antigravity_state.pbtxt",
+        "/example/.gemini/antigravity/conversation_summaries.db",
+        "/example/.gemini/antigravity/conversation_summaries.db-shm",
+        "/example/.gemini/antigravity/conversation_summaries.db-wal",
+        "/example/.gemini/antigravity/conversations",
+        "/example/.gemini/antigravity/daemon",
+        "/example/.gemini/antigravity/installation_id",
+        "/example/.gemini/antigravity/jetbox_summaries_proto.pb",
+        "/example/.gemini/antigravity/jetski_state.pbtxt",
+        "/example/.gemini/antigravity/persistent_terminals",
+        "/example/.gemini/antigravity/plugin_data",
+        "/example/.gemini/antigravity/sidecar_data",
+        "/example/.netrc",
+        "/example/.ssh"
+      ],
+      "readonly": [
+        "/example/.gemini/antigravity/brain"
+      ],
+      "direct": true
+    },
+    {
+      "role": "locked",
+      "roots": [
+        "/example/.agents/skills",
+        "/example/.aws",
+        "/example/.codex/.env",
+        "/example/.codex/auth.json",
+        "/example/.codex/config.toml",
+        "/example/.codex/proxy-switcher-backups",
+        "/example/.config/bbx-runtime",
+        "/example/.gemini-codex-runs/logs",
+        "/example/.gemini/antigravity/agyhub_summaries_proto.pb",
+        "/example/.gemini/antigravity/antigravity_state.pbtxt",
+        "/example/.gemini/antigravity/conversation_summaries.db",
+        "/example/.gemini/antigravity/conversation_summaries.db-shm",
+        "/example/.gemini/antigravity/conversation_summaries.db-wal",
+        "/example/.gemini/antigravity/conversations",
+        "/example/.gemini/antigravity/daemon",
+        "/example/.gemini/antigravity/installation_id",
+        "/example/.gemini/antigravity/jetbox_summaries_proto.pb",
+        "/example/.gemini/antigravity/jetski_state.pbtxt",
+        "/example/.gemini/antigravity/persistent_terminals",
+        "/example/.gemini/antigravity/plugin_data",
+        "/example/.gemini/antigravity/sidecar_data",
+        "/example/.netrc",
+        "/example/.ssh"
+      ],
+      "readonly": [
+        "/example/.gemini/antigravity/brain"
+      ],
+      "direct": false
+    }
+  ]
+}
