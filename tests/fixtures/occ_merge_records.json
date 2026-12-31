@@ -1,0 +1,15 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "merge",
+  "precondition": "The current SHA has an existing receipt for refs/heads/feat/gone. The child has already been removed.",
+  "cases": [
+    {
+      "target": "refs/heads/feat/gone",
+      "instance": "inst_gone"
+    },
+    {
+      "target": "refs/heads/feat/unrelated",
+      "code": "MERGE_RECORD_CONFLICT"
+    }
+  ]
+}
