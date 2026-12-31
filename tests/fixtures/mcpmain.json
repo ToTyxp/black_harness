@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "ping"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "result": {}
+      }
+    }
+  ],
+  "source": "assembly/bbx_mcp.py"
+}
