@@ -1,0 +1,57 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "cat docs/readme",
+      "reason": ""
+    },
+    {
+      "command": "cat /home/.netrc",
+      "reason": "Command touches a protected path."
+    },
+    {
+      "command": "cp a b",
+      "reason": ""
+    },
+    {
+      "command": "cp a /private/no",
+      "reason": ""
+    },
+    {
+      "command": "cp a .bbx-worktrees-r/wt-a",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    },
+    {
+      "command": "mv src out",
+      "reason": ""
+    },
+    {
+      "command": "rm -r sub",
+      "reason": ""
+    },
+    {
+      "command": "find dir -delete",
+      "reason": ""
+    },
+    {
+      "command": "find -files0-from - -delete",
+      "reason": "Cannot verify indirect find deletion roots."
+    },
+    {
+      "command": "cp -r missing elsewhere",
+      "reason": "Cannot verify copy targets."
+    },
+    {
+      "command": "cp -r a* elsewhere",
+      "reason": "Cannot verify copy targets."
+    },
+    {
+      "command": "touch /secret/data",
+      "reason": "Command touches a protected path."
+    },
+    {
+      "command": "cat /secret/file",
+      "reason": "Command touches a protected path."
+    }
+  ]
+}
