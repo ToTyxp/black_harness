@@ -1,0 +1,26 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc.py:test_consults_only_collect_cold_published_files",
+  "cases": [
+    {
+      "name": "consult_20240101_abcd.md",
+      "cold": true,
+      "remove": true
+    },
+    {
+      "name": "consult_20240101_0123.md.partial",
+      "cold": true,
+      "remove": true
+    },
+    {
+      "name": ".bbx-out-inflight",
+      "cold": true,
+      "remove": false
+    },
+    {
+      "name": "consult_20240101_ab12.md",
+      "cold": false,
+      "remove": false
+    }
+  ]
+}
