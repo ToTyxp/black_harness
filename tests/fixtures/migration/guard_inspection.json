@@ -1,0 +1,8 @@
+{
+  "package":"boxes/security_guard",
+  "suite":"security-guard",
+  "source":["boxes/security_guard/command_policy.py"],
+  "fixture":"tests/fixtures/guard_inspection.json",
+  "contract":"TestGuardInspectionContract",
+  "integration":"tests/integration/guard_inspection_test.go"
+}

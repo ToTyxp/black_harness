@@ -1,0 +1,270 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "command_policy.inspect_shell",
+  "cwd": "/example",
+  "cases": [
+    {
+      "source": "echo hello",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cat /blocked/note",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo note > /blocked/output",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo note | cat",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cat <<'END'\nsafe\nEND",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "sh -c 'echo ok'",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "sh -c 'git push'",
+      "denied": "",
+      "rule": "",
+      "confirm": [
+        "git push"
+      ],
+      "ask": []
+    },
+    {
+      "source": "sh -c 'cat /blocked/note'",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo ok && git push && bbx gc . --apply",
+      "denied": "",
+      "rule": "",
+      "confirm": [
+        "git push",
+        "bbx gc --apply"
+      ],
+      "ask": []
+    },
+    {
+      "source": "echo ok && git push && cat /blocked/note",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "git push && git push",
+      "denied": "",
+      "rule": "",
+      "confirm": [
+        "git push"
+      ],
+      "ask": []
+    },
+    {
+      "source": "bbx update-spec .",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": [
+        "bbx update-spec"
+      ]
+    },
+    {
+      "source": "bbx update-spec . && bbx merge-main .",
+      "denied": "",
+      "rule": "",
+      "confirm": [
+        "bbx merge-main"
+      ],
+      "ask": []
+    },
+    {
+      "source": "X=/blocked; cat \"$X/note\"",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cd sub && pwd",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cd /blocked && pwd",
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "git push",
+      "worker": true,
+      "denied": "This command requires the coordinator or a direct, bound BBX invocation.",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "(echo hello)",
+      "worker": true,
+      "frozen": true,
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "(echo hello",
+      "worker": true,
+      "frozen": true,
+      "denied": "Unbalanced subshell.",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cd -",
+      "worker": true,
+      "readonly": true,
+      "denied": "Working directory cannot be determined.",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "git status",
+      "worker": true,
+      "readonly": true,
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo ok > out",
+      "worker": true,
+      "readonly": true,
+      "denied": "Read-only approvals cannot redirect output.",
+      "rule": "guard:host.protected_path",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo ok > out",
+      "worker": true,
+      "readonly": false,
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "touch file",
+      "worker": true,
+      "readonly": true,
+      "denied": "Read-only approvals disallow write operations or unverifiable shell syntax.",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo x && echo y",
+      "worker": true,
+      "branch": "child_wt",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "echo x && echo y",
+      "worker": true,
+      "branch": "repo_readonly",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "git status",
+      "worker": true,
+      "branch": "repo_readonly",
+      "denied": "Repository status requires git --no-optional-locks status.",
+      "rule": "guard:host.branch_protect",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "touch file",
+      "worker": true,
+      "branch": "repo_readonly",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "git merge t && git add file",
+      "worker": true,
+      "branch": "child_wt",
+      "denied": "Git merge, restore, and reset require a separate write command to check branch protection.",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "sh -c 'echo ok'",
+      "worker": true,
+      "branch": "child_wt",
+      "frozen": true,
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "false || echo ok",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    },
+    {
+      "source": "cd sub; pwd",
+      "denied": "",
+      "rule": "",
+      "confirm": [],
+      "ask": []
+    }
+  ]
+}
