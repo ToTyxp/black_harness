@@ -1,0 +1,9 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {"allow":false,"reason":"binding_unknown"},
+  {"allow":true,"reason":"not_started","confirmed":true},
+  {"allow":true,"reason":"binding_unknown"},
+  {"pool":"wrong","reason":"binding_mismatch"}
+ ]
+}
