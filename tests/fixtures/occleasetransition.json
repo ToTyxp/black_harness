@@ -1,0 +1,328 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": "turn",
+          "stop_unconfirmed": false,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "submitted",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": false,
+      "after": {
+        "lease": {
+          "state": "SUBMITTED",
+          "pool_instance_id": "pool",
+          "thread_id": "session",
+          "turn_id": "turn",
+          "detail": "",
+          "candidate_oid": "abc",
+          "manifest_sha256": "6614b85815aca960d094d9a47fc837912d1a3c23d9713ee410f60753f243f6dc"
+        },
+        "reservation": {}
+      }
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": null,
+          "stop_unconfirmed": true,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "unknown",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": true,
+      "after": {
+        "lease": {
+          "state": "UNKNOWN",
+          "pool_instance_id": "pool",
+          "thread_id": null,
+          "turn_id": null,
+          "detail": "unknown"
+        },
+        "reservation": {}
+      }
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": null,
+          "stop_unconfirmed": false,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "escalated",
+        "pinned_oid": "abc",
+        "ok": false
+      },
+      "unknown": false,
+      "after": {
+        "lease": {
+          "state": "ESCALATED",
+          "pool_instance_id": "pool",
+          "thread_id": null,
+          "turn_id": null,
+          "detail": "escalated"
+        },
+        "reservation": {}
+      }
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        }
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": "turn",
+          "stop_unconfirmed": false,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "released",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": false,
+      "after": {}
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": "turn",
+          "stop_unconfirmed": false,
+          "start_unknown": true,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "start_unknown",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": true,
+      "after": {
+        "lease": {
+          "state": "UNKNOWN",
+          "pool_instance_id": "pool",
+          "thread_id": "session",
+          "turn_id": "turn",
+          "detail": "start_unknown"
+        },
+        "reservation": {}
+      }
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": "turn",
+          "stop_unconfirmed": false,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "pool_unavailable",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "pool_unavailable",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": true,
+      "after": {
+        "lease": {
+          "state": "UNKNOWN",
+          "pool_instance_id": "pool",
+          "thread_id": "session",
+          "turn_id": "turn",
+          "detail": "pool_unavailable"
+        },
+        "reservation": {}
+      }
+    },
+    {
+      "input": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": "prior",
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      },
+      "attempt": {
+        "turn": {
+          "session_id": "session",
+          "pool_instance_id": "pool",
+          "turn_id": "turn",
+          "stop_unconfirmed": false,
+          "start_unknown": false,
+          "pool_exited": false,
+          "reason": "",
+          "metrics": {
+            "started_attempt_ids": [
+              "id"
+            ]
+          },
+          "deliverables": [
+            {
+              "item": "文档"
+            }
+          ]
+        },
+        "reason": "bound",
+        "pinned_oid": "abc",
+        "ok": true
+      },
+      "unknown": false,
+      "error": "POOL_BINDING_MISMATCH",
+      "message": "pool_instance_id",
+      "after": {
+        "lease": {
+          "state": "ACTIVE",
+          "pool_instance_id": "prior",
+          "thread_id": null,
+          "turn_id": null,
+          "detail": ""
+        },
+        "reservation": {}
+      }
+    }
+  ]
+}
