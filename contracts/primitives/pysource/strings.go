@@ -2,7 +2,6 @@ package pysource
 
 import (
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -84,15 +83,25 @@ func (mode literalMode) namedEscape(tail []rune) (int, string) {
 		return 1, malformed
 	}
 	// The braces belong to this named character, even in an f-string.
-	close := slices.IndexFunc(tail, func(r rune) bool { return r == '}' || r == '\n' || r == mode.quote })
-	if close < 0 {
-		return len(tail), malformed
+	escaped := false
+	end := 2
+	for end < len(tail) {
+		r := tail[end]
+		if r == '}' || !escaped && (mode.closes(tail[end:]) || r == '\n' && !mode.triple) {
+			break
+		}
+		escaped = r == '\\' && !escaped
+		end++
 	}
-	if close == 2 || tail[close] != '}' {
-		return close, malformed
+	if end == len(tail) || end == 2 || tail[end] != '}' {
+		return end, malformed
 	}
-	if !validUnicodeName(string(tail[2:close])) {
-		return close + 1, "unknown Unicode character name"
+	if !validUnicodeName(string(tail[2:end])) {
+		return end + 1, "unknown Unicode character name"
 	}
-	return close + 1, ""
+	return end + 1, ""
+}
+
+func (mode literalMode) closes(tail []rune) bool {
+	return tail[0] == mode.quote && (!mode.triple || len(tail) >= 3 && tail[1] == mode.quote && tail[2] == mode.quote)
 }

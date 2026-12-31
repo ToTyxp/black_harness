@@ -34,6 +34,9 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			continue
 		}
 		if end >= 0 && c != '}' {
+			if mode.closes(chars[i:]) {
+				return 0, 0, mode.fieldError(line+strings.Count(string(chars[:i]), "\n"), "expecting '}', or format specs")
+			}
 			continue
 		}
 		switch c {
@@ -42,6 +45,9 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			// the original prefix and applies its escape rules exactly once.
 			n, _, _, err := quoted(chars[i:], line, literalMode{raw: true}, nil)
 			if err != nil {
+				if mode.closes(chars[i:]) {
+					return 0, 0, mode.fieldError(line+strings.Count(string(chars[:i]), "\n"), "expecting '}'")
+				}
 				return 0, 0, err
 			}
 			i += n - 1
@@ -51,13 +57,19 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			depth--
 		case ':', '!':
 			if depth == 0 && !(c == '!' && i+1 < len(chars) && chars[i+1] == '=') {
-				if c == '!' && (i+2 >= len(chars) || !strings.ContainsRune("sra", chars[i+1]) || !strings.ContainsRune(":}", chars[i+2])) {
-					return 0, 0, invalid(line, "invalid conversion character")
-				}
 				end = i
 				segment = i + 1
+				here := line + strings.Count(string(chars[:i]), "\n")
+				if fieldSpace(chars[:i]) == i {
+					return 0, 0, mode.missingExpression(here, c)
+				}
 				if c == '!' {
-					segment = i + 3
+					n, err := mode.conversion(chars[i+1:], here)
+					if err != nil {
+						return 0, 0, err
+					}
+					i += n
+					segment = i + 2
 				}
 			}
 		case '}':
@@ -70,13 +82,22 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			}
 			// Keep leading newlines so nested literal diagnostics retain their
 			// physical offset from the opening brace.
-			text := strings.TrimSuffix(strings.TrimRight(string(chars[:end]), " \r\n\t\f"), "=")
+			raw := strings.TrimRight(string(chars[:end]), " \r\n\t\f")
+			text := strings.TrimSuffix(raw, "=")
+			here := line + strings.Count(string(chars[:end]), "\n")
+			if strings.TrimSpace(text) == "" {
+				before := chars[end]
+				if raw != text {
+					before = '='
+				}
+				return 0, 0, mode.missingExpression(here, before)
+			}
 			parts, err := scanAt("("+text+")", line)
 			if err != nil {
 				return 0, 0, err
 			}
-			if strings.TrimSpace(text) == "" || len(parts) != 1 || expression(parts[0].tokens) != nil {
-				return 0, 0, invalid(line, "invalid replacement expression")
+			if len(parts) != 1 || expression(parts[0].tokens) != nil {
+				return 0, 0, mode.fieldError(here, "expecting '=', or '!', or ':', or '}'")
 			}
 			tokens := parts[0].tokens
 			cc += expressionCC(tokens)
@@ -91,5 +112,11 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			return i + 1, cc, nil
 		}
 	}
-	return 0, 0, invalid(line, "unclosed replacement field")
+	if end < 0 {
+		return 0, 0, invalid(line, "'{' was never closed")
+	}
+	if mode.triple {
+		return 0, 0, mode.unterminated(line, line+strings.Count(string(chars), "\n"))
+	}
+	return 0, 0, mode.fieldError(line, "newlines are not allowed in format specifiers for single quoted "+mode.label()+"s")
 }

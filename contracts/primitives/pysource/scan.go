@@ -94,17 +94,18 @@ func checkLiteralGroups(tokens []token) *SyntaxError {
 
 type literalMode struct {
 	raw, binary, formatted bool
+	template, triple       bool
 	quote                  rune
 }
 
 func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, int, int, *SyntaxError) {
 	q := chars[0]
 	mode.quote = q
-	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
+	mode.triple = len(chars) >= 3 && chars[1] == q && chars[2] == q
 	start := line
 	cc := 0
 	i := 1
-	if triple {
+	if mode.triple {
 		i = 3
 	}
 	var badEscape *SyntaxError
@@ -124,7 +125,7 @@ func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, i
 				continue
 			}
 			if chars[i] == '}' {
-				return 0, line, 0, invalid(line, "unmatched '}'")
+				return 0, line, 0, mode.fieldError(line, "single '}' is not allowed")
 			}
 			n, decisions, err := replacement(chars[i+1:], line, mode, fields)
 			if err != nil {
@@ -144,24 +145,27 @@ func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, i
 				line++
 			}
 		case '\n':
-			if !triple {
-				return 0, line, 0, invalid(start, "unterminated string literal")
+			if !mode.triple {
+				return 0, line, 0, mode.unterminated(start, line)
 			}
 			line++
 		case q:
-			if triple && (i+2 >= len(chars) || chars[i+1] != q || chars[i+2] != q) {
+			if !mode.closes(chars[i:]) {
 				continue
 			}
 			if mode.binary && !asciiByteLiteral(chars[:i]) {
 				return 0, line, 0, invalid(start, "bytes can only contain ASCII literal characters")
 			}
-			if triple {
+			if mode.triple {
 				i += 2
 			}
 			return i + 1, line, cc, badEscape
 		}
 	}
-	return 0, line, 0, invalid(start, "unterminated string literal")
+	if chars[len(chars)-1] == '\n' {
+		line--
+	}
+	return 0, line, 0, mode.unterminated(start, line)
 }
 
 // Logical newlines inside brackets, strings, or explicit continuations must
@@ -243,6 +247,7 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 					mode.binary = strings.Contains(prefix, "b")
 					mode.formatted = strings.ContainsAny(prefix, "ft")
 					t.templateLiteral = strings.Contains(prefix, "t")
+					mode.template = t.templateLiteral
 				}
 			}
 			t.bytesLiteral = mode.binary
