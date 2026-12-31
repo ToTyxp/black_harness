@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_stage.py"
+  ],
+  "fixture": "tests/fixtures/occ_stage_proof.json",
+  "contract": "TestStageProofContract",
+  "integration": "tests/integration/occ_stage_proof_test.go"
+}

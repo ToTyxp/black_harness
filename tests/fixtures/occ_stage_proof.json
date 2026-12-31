@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "spec_follows, matches_rebase_spec, matches_rebase_round",
+  "digest": "754e9cd953d024b4e22299f7deebced44bf1b0797aeb76a09e5903923e55e840",
+  "cases": [
+    {
+      "version": 1,
+      "instance": "i",
+      "goal": "doc",
+      "follows": true
+    },
+    {
+      "version": 1,
+      "instance": "i",
+      "goal": "new",
+      "follows": false
+    },
+    {
+      "version": 2,
+      "instance": "i",
+      "goal": "new",
+      "follows": true
+    },
+    {
+      "version": 2,
+      "instance": "j",
+      "follows": false
+    }
+  ]
+}
