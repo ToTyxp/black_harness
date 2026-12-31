@@ -98,3 +98,16 @@ func TestCandidateOwnerBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInheritedReadPinIsFrozen(t *testing.T) {
+	pin := candidateRecord{"path": "a", "blob_oid": "original"}
+	source := candidateRecord{"dynamic_read_pins": []any{pin}}
+	next := candidateRecord{"dynamic_read_pins": []any{}}
+	if err := InheritPins(next, source, nil); err != nil {
+		t.Fatal(err)
+	}
+	next["dynamic_read_pins"].([]any)[0].(candidateRecord)["blob_oid"] = "changed"
+	if pin["blob_oid"] != "original" {
+		t.Fatal("later round changed its source read pin")
+	}
+}

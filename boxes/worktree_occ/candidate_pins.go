@@ -1,6 +1,7 @@
 package worktree_occ
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 
@@ -52,7 +53,7 @@ func inheritKnownPins(attempt map[string]any, from []any, resolved []string) {
 	for _, pin := range from {
 		path := pin.(map[string]any)["path"].(string)
 		if !slices.Contains(resolved, path) && !slices.ContainsFunc(pins, func(v any) bool { return reflect.DeepEqual(v, pin) }) {
-			pins = append(pins, pin)
+			pins = append(pins, maps.Clone(pin.(map[string]any)))
 		}
 	}
 	attempt["dynamic_read_pins"] = pins
