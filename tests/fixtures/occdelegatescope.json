@@ -1,0 +1,50 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "patterns": [
+        "src/**",
+        "src/**",
+        "doc/x"
+      ],
+      "result": [
+        "src/**",
+        "doc/x"
+      ]
+    },
+    {
+      "patterns": [
+        "../escape"
+      ],
+      "error": "SCOPE_SHRINK_DENIED",
+      "message": "Invalid repository-relative path '../escape'"
+    },
+    {
+      "patterns": [
+        "src/*"
+      ],
+      "result": [
+        "src/*"
+      ]
+    },
+    {
+      "patterns": [
+        "/abs"
+      ],
+      "error": "SCOPE_SHRINK_DENIED",
+      "message": "Invalid repository-relative path '/abs'"
+    },
+    {
+      "patterns": [
+        "docs/x",
+        "docs/Y",
+        "docs/y"
+      ],
+      "result": [
+        "docs/x",
+        "docs/Y",
+        "docs/y"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_delegations.py"
+  ],
+  "fixture": "tests/fixtures/occdelegatescope.json",
+  "contract": "TestOCCDelegateScope",
+  "integration": "tests/integration/occdelegatescope_test.go"
+}
