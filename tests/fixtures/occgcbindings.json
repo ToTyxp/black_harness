@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc.py:test_taken_over_draft_is_disposed_while_parent_is_active",
+  "cases": [
+    {
+      "parent": false,
+      "child": true,
+      "closed": true,
+      "cold": false
+    },
+    {
+      "parent": true,
+      "child": false,
+      "closed": true,
+      "cold": false
+    },
+    {
+      "parent": true,
+      "child": true,
+      "closed": false,
+      "cold": false
+    },
+    {
+      "parent": true,
+      "child": true,
+      "closed": true,
+      "cold": true
+    }
+  ]
+}
