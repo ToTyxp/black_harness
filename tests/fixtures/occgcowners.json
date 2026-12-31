@@ -1,0 +1,27 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc.py:test_escalated_draft_lives_until_parent_retires",
+  "cases": [
+    {
+      "state": "ACTIVE",
+      "parent": false,
+      "keep": true
+    },
+    {
+      "state": "ESCALATED",
+      "parent": true,
+      "keep": true
+    },
+    {
+      "state": "ESCALATED",
+      "parent": false,
+      "keep": false
+    },
+    {
+      "state": "ESCALATED",
+      "parent": true,
+      "takeover": "done",
+      "keep": false
+    }
+  ]
+}
