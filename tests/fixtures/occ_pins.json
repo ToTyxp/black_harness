@@ -1,0 +1,40 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": [
+        "file",
+        {
+          "path": "[id].ts"
+        }
+      ],
+      "pins": [
+        {
+          "path": "file",
+          "blob_oid": "422c2b7ab3b3c668038da977e4e93a5fc623169c"
+        },
+        {
+          "path": "[id].ts",
+          "blob_oid": "61780798228d17af2d34fce4cfbdf35556832472"
+        }
+      ],
+      "base": "HEAD~1",
+      "diff": {
+        "changed_files": [
+          "[id].ts",
+          "file"
+        ],
+        "diff_stat": " [id].ts | 1 +\n file    | 1 +\n 2 files changed, 2 insertions(+)"
+      }
+    },
+    {
+      "input": [],
+      "pins": [],
+      "base": "HEAD",
+      "diff": {
+        "changed_files": [],
+        "diff_stat": ""
+      }
+    }
+  ]
+}
