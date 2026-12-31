@@ -1,0 +1,8 @@
+{
+  "package": "contracts/cli/receipt",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/cli/receipt_contract.py"],
+  "fixture": "tests/fixtures/receipt_ipc.json",
+  "contract": "TestReceiptIPCContract",
+  "integration": "tests/integration/receipt_ipc_test.go"
+}

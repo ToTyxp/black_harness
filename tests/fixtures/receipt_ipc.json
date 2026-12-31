@@ -1,0 +1,935 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "cli": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"request_id\":\"q\",\"branch\":\"dev\",\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"generation\":1,\"state\":\"ACTIVE\",\"attempt_id\":\"a1\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease1\",\"generation\":1,\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"attempt_id\":\"a1\",\"pool_instance_id\":\"p\",\"thread_id\":\"t1\",\"turn_id\":null}},{\"lease_id\":\"lease2\",\"request_id\":\"q\",\"branch\":\"dev\",\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"generation\":1,\"state\":\"UNKNOWN\",\"attempt_id\":\"a2\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease2\",\"generation\":1,\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"attempt_id\":\"a2\",\"pool_instance_id\":\"p\",\"thread_id\":\"t2\",\"turn_id\":null}}],\"replayed\":true,\"lease_index_warning\":\"warning\",\"ok\":true}\n",
+      "compact": {
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "generation": 1,
+            "state": "UNKNOWN",
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2",
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": true,
+        "lease_index_warning": "warning",
+        "ok": true,
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        }
+      },
+      "input": {
+        "lease_index_warning": "warning",
+        "replayed": true,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "mcp": "{\"request_id\":\"q\",\"run_id\":\"r\",\"replayed\":true,\"lease_index_warning\":\"warning\",\"tickets\":[{\"lease_id\":\"lease1\",\"slice_id\":\"s1\",\"branch\":\"dev\",\"instance_id\":\"i\",\"state\":\"ACTIVE\"},{\"lease_id\":\"lease2\",\"slice_id\":\"s2\",\"branch\":\"dev\",\"instance_id\":\"i\",\"state\":\"UNKNOWN\"}],\"ok\":true}\n",
+      "name": "shared"
+    },
+    {
+      "cli": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease0\",\"request_id\":\"q\",\"branch\":\"branch0\",\"instance_id\":\"i0\",\"run_id\":\"r\",\"slice_id\":\"s0\",\"generation\":1,\"state\":\"ACTIVE\",\"attempt_id\":\"a0\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease0\",\"generation\":1,\"instance_id\":\"i0\",\"run_id\":\"r\",\"slice_id\":\"s0\",\"attempt_id\":\"a0\",\"pool_instance_id\":\"p\",\"thread_id\":\"t0\",\"turn_id\":null}},{\"lease_id\":\"lease1\",\"request_id\":\"q\",\"branch\":\"branch1\",\"instance_id\":\"i1\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"generation\":1,\"state\":\"SUBMITTED\",\"attempt_id\":\"a1\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease1\",\"generation\":1,\"instance_id\":\"i1\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"attempt_id\":\"a1\",\"pool_instance_id\":\"p\",\"thread_id\":\"t1\",\"turn_id\":null}},{\"lease_id\":\"lease2\",\"request_id\":\"q\",\"branch\":\"branch2\",\"instance_id\":\"i2\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"generation\":1,\"state\":\"ESCALATED\",\"attempt_id\":\"a2\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease2\",\"generation\":1,\"instance_id\":\"i2\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"attempt_id\":\"a2\",\"pool_instance_id\":\"p\",\"thread_id\":\"t2\",\"turn_id\":null}},{\"lease_id\":\"lease3\",\"request_id\":\"q\",\"branch\":\"branch3\",\"instance_id\":\"i3\",\"run_id\":\"r\",\"slice_id\":\"s3\",\"generation\":1,\"state\":\"ABSORBED\",\"attempt_id\":\"a3\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease3\",\"generation\":1,\"instance_id\":\"i3\",\"run_id\":\"r\",\"slice_id\":\"s3\",\"attempt_id\":\"a3\",\"pool_instance_id\":\"p\",\"thread_id\":\"t3\",\"turn_id\":null}},{\"lease_id\":\"lease4\",\"request_id\":\"q\",\"branch\":\"branch4\",\"instance_id\":\"i4\",\"run_id\":\"r\",\"slice_id\":\"s4\",\"generation\":1,\"state\":\"UNKNOWN\",\"attempt_id\":\"a4\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease4\",\"generation\":1,\"instance_id\":\"i4\",\"run_id\":\"r\",\"slice_id\":\"s4\",\"attempt_id\":\"a4\",\"pool_instance_id\":\"p\",\"thread_id\":\"t4\",\"turn_id\":null}},{\"lease_id\":\"lease5\",\"request_id\":\"q\",\"branch\":\"branch5\",\"instance_id\":\"i5\",\"run_id\":\"r\",\"slice_id\":\"s5\",\"generation\":1,\"state\":\"ABORTED\",\"attempt_id\":\"a5\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease5\",\"generation\":1,\"instance_id\":\"i5\",\"run_id\":\"r\",\"slice_id\":\"s5\",\"attempt_id\":\"a5\",\"pool_instance_id\":\"p\",\"thread_id\":\"t5\",\"turn_id\":null}}],\"replayed\":false,\"lease_index_warning\":null,\"ok\":true}\n",
+      "compact": {
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "lease_id": "lease0",
+            "branch": "branch0",
+            "instance_id": "i0",
+            "slice_id": "s0",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "a0",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t0",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease1",
+            "branch": "branch1",
+            "instance_id": "i1",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "SUBMITTED",
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease2",
+            "branch": "branch2",
+            "instance_id": "i2",
+            "slice_id": "s2",
+            "generation": 1,
+            "state": "ESCALATED",
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease3",
+            "branch": "branch3",
+            "instance_id": "i3",
+            "slice_id": "s3",
+            "generation": 1,
+            "state": "ABSORBED",
+            "attempt_id": "a3",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t3",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease4",
+            "branch": "branch4",
+            "instance_id": "i4",
+            "slice_id": "s4",
+            "generation": 1,
+            "state": "UNKNOWN",
+            "attempt_id": "a4",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t4",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease5",
+            "branch": "branch5",
+            "instance_id": "i5",
+            "slice_id": "s5",
+            "generation": 1,
+            "state": "ABORTED",
+            "attempt_id": "a5",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t5",
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "ticket_defaults": {}
+      },
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {},
+        "tickets": [
+          {
+            "attempt_id": "a0",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t0"
+            },
+            "branch": "branch0",
+            "generation": 1,
+            "instance_id": "i0",
+            "lease_id": "lease0",
+            "slice_id": "s0",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "branch": "branch1",
+            "generation": 1,
+            "instance_id": "i1",
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "SUBMITTED"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "branch": "branch2",
+            "generation": 1,
+            "instance_id": "i2",
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "ESCALATED"
+          },
+          {
+            "attempt_id": "a3",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t3"
+            },
+            "branch": "branch3",
+            "generation": 1,
+            "instance_id": "i3",
+            "lease_id": "lease3",
+            "slice_id": "s3",
+            "state": "ABSORBED"
+          },
+          {
+            "attempt_id": "a4",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t4"
+            },
+            "branch": "branch4",
+            "generation": 1,
+            "instance_id": "i4",
+            "lease_id": "lease4",
+            "slice_id": "s4",
+            "state": "UNKNOWN"
+          },
+          {
+            "attempt_id": "a5",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t5"
+            },
+            "branch": "branch5",
+            "generation": 1,
+            "instance_id": "i5",
+            "lease_id": "lease5",
+            "slice_id": "s5",
+            "state": "ABORTED"
+          }
+        ]
+      },
+      "mcp": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease0\",\"slice_id\":\"s0\",\"branch\":\"branch0\",\"instance_id\":\"i0\",\"state\":\"ACTIVE\"},{\"lease_id\":\"lease1\",\"slice_id\":\"s1\",\"branch\":\"branch1\",\"instance_id\":\"i1\",\"state\":\"SUBMITTED\"},{\"lease_id\":\"lease2\",\"slice_id\":\"s2\",\"branch\":\"branch2\",\"instance_id\":\"i2\",\"state\":\"ESCALATED\"},{\"lease_id\":\"lease3\",\"slice_id\":\"s3\",\"branch\":\"branch3\",\"instance_id\":\"i3\",\"state\":\"ABSORBED\"},{\"lease_id\":\"lease4\",\"slice_id\":\"s4\",\"branch\":\"branch4\",\"instance_id\":\"i4\",\"state\":\"UNKNOWN\"},{\"lease_id\":\"lease5\",\"slice_id\":\"s5\",\"branch\":\"branch5\",\"instance_id\":\"i5\",\"state\":\"ABORTED\"}],\"ok\":true}\n",
+      "name": "states"
+    },
+    {
+      "cli": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"request_id\":\"q\",\"branch\":\"first\",\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"generation\":1,\"state\":\"ACTIVE\",\"attempt_id\":\"a1\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease1\",\"generation\":1,\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"attempt_id\":\"a1\",\"pool_instance_id\":\"p\",\"thread_id\":\"t1\",\"turn_id\":null}},{\"lease_id\":\"lease2\",\"request_id\":\"q\",\"branch\":\"second\",\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"generation\":1,\"state\":\"UNKNOWN\",\"attempt_id\":\"a2\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease2\",\"generation\":1,\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"attempt_id\":\"a2\",\"pool_instance_id\":\"p\",\"thread_id\":\"t2\",\"turn_id\":null}}],\"replayed\":false,\"lease_index_warning\":null,\"ok\":true}\n",
+      "compact": {
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "lease_id": "lease1",
+            "branch": "first",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease2",
+            "branch": "second",
+            "slice_id": "s2",
+            "generation": 1,
+            "state": "UNKNOWN",
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2",
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "ticket_defaults": {
+          "instance_id": "i"
+        }
+      },
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "branch": "first",
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "branch": "second",
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "mcp": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"slice_id\":\"s1\",\"branch\":\"first\",\"instance_id\":\"i\",\"state\":\"ACTIVE\"},{\"lease_id\":\"lease2\",\"slice_id\":\"s2\",\"branch\":\"second\",\"instance_id\":\"i\",\"state\":\"UNKNOWN\"}],\"ok\":true}\n",
+      "name": "common_instance"
+    },
+    {
+      "cli": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"request_id\":\"q\",\"branch\":\"dev\",\"instance_id\":\"one\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"generation\":1,\"state\":\"ACTIVE\",\"attempt_id\":\"a1\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease1\",\"generation\":1,\"instance_id\":\"one\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"attempt_id\":\"a1\",\"pool_instance_id\":\"p\",\"thread_id\":\"t1\",\"turn_id\":null}},{\"lease_id\":\"lease2\",\"request_id\":\"q\",\"branch\":\"dev\",\"instance_id\":\"two\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"generation\":1,\"state\":\"UNKNOWN\",\"attempt_id\":\"a2\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease2\",\"generation\":1,\"instance_id\":\"two\",\"run_id\":\"r\",\"slice_id\":\"s2\",\"attempt_id\":\"a2\",\"pool_instance_id\":\"p\",\"thread_id\":\"t2\",\"turn_id\":null}}],\"replayed\":false,\"lease_index_warning\":null,\"ok\":true}\n",
+      "compact": {
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "lease_id": "lease1",
+            "instance_id": "one",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1",
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "lease2",
+            "instance_id": "two",
+            "slice_id": "s2",
+            "generation": 1,
+            "state": "UNKNOWN",
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2",
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "ticket_defaults": {
+          "branch": "dev"
+        }
+      },
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "instance_id": "one",
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "instance_id": "two",
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "mcp": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"slice_id\":\"s1\",\"branch\":\"dev\",\"instance_id\":\"one\",\"state\":\"ACTIVE\"},{\"lease_id\":\"lease2\",\"slice_id\":\"s2\",\"branch\":\"dev\",\"instance_id\":\"two\",\"state\":\"UNKNOWN\"}],\"ok\":true}\n",
+      "name": "common_branch"
+    },
+    {
+      "cli": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"request_id\":\"q\",\"branch\":\"root\",\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"generation\":1,\"state\":\"ACTIVE\",\"attempt_id\":\"a1\",\"binding\":{\"request_id\":\"q\",\"lease_id\":\"lease1\",\"generation\":1,\"instance_id\":\"i\",\"run_id\":\"r\",\"slice_id\":\"s1\",\"attempt_id\":\"a1\",\"pool_instance_id\":null,\"thread_id\":null,\"turn_id\":null}}],\"replayed\":false,\"lease_index_warning\":null,\"ok\":true}\n",
+      "compact": {
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "ticket_defaults": {
+          "branch": "root",
+          "instance_id": "i"
+        }
+      },
+      "input": {
+        "future": 1,
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {},
+            "branch": "root",
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          }
+        ]
+      },
+      "mcp": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"lease1\",\"slice_id\":\"s1\",\"branch\":\"root\",\"instance_id\":\"i\",\"state\":\"ACTIVE\"}],\"ok\":true}\n",
+      "name": "single"
+    },
+    {
+      "error": "Invalid ticket defaults",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "generation": 1,
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_default"
+    },
+    {
+      "error": "Duplicate compact ticket identity",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "request_id": "q",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "duplicate_ticket"
+    },
+    {
+      "error": "Duplicate compact ticket identity",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "branch": "dev",
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "duplicate_default"
+    },
+    {
+      "error": "Duplicate compact ticket identity",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "lease_id": "lease1",
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "duplicate_binding"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "NOT_REAL"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_state"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 0,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_generation"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": false
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_binding"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_request"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": null,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_replay"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "ok": false,
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_ok"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "lease_index_warning": 42,
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease2",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "bad_warning"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": []
+      },
+      "name": "empty"
+    },
+    {
+      "error": "INVALID_JOB_RECEIPT",
+      "input": {
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "ticket_defaults": {
+          "branch": "dev",
+          "instance_id": "i"
+        },
+        "tickets": [
+          {
+            "attempt_id": "a1",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t1"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s1",
+            "state": "ACTIVE"
+          },
+          {
+            "attempt_id": "a2",
+            "binding": {
+              "pool_instance_id": "p",
+              "thread_id": "t2"
+            },
+            "generation": 1,
+            "lease_id": "lease1",
+            "slice_id": "s2",
+            "state": "UNKNOWN"
+          }
+        ]
+      },
+      "name": "repeated_lease"
+    }
+  ],
+  "source": "contracts.cli.receipt_contract.restore_submit_result + compact_submit_result + encode_cli_receipt"
+}
