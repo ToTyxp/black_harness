@@ -1,0 +1,167 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "checks": [
+    {
+      "id": "check_fast", "state": "工程核验", "owner": "cmd/bbx-check", "gate": "fast",
+      "trigger": "候选树改变", "scope": "按检查入口汇总错误和进程退出状态",
+      "evidence": "逐项诊断和退出码", "reject": "一项失败却整体返回成功"
+    },
+    {
+      "id": "check_repo_layout", "state": "工程核验", "owner": "internal/check/source", "gate": "fast",
+      "trigger": "新增文件或配置，发布时另验产物", "scope": "准入目录、文件上限、Go 实现及声明式资产",
+      "evidence": "实际路径、大小和违规语法位置", "reject": "无扩展脚本或越界文件进入候选"
+    },
+    {
+      "id": "check_box_boundaries", "state": "工程核验", "owner": "internal/check/architecture", "gate": "fast",
+      "trigger": "包或导入改变", "scope": "四层方向、盒隔离、测试与生产边界",
+      "evidence": "源文件和导入链", "reject": "盒直接调用邻盒"
+    },
+    {
+      "id": "check_primitives_ssot", "state": "工程核验", "owner": "internal/check/architecture", "gate": "fast",
+      "trigger": "原语归属改变，首次交付时补调用者清单", "scope": "原语唯一归属，实际复用至少跨两盒或两层",
+      "evidence": "重复声明反例和调用方清单", "reject": "相同原语另起一份实现"
+    },
+    {
+      "id": "check_architecture_docs", "state": "工程核验", "owner": "internal/check/catalog", "gate": "fast",
+      "trigger": "模块或文档改变，交付业务时补代码清单", "scope": "docs/architecture.md 记录四层归属",
+      "evidence": "层名和模块路由", "reject": "架构文档缺层"
+    },
+    {
+      "id": "check_docs_and_notes", "state": "工程核验", "owner": "迁移负责人", "gate": "merge",
+      "trigger": "父提交与候选差异", "scope": "核对 docs/migration.md 的基线与获批删减项，人工复核修改理由",
+      "evidence": "父树、候选树、基线与评审结论", "reject": "浮动版本替代冻结提交"
+    },
+    {
+      "id": "check_test_suites", "state": "工程核验", "owner": "internal/check/catalog", "gate": "fast",
+      "trigger": "套件或测试文件改变", "scope": "原版检查与场景逐项认领，Go 测试分层",
+      "evidence": "tests/suites.json 和测试路径", "reject": "删除混合套件或遗漏所属层级"
+    },
+    {
+      "id": "check_no_test_backdoors", "state": "工程核验", "owner": "internal/check/architecture", "gate": "unit",
+      "trigger": "生产或测试代码改变", "scope": "禁止生产依赖测试、跳过与无运行结果，另审断言有效性",
+      "evidence": "静态依赖和本轮测试事件", "reject": "空测试集冒充成功"
+    },
+    {
+      "id": "check_hardcoding_ssot", "state": "工程核验", "owner": "工程围栏负责人", "gate": "merge",
+      "trigger": "策略或默认值改变", "scope": "核对 check-policy.json 与源码引用，首次业务配置另建归属表",
+      "evidence": "配置差异和重复定义评审记录", "reject": "分支硬编码同一策略的备用值"
+    },
+    {
+      "id": "check_lifecycle_coverage", "state": "工程核验", "owner": "测试负责人", "gate": "integration",
+      "trigger": "新建临时目录、进程或长期资源", "scope": "候选隔离和资源释放，业务接入时补生命周期登记",
+      "evidence": "成功与失败后目录、进程和索引对比", "reject": "失败后污染下一次验收"
+    },
+    {
+      "id": "check_handoff_contracts", "state": "待迁移", "owner": "contracts/ports", "gate": "integration",
+      "trigger": "首次绑定公开 Port", "scope": "在依赖检查之上核对绑定类型、最小交接值与错误语义",
+      "evidence": "调用和接收双方的公开回执", "reject": "以私有状态代替端口交接"
+    },
+    {
+      "id": "check_mcp_schemas", "state": "待迁移", "owner": "contracts/cli", "gate": "system",
+      "trigger": "首次导出 MCP 工具", "scope": "16.0 工具集合、参数 Schema 与宿主校验兼容性",
+      "evidence": "工具清单及合法和非法输入快照", "reject": "遗漏工具或放宽参数类型"
+    },
+    {
+      "id": "check_output_ssot", "state": "待迁移", "owner": "contracts/cli", "gate": "system",
+      "trigger": "首次提供 CLI 或 MCP 输出", "scope": "输出所有权、历史过滤、失败和超限投影",
+      "evidence": "CLI 与 MCP 同输入输出及退出码", "reject": "缺必需字段或截断导致非法 JSON"
+    },
+    {
+      "id": "check_guard_ssot", "state": "待迁移", "owner": "boxes/security_guard", "gate": "integration",
+      "trigger": "首次提供守卫策略", "scope": "守卫规则、环境和编排确认清单一致",
+      "evidence": "策略与公开准入判例", "reject": "调用方另设默认权限"
+    },
+    {
+      "id": "check_model_policy", "state": "待迁移", "owner": "boxes/codex_runner", "gate": "unit",
+      "trigger": "首次提供模型策略", "scope": "只用固定输入核对模型与档位策略、计划示例",
+      "evidence": "固定输入、策略版本和路由结果", "reject": "示例与运行时路由不一致"
+    },
+    {
+      "id": "check_review_ssot", "state": "待迁移", "owner": "boxes/review_engine", "gate": "unit",
+      "trigger": "首次提供审查策略", "scope": "模式路由、模板与信封构造归属",
+      "evidence": "固定输入与审查信封", "reject": "另一个盒复制路由规则"
+    }
+  ],
+  "suites": [
+    {
+      "id": "security-guard", "state": "待迁移", "owner": "boxes/security_guard", "gate": "unit",
+      "trigger": "守卫交付", "scope": "凭据、宿主认证、锁、委派、沙箱和审批",
+      "evidence": "路径判例与 subagent_lock.cases.json 对照", "reject": "越界委派获准"
+    },
+    {
+      "id": "conductor-and-observer", "state": "待迁移", "owner": "boxes/conductor", "gate": "integration",
+      "trigger": "编排规则或中继交付", "scope": "保留编排提示词、AGY 计量与中继控制",
+      "evidence": "冻结规则文本和固定响应下的事件序列", "reject": "漏记中继失败"
+    },
+    {
+      "id": "codex-runner", "state": "待迁移", "owner": "boxes/codex_runner", "gate": "integration",
+      "trigger": "运行器交付", "scope": "模型协议、热池准入、回合、流复用和停止",
+      "evidence": "可控响应、时钟与故障轨迹，实模生成另验", "reject": "停止未知却释放占用"
+    },
+    {
+      "id": "lease-kernel", "state": "待迁移", "owner": "boxes/worktree_occ", "gate": "integration",
+      "trigger": "租约交付", "scope": "保留互斥、授权、宿主看门、中断与组恢复",
+      "retire": "仅供版本回滚的租约侧表",
+      "evidence": "冲突、续租和恢复后的公开状态", "reject": "冲突请求同时获准"
+    },
+    {
+      "id": "occ-core", "state": "待迁移", "owner": "boxes/worktree_occ", "gate": "integration",
+      "trigger": "候选验测交付", "scope": "工作树、快照、预算、上下文、批量编辑、重铸、复验、交接与恢复",
+      "retire": "旧实体克隆",
+      "evidence": "真实 Git 树、基线、读写集和验测回执", "reject": "使用已漂移的验测结果"
+    },
+    {
+      "id": "occ-gc", "state": "待迁移", "owner": "boxes/worktree_occ", "gate": "integration",
+      "trigger": "回收入口交付", "scope": "保留四桶引用、干跑零造锁、活跃委派保护与冷归档",
+      "retire": "旧 jj 清收",
+      "evidence": "回收前后引用、锁和永久证据", "reject": "干跑造锁或清掉活跃引用"
+    },
+    {
+      "id": "occ-plan-tree", "state": "待迁移", "owner": "boxes/worktree_occ", "gate": "integration",
+      "trigger": "计划树交付", "scope": "委派生命周期、分支合流与清理",
+      "evidence": "父子任务关系、合流和清理回执", "reject": "未完成委派被清除"
+    },
+    {
+      "id": "review-engine", "state": "待迁移", "owner": "boxes/review_engine", "gate": "unit",
+      "trigger": "审查入口交付", "scope": "预检、模式选择、归档、新鲜度与刷新",
+      "evidence": "固定审查结果和提交 ID，实模语义结论另验", "reject": "沿用过期回执"
+    },
+    {
+      "id": "cli-and-protocol", "state": "待迁移", "owner": "contracts/cli", "gate": "unit",
+      "trigger": "首个契约、账本或语汇交付", "scope": "命令语法、MCP 桥接、回执、事实账本、端口、语汇与原语",
+      "evidence": "冻结输入、前置状态、错误、退出码、输出和副作用", "reject": "路径规则或公开错误码漂移"
+    },
+    {
+      "id": "repo-fences", "state": "工程核验", "owner": "internal/check", "gate": "unit",
+      "trigger": "工程围栏、文档或测试调度改变", "scope": "静态规则、架构文档、运行器与清单自测",
+      "evidence": "正反例、逐包原始覆盖块及独立运行事件", "reject": "遗漏一个包仍报告全覆盖"
+    },
+    {
+      "id": "dirty-rollback", "state": "待迁移", "owner": "assembly", "gate": "system",
+      "trigger": "工作区写入与中断恢复交付", "scope": "保留脏工作区保护、失败原子性和正常中断恢复",
+      "retire": "版本回滚、M2 与 HEAD 双向切换及其前滚对账",
+      "evidence": "故障注入前后工作区、引用与恢复终态", "reject": "恢复丢失既有未提交修改"
+    },
+    {
+      "id": "assembly-release-smoke", "state": "待迁移", "owner": "assembly", "gate": "system",
+      "trigger": "发布入口交付", "scope": "保留快照构建、发布切换、运行时端口和冒烟测试",
+      "retire": "跨代稳定名单",
+      "evidence": "构建来源、发布快照和端口回执", "reject": "切换混用不同快照"
+    },
+    {
+      "id": "assembly-mcp-and-hooks", "state": "待迁移", "owner": "assembly", "gate": "system",
+      "trigger": "MCP、宿主钩子或观测数据交付", "scope": "桥接、确认安装、账本和跨语言观测",
+      "evidence": "真实入口的输出和原版 Observer 读取本轮数据的结果", "reject": "默认状态误含历史或观测改写事实"
+    },
+    {
+      "id": "assembly-occ-delivery", "state": "待迁移", "owner": "assembly", "gate": "system",
+      "trigger": "交付流程可用", "scope": "建支、派工、等待、验测、审查、合入、中止、恢复与清理",
+      "evidence": "任务与提交 ID、验测及合入回执，实模任务另列耗时与成本", "reject": "未完成审查即允许合入"
+    },
+    {
+      "id": "observer-node", "state": "原仓待验", "owner": "原版 bbx-observer", "gate": "system",
+      "trigger": "Go 实际生成观测数据", "scope": "原仓只读入口核对分支、合入证据、日 JSONL 和热池状态",
+      "evidence": "本轮任务 ID、时间轴、告警、终态与观测前后数据比较", "reject": "只读旧事件或通过转换器代验"
+    }
+  ]
+}
