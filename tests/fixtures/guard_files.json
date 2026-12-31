@@ -1,0 +1,166 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.validate_bbx_paths",
+  "cwd": "/example",
+  "cases": [
+    {
+      "cmd": "status",
+      "args": {
+        "repo": "/example"
+      },
+      "expected": null
+    },
+    {
+      "cmd": "consult",
+      "args": {
+        "prompt": "guide.md"
+      },
+      "expected": null
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "prompt": "guide.md",
+        "out": "report.json"
+      },
+      "expected": null
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "prompt": "wt-sample/doc.md"
+      },
+      "expected": "BBX input files must be outside branch and slice worktrees."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "prompt": ".bbx-worktrees-demo/children/b/docs"
+      },
+      "expected": "BBX input files must be outside branch and slice worktrees."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": ".bbx-worktrees-demo/run/wt-one/report.json"
+      },
+      "expected": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": ".git/HEAD"
+      },
+      "expected": "BBX file operand touches a protected or invalid path."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": "  "
+      },
+      "expected": "BBX file operand touches a protected or invalid path."
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/child/doc.md"
+      },
+      "child": "/child",
+      "expected": "BBX review output must be outside the branch worktree."
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/other/doc.md"
+      },
+      "child": "/child",
+      "expected": null
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/other/wt-task/a"
+      },
+      "expected": "BBX review output must be outside the branch worktree."
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/other/.bbx-worktrees-id/children/feature/a"
+      },
+      "expected": "BBX review output must be outside the branch worktree."
+    },
+    {
+      "cmd": "submit",
+      "args": {
+        "slices": [
+          {
+            "edits": []
+          }
+        ]
+      },
+      "expected": "Invalid inline edits or unverifiable slice scope."
+    },
+    {
+      "cmd": "status",
+      "args": {
+        "repo": "bad\u0000repo"
+      },
+      "expected": "BBX file operands cannot be verified."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": "bad\u0000output"
+      },
+      "expected": "BBX file operands cannot be verified."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": "/other/bbx-reviews/r"
+      },
+      "archive": false,
+      "expected": "BBX review archives are reserved for review publication."
+    },
+    {
+      "cmd": "exec",
+      "args": {
+        "repo": "/example",
+        "out": "/other/bbx-reviews/r"
+      },
+      "archive": true,
+      "expected": "BBX review archives are reserved for review publication."
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/other/bbx-reviews/r"
+      },
+      "archive": false,
+      "expected": "BBX review archives are reserved for review publication."
+    },
+    {
+      "cmd": "review",
+      "args": {
+        "repo": "/example",
+        "out": "/other/bbx-reviews/r"
+      },
+      "archive": true,
+      "expected": null
+    }
+  ]
+}
