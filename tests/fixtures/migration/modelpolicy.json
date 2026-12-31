@@ -1,0 +1,8 @@
+{
+  "package": "contracts/policies/modelpolicy",
+  "suite": "codex-runner",
+  "source": ["contracts/policies/model_policy.py"],
+  "fixture": "tests/fixtures/modelpolicy.json",
+  "contract": "TestModelPolicyContract",
+  "integration": "tests/integration/modelpolicy_test.go"
+}

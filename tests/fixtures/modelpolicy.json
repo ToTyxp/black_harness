@@ -1,0 +1,10 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "contracts.policies.model_policy.resolve_role_turn_policy + resolve_turn_timeouts, model-policy.json",
+  "cases": [
+    {"role":"worker","effort":null,"tier":null,"selected":"medium","preference":["ultrafast","fast"],"soft":600,"max":1200},
+    {"role":"exec","effort":null,"tier":null,"selected":null,"preference":["ultrafast","fast"],"soft":600,"max":1200},
+    {"role":"review","effort":" MAX ","tier":" FLEX ","selected":"max","preference":["flex"],"soft":1200,"max":2400},
+    {"role":"worker","effort":"max","tier":null,"error":"Invalid worker reasoning effort: 'max'"}
+  ]
+}
