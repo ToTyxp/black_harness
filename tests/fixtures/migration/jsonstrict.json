@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/jsonstrict",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/json_strict.py"],
+  "fixture": "tests/fixtures/jsonstrict.json",
+  "contract": "TestStrictJSONContract",
+  "integration": "tests/integration/jsonstrict_test.go"
+}

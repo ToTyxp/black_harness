@@ -1,0 +1,11 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {"raw":"{\"a\":{},\"消息\":[true,null,1.25,\"🎫\"]}","canonical":"{\"a\":{},\"消息\":[true,null,1.25,\"🎫\"]}"},
+    {"raw":"\"\\ud83d\\ude42\"","canonical":"\"🙂\""},
+    {"raw":"{\"a\":0,\"\\u0061\":1}","phase":"mcp","code":"DUPLICATE_KEY","exit":2,"message":"Duplicate JSON key: a"},
+    {"raw":"[","phase":"cli","code":"INVALID_JSON","exit":2,"message":"Expecting value: line 1 column 2 (char 1)"},
+    {"raw":"\"\\ud800\"","phase":"mcp","code":"INVALID_JSON","exit":2,"message":"'utf-8' codec can't encode character '\\ud800' in position 0: surrogates not allowed"},
+    {"raw":"1e999","phase":"mcp","code":"INVALID_JSON","exit":2,"message":"Non-finite JSON number: 1e999"}
+  ]
+}
