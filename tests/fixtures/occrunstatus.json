@@ -1,0 +1,134 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "run_id": "x",
+    "target_ref": "refs/heads/feat/a",
+    "planned_slices": [
+      "a",
+      "b"
+    ],
+    "base_sha": "sha",
+    "goal": "build",
+    "child_wt": "child",
+    "slices": {
+      "a": {
+        "staged_oid": "s",
+        "ready": true,
+        "rounds": [
+          {
+            "round_id": 1
+          },
+          {
+            "round_id": 2
+          }
+        ]
+      }
+    },
+    "landed": {
+      "landed_oid": "end",
+      "slice_heads": {
+        "b": "b"
+      }
+    }
+  },
+  "cases": [
+    {
+      "history": true,
+      "expected": {
+        "branches": [],
+        "runs": [
+          {
+            "run_id": "x",
+            "target_ref": "refs/heads/feat/a",
+            "branch": "feat/a",
+            "child_wt": "child",
+            "base_sha": "sha",
+            "goal": "build",
+            "state": "stale",
+            "planned_slices": [
+              "a",
+              "b"
+            ],
+            "total_slices": 2,
+            "ready_slices": 2,
+            "staged_slices": 1,
+            "landed_oid": "end",
+            "merged_verified_sha": null
+          }
+        ],
+        "total_runs": 1,
+        "merges": [],
+        "total_merges": 0
+      },
+      "slice": {
+        "run": {
+          "base_sha": "sha",
+          "child_wt": "child",
+          "goal": "build",
+          "landed": {
+            "landed_oid": "end",
+            "slice_heads": {
+              "b": "b"
+            }
+          },
+          "planned_slices": [
+            "a",
+            "b"
+          ],
+          "run_id": "x",
+          "slices": {
+            "a": {
+              "ready": true,
+              "rounds": [
+                {
+                  "round_id": 1
+                },
+                {
+                  "round_id": 2
+                }
+              ],
+              "staged_oid": "s"
+            }
+          },
+          "target_ref": "refs/heads/feat/a"
+        }
+      }
+    },
+    {
+      "history": false,
+      "expected": {
+        "branches": []
+      },
+      "slice": {
+        "run": {
+          "base_sha": "sha",
+          "child_wt": "child",
+          "goal": "build",
+          "landed": {
+            "landed_oid": "end",
+            "slice_heads": {
+              "b": "b"
+            }
+          },
+          "planned_slices": [
+            "a",
+            "b"
+          ],
+          "run_id": "x",
+          "slices": {
+            "a": {
+              "ready": true,
+              "rounds": [
+                {
+                  "round_id": 2
+                }
+              ],
+              "staged_oid": "s"
+            }
+          },
+          "target_ref": "refs/heads/feat/a"
+        }
+      }
+    }
+  ]
+}
