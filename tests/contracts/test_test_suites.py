@@ -274,12 +274,15 @@ class SuiteOwnershipTests(_SuiteFixture):
 
 
 class SuiteDocumentationTests(_SuiteFixture):
-    guide = "docs/guide.md"
+    guide = "docs/lifecycle.md"
     postmortem = "docs/postmortem/0001-example.md"
 
     def setUp(self):
         super().setUp()
         self.write("doc-budgets.json", "{}")
+        for kind in ("architecture-overview", "architecture-domain", "philosophy",
+                     "governance-reference", "postmortem-index", "postmortem"):
+            self.write(f".agents/skills/bbx-doc-writing/templates/{kind}.md", f"# {kind}\n")
         self.write(_ASSEMBLY)
         self.write(_NODE)
         self.write("tests/_support/nested/helper.py")
@@ -292,24 +295,31 @@ class SuiteDocumentationTests(_SuiteFixture):
         actual = [(gate, issue.file, issue.line) for gate, issue in findings]
         self.assertCountEqual(actual, expected, findings)
 
+    def write_guide(self, content):
+        self.write(self.guide, "---\ndescription: Check resource lifecycle rules and test suites.\n"
+                   "kind: governance-reference\n---\n" + content)
+
     def write_postmortem(self, guards):
-        self.write(self.postmortem, "## Executive summary\n\nExample incident.\n\n"
+        self.write(self.postmortem, "---\ndescription: Review the example incident and its guardrails.\n"
+                   "kind: postmortem\n---\n"
+                   "## Executive summary\n\nExample incident.\n\n"
                    "## Guardrails\n\n" + guards + "\n")
 
     def test_concrete_python_and_node_links_are_rejected_at_use(self):
         for target in (_CONTRACT, _ASSEMBLY, _NODE, "tests/_support/nested/helper.py"):
-            for link in (f"[source](../{target}#L1)", f"[source][ref]\n\n[ref]: ../{target}"):
+            for link, gates in ((f"[source](../{target}#L1)", ("test-doc-link", "volatile-ref")),
+                                (f"[source][ref]\n\n[ref]: ../{target}", ("test-doc-link",))):
                 with self.subTest(link=link):
-                    self.write(self.guide, f"# Guide\n\n{link}\n")
-                    self.assert_findings(("test-doc-link", self.guide, 3))
+                    self.write_guide(f"# Guide\n\n{link}\n")
+                    self.assert_findings(*((gate, self.guide, 7) for gate in gates))
 
     def test_reference_followed_by_chinese_prose_checks_target_at_use(self):
         for target, gate in ((_NODE, "test-doc-link"), (_CONTRACT, "test-doc-link"),
                              (f"{_INDEX}#absent", "test-suite-anchor"),
                              (_INDEX, "test-suite-anchor")):
             with self.subTest(target=target):
-                self.write(self.guide, f"# Guide\n\n[读取器测试][ref]检查数据。\n\n[ref]: ../{target}\n")
-                self.assert_findings((gate, self.guide, 3))
+                self.write_guide(f"# Guide\n\n[读取器测试][ref]检查数据。\n\n[ref]: ../{target}\n")
+                self.assert_findings((gate, self.guide, 7))
 
     def test_concrete_paths_and_modules_in_prose_and_commands(self):
         for content, line in ((f"`{_CONTRACT}:12`", 1),
@@ -321,8 +331,8 @@ class SuiteDocumentationTests(_SuiteFixture):
                               (f"```sh\npython3 {_ASSEMBLY}\n```", 2),
                               ("```sh\npython3 -m unittest tests.assembly.test_beta\n```", 2)):
             with self.subTest(content=content):
-                self.write(self.guide, content + "\n")
-                self.assert_findings(("test-doc-link", self.guide, line))
+                self.write_guide(content + "\n")
+                self.assert_findings(("test-doc-link", self.guide, line + 4))
 
     def test_root_documents_and_active_notes_enforce_both_rules(self):
         expected = []
@@ -337,10 +347,10 @@ class SuiteDocumentationTests(_SuiteFixture):
         self.assert_findings(*expected)
 
     def test_directories_globs_and_suite_commands_are_allowed(self):
-        self.write(self.guide, "[contracts](../tests/contracts/) and `tests/assembly/`\n\n"
-                   "`tests/contracts/test_*.py` and `tests.contracts.test_*`\n\n"
-                   "```sh\nnode --test bbx-observer/tests/*.test.mjs\n"
-                   "python3 scripts/run_tests_parallel.py --suite sample-1\n```\n")
+        self.write_guide("[contracts](../tests/contracts/) and `tests/assembly/`\n\n"
+                         "`tests/contracts/test_*.py` and `tests.contracts.test_*`\n\n"
+                         "```sh\nnode --test bbx-observer/tests/*.test.mjs\n"
+                         "python3 scripts/run_tests_parallel.py --suite sample-1\n```\n")
         self.assert_findings()
 
     def test_archived_notes_and_conductor_examples_are_exempt(self):
@@ -355,12 +365,12 @@ class SuiteDocumentationTests(_SuiteFixture):
             target = f"../{_INDEX}{fragment}"
             for link in (f"[suite]({target})", f"[suite][ref]\n\n[ref]: {target}"):
                 with self.subTest(link=link):
-                    self.write(self.guide, f"# Guide\n\n{link}\n")
-                    self.assert_findings(("test-suite-anchor", self.guide, 3))
+                    self.write_guide(f"# Guide\n\n{link}\n")
+                    self.assert_findings(("test-suite-anchor", self.guide, 7))
 
     def test_populated_python_and_node_suite_links_are_allowed(self):
-        self.write(self.guide, f"[Python](../{_INDEX}#sample-1) and [Node][observer]\n\n"
-                   f"[observer]: ../{_INDEX}#observer-node\n")
+        self.write_guide(f"[Python](../{_INDEX}#sample-1) and [Node][observer]\n\n"
+                         f"[observer]: ../{_INDEX}#observer-node\n")
         self.assert_findings()
 
     def test_postmortem_accepts_direct_and_used_reference_suite_links(self):
@@ -387,7 +397,7 @@ class SuiteDocumentationTests(_SuiteFixture):
                        f"[ref]: {target}\n\n## Details\n\n[suite][ref]"):
             with self.subTest(guards=guards):
                 self.write_postmortem(guards)
-                self.assert_findings(("postmortem", self.postmortem, 5))
+                self.assert_findings(("postmortem", self.postmortem, 9))
 
     def test_postmortem_invalid_anchors_fail_both_checks(self):
         for fragment in ("", "#absent"):
@@ -395,23 +405,23 @@ class SuiteDocumentationTests(_SuiteFixture):
             for guards in (f"[suite]({target})", f"[suite][ref]\n\n[ref]: {target}"):
                 with self.subTest(guards=guards):
                     self.write_postmortem(guards)
-                    self.assert_findings(("test-suite-anchor", self.postmortem, 7),
-                                         ("postmortem", self.postmortem, 5))
+                    self.assert_findings(("test-suite-anchor", self.postmortem, 11),
+                                         ("postmortem", self.postmortem, 9))
 
     def test_postmortem_suite_must_match_a_real_test_file(self):
         self.write_postmortem(f"[suite](../../{_INDEX}#sample-1)")
         (self.root / _CONTRACT).unlink()
-        self.assert_findings(("test-suite-anchor", self.postmortem, 7),
-                             ("postmortem", self.postmortem, 5))
+        self.assert_findings(("test-suite-anchor", self.postmortem, 11),
+                             ("postmortem", self.postmortem, 9))
 
     def test_postmortem_test_source_is_not_a_guard(self):
         self.write_postmortem(f"[source](../../{_CONTRACT})")
-        self.assert_findings(("test-doc-link", self.postmortem, 7),
-                             ("postmortem", self.postmortem, 5))
+        self.assert_findings(("test-doc-link", self.postmortem, 11),
+                             ("postmortem", self.postmortem, 9))
 
     def test_documents_and_static_guards_without_suite_index(self):
         self.index.unlink()
-        self.write(self.guide, "See `tests/contracts/`.\n")
+        self.write_guide("See `tests/contracts/`.\n")
         with patch.object(test_suites, "load_suites") as load:
             for guard in ("scripts/checks/check_example.py", "hooks/pre-commit"):
                 with self.subTest(guard=guard):
