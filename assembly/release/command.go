@@ -43,7 +43,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, drain Dra
 		var result Receipt
 		result, err = Publish(ctx, cfg, drain)
 		if err == nil {
-			err = json.NewEncoder(stdout).Encode(result)
+			if err := json.NewEncoder(stdout).Encode(result); err != nil {
+				fmt.Fprintf(stderr, "Release %s published at %s. Writing the receipt failed (%v)\n", result.TargetSHA, result.Current, err)
+				return 1
+			}
 		}
 	}
 	if err != nil {
