@@ -27,6 +27,7 @@ func invalid(line int, msg string) *SyntaxError {
 type token struct {
 	text        string
 	line, depth int
+	decisions   int
 }
 
 type statement struct {
@@ -42,16 +43,35 @@ func namePart(r rune) bool {
 	return nameStart(r) || unicode.IsDigit(r) || unicode.IsMark(r)
 }
 
-func quoted(chars []rune, line int) (int, int, *SyntaxError) {
+func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError) {
 	q := chars[0]
 	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
 	start := line
+	cc := 0
 	i := 1
 	if triple {
 		i = 3
 	}
 	for ; i < len(chars); i++ {
 		switch chars[i] {
+		case '{', '}':
+			if !formatted {
+				continue
+			}
+			if i+1 < len(chars) && chars[i+1] == chars[i] {
+				i++
+				continue
+			}
+			if chars[i] == '}' {
+				return 0, line, 0, invalid(line, "unmatched '}'")
+			}
+			n, decisions, err := replacement(chars[i+1:], line)
+			if err != nil {
+				return 0, line, 0, err
+			}
+			cc += decisions
+			line += strings.Count(string(chars[i+1:i+1+n]), "\n")
+			i += n
 		case '\\':
 			i++
 			if i < len(chars) && chars[i] == '\n' {
@@ -59,19 +79,19 @@ func quoted(chars []rune, line int) (int, int, *SyntaxError) {
 			}
 		case '\n':
 			if !triple {
-				return 0, line, invalid(start, "unterminated string literal")
+				return 0, line, 0, invalid(start, "unterminated string literal")
 			}
 			line++
 		case q:
 			if !triple {
-				return i + 1, line, nil
+				return i + 1, line, cc, nil
 			}
 			if i+2 < len(chars) && chars[i+1] == q && chars[i+2] == q {
-				return i + 3, line, nil
+				return i + 3, line, cc, nil
 			}
 		}
 	}
-	return 0, line, invalid(start, "unterminated string literal")
+	return 0, line, 0, invalid(start, "unterminated string literal")
 }
 
 // Logical newlines inside brackets, strings, or explicit continuations must
@@ -128,11 +148,20 @@ func scan(source string) ([]statement, *SyntaxError) {
 		t := token{line: line, depth: len(stack)}
 		switch {
 		case c == '\'' || c == '"':
-			n, end, err := quoted(chars[start:], line)
+			formatted := false
+			if n := len(current.tokens); n > 0 && namePart(chars[start-1]) {
+				switch strings.ToLower(current.tokens[n-1].text) {
+				case "f", "fr", "rf", "t", "tr", "rt":
+					current.tokens = current.tokens[:n-1]
+					formatted = true
+				}
+			}
+			n, end, cc, err := quoted(chars[start:], line, formatted)
 			if err != nil {
 				return nil, err
 			}
 			line, i = end, start+n
+			t.decisions = cc
 			t.line = end
 			t.text = "'"
 		case asciiDigit(c) || c == '.' && i < len(chars) && asciiDigit(chars[i]):

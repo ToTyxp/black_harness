@@ -248,6 +248,7 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 func expressionCC(tokens []token) int {
 	cc := 0
 	for _, t := range tokens {
+		cc += t.decisions
 		switch t.text {
 		case "and", "or", "else":
 			cc++

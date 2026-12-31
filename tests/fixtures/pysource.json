@@ -777,6 +777,42 @@
       "line": 1,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/extra53.py",
+      "source": "f'bad {'",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra54.py",
+      "source": "def f(x): return f'{x if x else 0}'",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra55.py",
+      "source": "t'hi {name}'",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra56.py",
+      "source": "def f():\n    if x: return f'{a and b}'",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "src/extra57.py",
+      "source": "def f(a): return f'{a!r:\u003e{1+2}}'",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
     }
   ],
   "oracle": [

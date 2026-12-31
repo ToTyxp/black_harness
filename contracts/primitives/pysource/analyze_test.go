@@ -82,3 +82,28 @@ func TestPythonNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestReplacementFields(t *testing.T) {
+	for _, source := range []string{
+		"f'{}'", "f'}'", "f'{x+}'", "f'{x:{}}'", "f'{x:{'", "f'{x:'", "f'{(x}'",
+	} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"x.py": []byte(source)}); err == nil {
+			t.Errorf("accepted %q", source)
+		}
+	}
+	for _, test := range []struct {
+		body string
+		cc   int
+	}{
+		{"f'{{if x or y}} {table[\"x\"] if x else 1}'", 2},
+		{"fr'{v:{w or 2}}'", 2},
+		{"f'{(x != 2) and b=}'", 2},
+		{"t'{x or y}'", 2},
+		{"'{}'", 1},
+		{"f'{ {1: 2} }'", 1},
+	} {
+		if cc, name := pysource.PeakFunctionCC("def f(): return " + test.body); cc != test.cc || name != "f" {
+			t.Errorf("%s got cc=%d, fn=%s", test.body, cc, name)
+		}
+	}
+}

@@ -1,0 +1,57 @@
+package pysource
+
+import "strings"
+
+// replacement receives the text after a single opening brace. Ignore literal
+// formatting instructions, but visit replacement expressions nested in them.
+func replacement(chars []rune, line int) (int, int, *SyntaxError) {
+	depth := 0
+	end := -1
+	cc := 0
+	for i := 0; i < len(chars); i++ {
+		c := chars[i]
+		if end >= 0 && c == '{' {
+			n, child, err := replacement(chars[i+1:], line)
+			if err != nil {
+				return 0, 0, err
+			}
+			cc += child
+			i += n
+			continue
+		}
+		if end >= 0 && c != '}' {
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			n, _, _, err := quoted(chars[i:], line, false)
+			if err != nil {
+				return 0, 0, err
+			}
+			i += n - 1
+		case '(', '[', '{':
+			depth++
+		case ')', ']':
+			depth--
+		case ':', '!':
+			if depth == 0 && !(c == '!' && i+1 < len(chars) && chars[i+1] == '=') {
+				end = i
+			}
+		case '}':
+			if depth > 0 {
+				depth--
+				continue
+			}
+			if end < 0 {
+				end = i
+			}
+			text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(string(chars[:end])), "="))
+			parts, err := scan("(" + text + ")")
+			if text == "" || err != nil || len(parts) != 1 || expression(parts[0].tokens) != nil {
+				return 0, 0, invalid(line, "invalid replacement expression")
+			}
+			return i + 1, cc + expressionCC(parts[0].tokens), nil
+		}
+	}
+	return 0, 0, invalid(line, "unclosed replacement field")
+}
