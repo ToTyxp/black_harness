@@ -9,6 +9,7 @@ import (
 
 	"bbx-go/internal/check/affected"
 	"bbx-go/internal/check/candidate"
+	"bbx-go/internal/check/catalog"
 	"bbx-go/internal/check/inventory"
 	"bbx-go/internal/check/receipt"
 )
@@ -78,7 +79,7 @@ func (w workspace) checkIndex(rev string, record bool) error {
 		if err := w.unchanged(parent, policy); err != nil {
 			return err
 		}
-		if err := w.static(dir, policy, true); err != nil {
+		if err := w.static(dir, policy, catalog.Check); err != nil {
 			return err
 		}
 		if err := w.transitions(dir, rev, parent); err != nil {

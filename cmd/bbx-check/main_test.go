@@ -48,9 +48,12 @@ func TestFast(t *testing.T) {
 	if err := invoke(root, &out, "fast"); err != nil || !strings.Contains(out.String(), "fast OK") {
 		t.Fatal(err, out.String())
 	}
+	if err := invoke(root, &out, "release-check"); err == nil || !strings.Contains(err.Error(), "catalog") {
+		t.Fatalf("release entries missing: %v", err)
+	}
 	w, _ := open(root, &out)
 	b, _ := os.ReadFile(filepath.Join(root, policyFile))
-	if err := w.static(root, b, false); err != nil {
+	if err := w.static(root, b, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct{ file, content, want string }{

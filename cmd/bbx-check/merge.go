@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"bbx-go/internal/check/candidate"
+	"bbx-go/internal/check/catalog"
 	"bbx-go/internal/check/inventory"
 	"bbx-go/internal/check/merge"
 	"bbx-go/internal/check/receipt"
@@ -48,24 +49,26 @@ func (w workspace) history(rev string) error {
 			fmt.Fprintln(w.out, "unit N/A 无 Go 源文件")
 			return source.Check(dir, policy)
 		}
-		if err := w.static(dir, policy, false); err != nil {
+		if err := w.static(dir, policy, nil); err != nil {
 			return err
 		}
 		return w.changed(dir, tree, parent, packages)
 	})
 }
 
+func finalLayers() []string { return []string{"integration", "system", "race"} }
+
 func (w workspace) merge(base string) error {
 	return merge.Check(w.root, w.env, base, w.replay, func(rev string) error {
 		return candidate.Check(w.root, w.env, rev, func(dir, tree, parent string) error {
 			fmt.Fprintf(w.out, "final %s tree %s parent %s\n", rev, tree, parent)
-			return w.full(dir, []string{"integration", "system", "race"})
+			return w.full(dir, finalLayers(), catalog.CheckMerge)
 		})
 	})
 }
 
-func (w workspace) full(dir string, levels []string) error {
-	if err := w.fast(dir); err != nil {
+func (w workspace) full(dir string, levels []string, checkCatalog func(string) error) error {
+	if err := w.inspect(dir, checkCatalog); err != nil {
 		return err
 	}
 	packages, err := inventory.List(dir, w.env)

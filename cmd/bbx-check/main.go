@@ -86,7 +86,10 @@ func (w workspace) command(args []string) error {
 		}
 		switch args[0] {
 		case "fast":
-			return w.fast(w.root)
+			return w.inspect(w.root, catalog.Check)
+		case "release-check":
+			fmt.Fprintln(w.out, "release-check 仅核对静态规则和发布入口，运行结果与外部证据另验")
+			return w.inspect(w.root, catalog.CheckRelease)
 		case "unit":
 			return w.units("")
 		case "commit":
@@ -97,18 +100,18 @@ func (w workspace) command(args []string) error {
 			return w.merge("")
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration | system | race | merge [已验收目标]")
+	return fmt.Errorf("用法 bbx-check fast | release-check | unit [包导入路径] | commit [提交] | install | integration | system | race | merge [已验收目标]")
 }
 
-func (w workspace) fast(dir string) error {
+func (w workspace) inspect(dir string, checkCatalog func(string) error) error {
 	policy, err := os.ReadFile(filepath.Join(dir, policyFile))
 	if err != nil {
 		return err
 	}
-	return w.static(dir, policy, true)
+	return w.static(dir, policy, checkCatalog)
 }
 
-func (w workspace) static(dir string, policy []byte, checkCatalog bool) error {
+func (w workspace) static(dir string, policy []byte, checkCatalog func(string) error) error {
 	start := time.Now()
 	checks := []struct {
 		name  string
@@ -117,10 +120,10 @@ func (w workspace) static(dir string, policy []byte, checkCatalog bool) error {
 		{"source", func() error { return source.Check(dir, policy) }},
 		{"deps", func() error { return deps.Check(dir, policy, w.env) }},
 		{"architecture", func() error { return architecture.Check(dir) }},
-		{"catalog", func() error { return catalog.Check(dir) }},
+		{"catalog", func() error { return checkCatalog(dir) }},
 	}
 	for _, rule := range checks {
-		if rule.name == "catalog" && !checkCatalog {
+		if rule.name == "catalog" && checkCatalog == nil {
 			continue
 		}
 		if err := rule.check(); err != nil {
