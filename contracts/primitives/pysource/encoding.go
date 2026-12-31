@@ -1,8 +1,11 @@
 package pysource
 
 import (
+	"encoding/binary"
 	"regexp"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // CPython normalizes these source declarations before testing for a BOM
@@ -21,6 +24,9 @@ func sourceCodec(raw string) string {
 // The advisory and outline APIs already receive decoded source text.
 func decodeSource(raw []byte) (string, *SyntaxError) {
 	text := string(raw)
+	if strings.IndexByte(text, 0) >= 0 {
+		return "", invalid(1, "source code string cannot contain null bytes")
+	}
 	head := strings.TrimPrefix(text, "\uFEFF")
 	for range 2 {
 		i := strings.IndexAny(head, "\r\n")
@@ -53,6 +59,12 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		switch name {
 		case "utf-8", "utf8", "u8", "cp65001":
 			return text, nil
+		case "utf16", "utf-16":
+			return decodeWide(raw, binary.NativeEndian)
+		case "utf-16-le", "utf-16le":
+			return decodeWide(raw, binary.LittleEndian)
+		case "utf-16-be", "utf-16be":
+			return decodeWide(raw, binary.BigEndian)
 		case "ascii", "us-ascii", "us", "646":
 			if strings.IndexFunc(text, func(r rune) bool { return r > 127 }) >= 0 {
 				return "", invalid(0, "non-ASCII byte in ASCII source")
@@ -80,4 +92,30 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		return decoded.String(), nil
 	}
 	return text, nil
+}
+
+// An ASCII coding declaration can request a UTF-16 decoder even though
+// ordinary UTF-16 source files contain forbidden NUL bytes. Distinguish a
+// failed decode from a successfully decoded but ill-formed first statement.
+func decodeWide(raw []byte, order binary.ByteOrder) (string, *SyntaxError) {
+	if len(raw)%2 != 0 {
+		return "", invalid(0, "truncated UTF-16 source")
+	}
+	var decoded strings.Builder
+	for len(raw) > 0 {
+		r := rune(order.Uint16(raw))
+		raw = raw[2:]
+		if utf16.IsSurrogate(r) {
+			if len(raw) == 0 {
+				return "", invalid(0, "truncated UTF-16 pair")
+			}
+			r = utf16.DecodeRune(r, rune(order.Uint16(raw)))
+			if r == utf8.RuneError {
+				return "", invalid(0, "invalid UTF-16 pair")
+			}
+			raw = raw[2:]
+		}
+		decoded.WriteRune(r)
+	}
+	return decoded.String(), nil
 }

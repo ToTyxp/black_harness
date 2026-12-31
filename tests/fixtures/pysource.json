@@ -2105,6 +2105,54 @@
       "path": "src/mac-roman-0.py",
       "bytes": "IyBjb2Rpbmc6IG1hYy1yb21hbgp2YWx1ZT0ngIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8nCg==",
       "valid": true
+    },
+    {
+      "path": "src/wide0.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzCg==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/wide1.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzIAo=",
+      "valid": false
+    },
+    {
+      "path": "src/wide2.py",
+      "bytes": "IyBjb2Rpbmc6IHV0ZjE2CnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/wide3.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNi1sZQp4PTMK",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/wide4.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNi1iZQp4PTMK",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/wide5.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0zMgpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/wide6.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0zMi1sZQpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/wide7.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0zMi1iZQpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/wide8.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgrYCgo=",
+      "valid": false
     }
   ]
 }

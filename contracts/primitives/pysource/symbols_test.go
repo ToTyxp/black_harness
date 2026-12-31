@@ -32,6 +32,9 @@ func TestPythonSymbolsContract(t *testing.T) {
 	if symbols, ok := pysource.PythonSymbols("def bad("); ok || symbols != nil {
 		t.Fatalf("bad parse returned %v %v", symbols, ok)
 	}
+	if symbols, ok := pysource.PythonSymbols("def f(): pass\x00"); ok || symbols != nil {
+		t.Fatalf("NUL-bearing source returned %v %v", symbols, ok)
+	}
 	if symbols, ok := pysource.PythonSymbols("x = 1"); !ok || len(symbols) != 0 {
 		t.Fatalf("empty parse returned %v %v", symbols, ok)
 	}
