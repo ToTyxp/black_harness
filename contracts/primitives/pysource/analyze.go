@@ -119,8 +119,14 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			if irrefutable != 0 {
 				return invalid(irrefutable, "pattern makes remaining cases unreachable")
 			}
-			if kind == "case" && colon == 2 && identifier(tokens[1].text) {
-				irrefutable = line
+			if kind == "case" {
+				all, err := s.bindPattern(tokens[1:colon])
+				if err != nil {
+					return err
+				}
+				if all {
+					irrefutable = line
+				}
 			}
 			if err := checkCallKeywords(tokens); err != nil {
 				return err

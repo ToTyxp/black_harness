@@ -1938,6 +1938,223 @@
       "line": 4,
       "cc": 3,
       "function": "f"
+    },
+    {
+      "path": "review3.py",
+      "source": "match subject:\n    case (x, x): pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review4.py",
+      "source": "match x:\n    case x | 2: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review5.py",
+      "source": "match x:\n    case 1 | n: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review6.py",
+      "source": "match x:\n    case (x): pass\n    case 1: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review7.py",
+      "source": "match x:\n    case [a,*b,*c]: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review9.py",
+      "source": "def f(x):\n    match x:\n        case y: pass\n    def g(): nonlocal y\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review50.py",
+      "source": "match x:\n    case [a,b] | [b,a]: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review51.py",
+      "source": "match x:\n    case [a,b] | [a,c]: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review52.py",
+      "source": "match x:\n    case Point(x=x, y=y): pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review53.py",
+      "source": "match x:\n    case (x,): pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review54.py",
+      "source": "match x:\n    case {'k': y, **rest}: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review55.py",
+      "source": "match x:\n    case [x, [x]]: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review56.py",
+      "source": "match x:\n    case (1 | 2) as item: pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review57.py",
+      "source": "match x:\n    case [_,_]: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review58.py",
+      "source": "match x:\n    case [a,*b,[c,*d]]: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review59.py",
+      "source": "match x:\n    case Color.RED: pass\n    case Color.BLUE: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review60.py",
+      "source": "match x:\n    case (x) if x: pass\n    case 1: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review61.py",
+      "source": "match x:\n    case y as y: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review62.py",
+      "source": "match x:\n    case 1 | _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review63.py",
+      "source": "match x:\n    case 1 | _: pass\n    case 3: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review71.py",
+      "source": "match subject:\n    case 1 | 2: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review72.py",
+      "source": "match item:\n    case [a,b] if a and b: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review73.py",
+      "source": "match item:\n    case [1 | 2, x]: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review74.py",
+      "source": "match item:\n    case x, y: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review75.py",
+      "source": "match item:\n    case 1 as _: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review76.py",
+      "source": "match item:\n    case [x, 1 as x]: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review77.py",
+      "source": "match item:\n    case [x,,y]: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review78.py",
+      "source": "match item:\n    case 1 |: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review79.py",
+      "source": "match item:\n    case (x,x) | (x,x): pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
