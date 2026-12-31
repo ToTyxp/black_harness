@@ -68,3 +68,39 @@ func TestPythonSignatureDiagnostics(t *testing.T) {
 		{"def f(x=1, /, y=2, *, z): pass", 0, ""},
 	})
 }
+
+func TestPythonBlockDiagnostics(t *testing.T) {
+	checkSyntaxExamples(t, []syntaxExample{
+		{"if enabled:\npass", 2, "expected an indented block after 'if' statement on line 1"},
+		{"def use():\n", 1, "expected an indented block after function definition on line 1"},
+		{"class Task:\n", 1, "expected an indented block after class definition on line 1"},
+		{"async def f():\n    async for x in xs:\n", 2, "expected an indented block after 'for' statement on line 2"},
+		{"match value:\n", 1, "expected an indented block after 'match' statement on line 1"},
+		{"match value:\n    case x:\n", 2, "expected an indented block after 'case' statement on line 2"},
+		{"if (\n ok\n ):\npass", 4, "expected an indented block after 'if' statement on line 1"},
+		{"if: pass", 1, "invalid syntax"},
+		{"class: pass", 1, "invalid syntax"},
+		{"try x: pass", 1, "expected ':'"},
+		{"for x: pass", 1, "invalid syntax"},
+		{"if value: pass\nelse: pass\nelif other: pass", 3, "'elif' block follows an 'else' block"},
+		{"else: pass", 1, "invalid syntax"},
+		{"@decorator", 1, "invalid syntax"},
+		{"match x: pass", 1, "invalid syntax"},
+		{"match x:\n    pass", 2, "invalid syntax"},
+		{"case _: pass", 1, "invalid syntax"},
+		{"def f():\n    if True: pass\n    elif b: pass\n    else: pass", 0, ""},
+		{"match x:\n    case _: pass", 0, ""},
+		{"try: pass", 1, "expected 'except' or 'finally' block"},
+		{"try: pass\nelse: pass", 2, "expected 'except' or 'finally' block"},
+		{"try: pass\nnext()", 2, "expected 'except' or 'finally' block"},
+		{"except E: pass", 1, "invalid syntax"},
+		{"try: pass\nfinally: pass", 0, ""},
+		{"if (\n x\n ):\n", 3, "expected an indented block after 'if' statement on line 1"},
+		{"def f(\n a\n ):\n", 3, "expected an indented block after function definition on line 1"},
+		{"def f(\n a\n ):\npass", 4, "expected an indented block after function definition on line 1"},
+		{"if True:\n    pass\n  return 2", 3, "unindent does not match any outer indentation level"},
+		{"try: pass\nexcept* E:\n", 2, "expected an indented block after 'except*' statement on line 2"},
+		{"if x:\n    pass\n        work()", 3, "unexpected indent"},
+		{"if x:\n    pass\n    if y:\n        pass\n    next()", 0, ""},
+	})
+}

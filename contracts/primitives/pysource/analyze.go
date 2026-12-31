@@ -1,6 +1,7 @@
 package pysource
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -113,7 +114,7 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		}
 		kind, colon := header(tokens)
 		if (kind == "case") != s.cases || kind == "match" && colon+1 != len(tokens) {
-			return invalid(line, "expected a case block inside match")
+			return invalid(line, "invalid syntax")
 		}
 		if p.compile {
 			if irrefutable != 0 {
@@ -136,7 +137,7 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			}
 		}
 		if !follows(previous, kind) {
-			return invalid(line, "unexpected clause")
+			return unexpectedClause(previous, kind, line)
 		}
 		if kind == "except" {
 			group := colon > 1 && tokens[1].text == "*"
@@ -203,23 +204,54 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			continue
 		}
 		if len(p.lines) == 0 {
-			return invalid(line, "expected an indented block")
+			return missingBlock(kind, tokens, p.endLine)
 		}
 		next := p.lines[0]
 		if next.indent <= indent || next.prefixChars <= prefixChars {
-			return invalid(next.tokens[0].line, "expected an indented block")
+			return missingBlock(kind, tokens, next.tokens[0].line)
 		}
 		if err := p.block(child, next.indent, next.prefixChars, level+1); err != nil {
 			return err
+		}
+		// A child returns only on dedent. An intermediate indentation
+		// level therefore cannot start another statement in this block.
+		if len(p.lines) > 0 && p.lines[0].indent > indent {
+			return invalid(p.lines[0].tokens[0].line, "unindent does not match any outer indentation level")
 		}
 		if kind == "def" || kind == "class" {
 			p.symbols[index].EndLine = p.endLine
 		}
 	}
 	if !follows(previous, "") {
-		return invalid(p.endLine, "missing continuation clause")
+		return unexpectedClause(previous, "", p.endLine)
 	}
 	return nil
+}
+
+func missingBlock(kind string, header []token, line int) *SyntaxError {
+	var after string
+	switch kind {
+	case "def":
+		after = "function definition"
+	case "class":
+		after = "class definition"
+	default:
+		if kind == "except" && header[1].text == "*" {
+			kind = "except*"
+		}
+		after = "'" + kind + "' statement"
+	}
+	return invalid(line, fmt.Sprintf("expected an indented block after %s on line %d", after, header[0].line))
+}
+
+func unexpectedClause(previous, kind string, line int) *SyntaxError {
+	if previous == "try" {
+		return invalid(line, "expected 'except' or 'finally' block")
+	}
+	if previous == "else" && kind == "elif" {
+		return invalid(line, "'elif' block follows an 'else' block")
+	}
+	return invalid(line, "invalid syntax")
 }
 
 func follows(previous, kind string) bool {
@@ -288,7 +320,7 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		return scope{fn: fn, inFunction: true, async: async, bindings: s.childBindings(names)}, nil
 	case "class":
 		if len(args) == 0 || !identifier(args[0].text) {
-			return s, invalid(line, "expected class name")
+			return s, invalid(line, "invalid syntax")
 		}
 		s.bound[args[0].name] = true
 		if p.compile {
@@ -297,7 +329,7 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		s = scope{fn: s.fn, bindings: s.childBindings(map[string]bool{})}
 	case "else", "try", "finally":
 		if len(args) != 0 {
-			return s, invalid(line, "unexpected text before ':'")
+			return s, invalid(line, "expected ':'")
 		}
 	case "except":
 		if !validHandler(args) {
@@ -311,11 +343,11 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		}
 	default:
 		if len(args) == 0 {
-			return s, invalid(line, "missing expression")
+			return s, invalid(line, "invalid syntax")
 		}
 	}
 	if kind == "for" && (atDepth(args, 0, "in") <= 0 || args[len(args)-1].text == "in") {
-		return s, invalid(line, "expected target and iterable")
+		return s, invalid(line, "invalid syntax")
 	}
 	if kind == "if" || kind == "elif" || kind == "while" {
 		if atDepth(args, 0, "=") >= 0 {
