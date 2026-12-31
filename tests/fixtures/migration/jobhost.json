@@ -1,0 +1,8 @@
+{
+  "package": "assembly/jobhost",
+  "suite": "lease-kernel",
+  "source": ["assembly/bbx_job_host.py"],
+  "fixture": "tests/fixtures/jobhost.json",
+  "contract": "TestJobHostContract",
+  "integration": "tests/integration/jobhost_test.go"
+}
