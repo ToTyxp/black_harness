@@ -1,0 +1,52 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "sources": [
+    "contracts/ports/worktree_contract.py",
+    "tests/assembly/test_handoff_integrity_scenarios.py::test_status_history_defaults_and_branch_projection",
+    "tests/assembly/test_wave1a_budget_ledger_scenarios.py::test_identifier_rejections_before_dispatch",
+    "tests/assembly/test_assembly_branch_review.py::test_goal_only_batch_review_and_upsert_enforce_latest_protection",
+    "tests/assembly/test_assembly_branch_delivery.py::test_parallel_children_review_sync_merge_and_gc",
+    "tests/assembly/test_assembly_batch_smoke.py::test_snapshot_inline_submission_without_jj_or_worker",
+    "tests/assembly/test_assembly_batch_smoke.py::test_batch_protect_rejects_inline_rename_before_launch",
+    "tests/assembly/test_assembly_batch_smoke.py::test_wait_reuses_candidate_and_reverify_resumes_pending_stage",
+    "tests/assembly/test_assembly_blocked_recovery.py::test_snapshot_blocked_slice_recovery_and_pre_tool_guard",
+    "tests/contracts/test_occ_rebase_recast_recovery.py::test_recast_withdraws_publishable_stage_without_replay",
+    "tests/contracts/test_occ_stage_recovery.py::test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage",
+    "tests/contracts/test_occ_gc.py"
+  ],
+  "version": "16.0",
+  "branch": "feat/workflow",
+  "target": "refs/heads/feat/workflow",
+  "base": "refs/heads/main",
+  "gate": "test -s result",
+  "goal": "Write result",
+  "protected": "README.md",
+  "initial_version": 1,
+  "history": ["runs","total_runs","merges","total_merges"],
+  "inline": [
+    {
+      "slice_id":"direct",
+      "intent":"Create result",
+      "scope":{"allowed":["result"]},
+      "edits":[{"op":"create","path":"result","new":"done\n"}],
+      "verify_cmd":"test -s result"
+    }
+  ],
+  "result":"done\n",
+  "denied":[
+    {
+      "slice_id":"move","spec":{
+        "intent":"Rename",
+        "scope":{"allowed":["README.md","guide.md"]},
+        "edits":[{"op":"rename","from_path":"README.md","path":"guide.md"}],
+        "verify_cmd":"true"
+      }
+    }
+  ],
+  "cases":[
+    {"command":"branch","args":["--branch","feat/test","--gate","true","--goal","test","--base","dev"],"exit":1,"phase":"child","code":"BAD_BASE_BRANCH"},
+    {"command":"branch","args":["--branch","feat/test","--gate","true","--goal","test","--protect","../outside"],"exit":1,"phase":"child","code":"BAD_BRANCH_CONTRACT"},
+    {"command":"reverify","args":["batch","bad.lock"],"exit":1,"phase":"worktree","code":"BAD_SLICE_ID"},
+    {"command":"update-spec","args":["batch","s1","--patch","-"],"input":"{\"scope\":{\"allowed\":[]}}","exit":2,"phase":"cli","code":"INVALID_ARGUMENTS"}
+  ]
+}
