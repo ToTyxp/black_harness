@@ -1,0 +1,45 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "apply": false,
+      "expected": {
+        "clones": [],
+        "removed_clones": [],
+        "graphs": [],
+        "removed_graphs": [],
+        "refs": [],
+        "removed_refs": [],
+        "branches": [],
+        "removed_branches": [],
+        "children": [],
+        "removed_children": [],
+        "directories": [],
+        "removed_directories": [],
+        "locks": [],
+        "removed_locks": [],
+        "leases": [],
+        "removed_leases": [],
+        "archives": [],
+        "removed_archives": [],
+        "cows": [],
+        "removed_cows": [],
+        "reviews": [],
+        "removed_reviews": [],
+        "consults": [],
+        "removed_consults": [],
+        "probes": [],
+        "removed_probes": [],
+        "sealed_instances": [],
+        "historical_worktrees": [],
+        "warnings": [],
+        "orphan_ref_buckets": {
+          "active": 0,
+          "disposed": 0,
+          "orphan_reachable": 0,
+          "orphan_unreachable": 0
+        }
+      }
+    }
+  ]
+}
