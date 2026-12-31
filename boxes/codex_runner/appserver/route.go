@@ -127,6 +127,8 @@ type TurnRoute struct {
 	dispatches                 map[dispatchKey]bool
 	revision                   int
 	changed                    chan struct{}
+	queue                      []Message
+	detaching                  bool
 }
 
 func NewTurnRoute() *TurnRoute {
