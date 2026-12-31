@@ -1,0 +1,261 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "mode": "fresh",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": []
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": true
+    },
+    {
+      "mode": "stopped",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [],
+        "claimed": true,
+        "host_released": true
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": true
+    },
+    {
+      "mode": "claimed",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [],
+        "claimed": true
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    },
+    {
+      "mode": "camp",
+      "run": {
+        "request": {},
+        "camp_pid": 1
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [],
+        "claimed": true
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": true
+    },
+    {
+      "mode": "unreleased",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [],
+        "claimed": true
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    },
+    {
+      "mode": "bound",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": []
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": "turn",
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    },
+    {
+      "mode": "prior",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [
+          {
+            "lease_id": "L",
+            "generation": 1,
+            "dispatch_kind": "worker",
+            "budget": {
+              "attempt_id": "A"
+            },
+            "attempt_states": {}
+          }
+        ]
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    },
+    {
+      "mode": "mismatch",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "other"
+        },
+        "rounds": []
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    },
+    {
+      "mode": "batch",
+      "run": {},
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [
+          {
+            "lease_id": "L",
+            "generation": 1,
+            "dispatch_kind": "worker",
+            "budget": {
+              "attempt_id": "A"
+            },
+            "attempt_states": {}
+          }
+        ]
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": true
+    },
+    {
+      "mode": "authorized",
+      "run": {
+        "request": {}
+      },
+      "item": {
+        "reservation": {
+          "attempt_id": "A"
+        },
+        "rounds": [
+          {
+            "lease_id": "L",
+            "generation": 1,
+            "dispatch_kind": "worker",
+            "budget": {
+              "attempt_id": "A"
+            },
+            "attempt_states": {
+              "A": "authorized"
+            }
+          }
+        ]
+      },
+      "row": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "lease_id": "L",
+        "generation": 1,
+        "attempt_id": "A",
+        "job_pid": 0
+      },
+      "never": false
+    }
+  ]
+}
