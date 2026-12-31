@@ -1565,6 +1565,80 @@
       "path": "src/encalias16.py",
       "bytes": "IyBjb2Rpbmc6IGNwNjUwMDEKcGFzcwo=",
       "valid": true
+    },
+    {
+      "path": "src/encalias4.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/encalias6.py",
+      "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MtMTI1MgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/encalias7.py",
+      "bytes": "IyBjb2Rpbmc6IDEyNTIKcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/encalias8.py",
+      "bytes": "IyBjb2Rpbmc6IHdpbmRvd3NfMTI1MgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/windowsfixture0.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpuYW1lPSeAJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/windowsfixture1.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpuYW1lPSeBJwo=",
+      "valid": false
+    },
+    {
+      "path": "src/windowsfixture2.py",
+      "bytes": "IyBjb2Rpbmc6IHdpbmRvd3NfMTI1MgpuYW1lPSeRkicK",
+      "valid": true
+    },
+    {
+      "path": "src/windowsfixture3.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgrpID0gNAo=",
+      "valid": true
+    },
+    {
+      "path": "src/windowsfixture4.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgqAID0gNQo=",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/windowsfixture5.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpuYW1lPSeNJwo=",
+      "valid": false
+    },
+    {
+      "path": "src/windowsfixture6.py",
+      "bytes": "IyBjb21tZW50CiMgY29kaW5nOiAxMjUyCm5hbWU9J5YnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/windowsfixture7.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi04CiMgY29kaW5nOiBjcDEyNTIKbmFtZT0n/ycK",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/windowsfixture8.py",
+      "bytes": "IyBjb2Rpbmc9Y3AxMjUyDQojIGZhaWx1cmUKaWYgeAo=",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/windowsfixture9.py",
+      "bytes": "YT0yCiMgY29kaW5nOiBjcDEyNTIKdmFsdWU9J4AnCg==",
+      "valid": false,
+      "line": 3
     }
   ]
 }

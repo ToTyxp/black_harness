@@ -64,7 +64,22 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			}
 			return decoded.String(), nil
 		}
-		return "", invalid(0, "unsupported source encoding: "+match[1])
+		table := []rune(sourcePage(name))
+		if len(table) == 0 {
+			return "", invalid(0, "unsupported source encoding: "+match[1])
+		}
+		var decoded strings.Builder
+		for _, b := range raw {
+			r := rune(b)
+			if b >= 128 {
+				r = table[b-128]
+			}
+			if r == '\uFFFD' {
+				return "", invalid(0, "undefined byte in "+name+" source")
+			}
+			decoded.WriteRune(r)
+		}
+		return decoded.String(), nil
 	}
 	return text, nil
 }
