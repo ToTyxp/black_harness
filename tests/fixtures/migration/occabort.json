@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_leases.py"
+  ],
+  "fixture": "tests/fixtures/occabort.json",
+  "contract": "TestOCCAbortReverify",
+  "integration": "tests/integration/occabort_test.go"
+}
