@@ -1,0 +1,8 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": ["boxes/security_guard/command_policy.py", "boxes/security_guard/host_guard.py", "boxes/security_guard/codex_guard.py", "boxes/security_guard/_bbx_policy.py"],
+  "fixture": "tests/fixtures/guard_confirmation.json",
+  "contract": "TestGuardConfirmationContract",
+  "integration": "tests/integration/guard_confirmation_test.go"
+}

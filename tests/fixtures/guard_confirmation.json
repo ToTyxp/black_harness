@@ -1,0 +1,190 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "bbx_merge_main",
+        "args": {
+          "repo": "/example",
+          "branch": "feat/topic",
+          "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "force_ask",
+        "reason": "BBX operation requires host confirmation (bbx merge-main).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_update_spec",
+        "args": {
+          "repo": "/example",
+          "run_id": "run-1",
+          "slice_id": "s1",
+          "patch": {
+            "verify_cmd": "go test ./..."
+          }
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "ask",
+        "reason": "BBX operation requires host confirmation (bbx update-spec).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_status",
+        "args": {
+          "repo": "/example"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_consult",
+        "args": {
+          "repo": "/example",
+          "prompt_text": "Read public docs"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Only an unlocked host subagent may consult.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_consult",
+        "args": {
+          "repo": "/example",
+          "prompt_text": "Read public docs"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "subagent",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_merge_main",
+        "args": {
+          "repo": "/example",
+          "branch": "feat/topic",
+          "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Host subagent cannot execute this BBX command.",
+        "identity": {
+          "kind": "subagent",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_update_spec",
+        "args": {
+          "repo": "/example",
+          "run_id": "run-1",
+          "slice_id": "s1",
+          "patch": {
+            "verify_cmd": "go test ./..."
+          }
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Host subagent cannot execute this BBX command.",
+        "identity": {
+          "kind": "subagent",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.bbx_role_denied"
+      }
+    }
+  ]
+}
