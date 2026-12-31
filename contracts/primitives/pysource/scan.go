@@ -31,8 +31,10 @@ type token struct {
 }
 
 type statement struct {
-	indent int
-	tokens []token
+	// A suite must agree on both the tab-expanded column and the column
+	// obtained by treating a tab as one character.
+	indent, prefixChars int
+	tokens              []token
 }
 
 func nameStart(r rune) bool {
@@ -116,10 +118,13 @@ func scan(source string) ([]statement, *SyntaxError) {
 				switch c {
 				case '\t':
 					current.indent += 8 - current.indent%8
+					current.prefixChars++
 				case '\f':
 					current.indent = 0
+					current.prefixChars = 0
 				default:
 					current.indent++
+					current.prefixChars++
 				}
 			}
 			continue

@@ -63,7 +63,7 @@ func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
 		return nil, err
 	}
 	p := analyzer{lines: lines, compile: compile}
-	if err = p.block(scope{}, 0, 0); err != nil {
+	if err = p.block(scope{}, 0, 0, 0); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -78,7 +78,7 @@ func atDepth(tokens []token, depth int, text string) int {
 	return -1
 }
 
-func (p *analyzer) block(s scope, indent, depth int) *SyntaxError {
+func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 	previous := ""
 	last := 0
 	level := depth
@@ -90,6 +90,9 @@ func (p *analyzer) block(s scope, indent, depth int) *SyntaxError {
 		line := tokens[0].line
 		if stmt.indent != indent {
 			return invalid(line, "unexpected indent")
+		}
+		if stmt.prefixChars != prefixChars {
+			return invalid(line, "inconsistent use of tabs and spaces in indentation")
 		}
 		kind, colon := header(tokens)
 		if !follows(previous, kind) {
@@ -129,10 +132,10 @@ func (p *analyzer) block(s scope, indent, depth int) *SyntaxError {
 			return invalid(line, "expected an indented block")
 		}
 		next := p.lines[0]
-		if next.indent <= indent {
+		if next.indent <= indent || next.prefixChars <= prefixChars {
 			return invalid(next.tokens[0].line, "expected an indented block")
 		}
-		if err := p.block(child, next.indent, level+1); err != nil {
+		if err := p.block(child, next.indent, next.prefixChars, level+1); err != nil {
 			return err
 		}
 		if kind == "def" || kind == "class" {

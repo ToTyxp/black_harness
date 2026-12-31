@@ -821,6 +821,14 @@
       "line": 2,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/file5.py",
+      "source": "def f():\n    if a:\n        pass\n\tpass\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
