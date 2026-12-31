@@ -1,3 +1,7 @@
+---
+description: "排查授权拒绝时，核对宿主身份、分支锁、沙箱与 RPC 审批规则。"
+kind: "architecture-domain"
+---
 # 安全守卫与宿主授权
 
 - Domain: security-guard

@@ -1,3 +1,7 @@
+---
+description: "调整派工或排查合流失败时，核对委派租约、候选验测与吸纳顺序。"
+kind: "architecture-domain"
+---
 # 执行与并发控制
 
 - Domain: execution-occ
