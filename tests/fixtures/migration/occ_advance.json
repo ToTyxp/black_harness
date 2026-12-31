@@ -1,0 +1,8 @@
+{
+  "package":"boxes/worktree_occ",
+  "suite":"occ-core",
+  "source":["boxes/worktree_occ/_git.py"],
+  "fixture":"tests/fixtures/occ_advance.json",
+  "contract":"TestOCCAdvanceContract",
+  "integration":"tests/integration/occ_advance_test.go"
+}
