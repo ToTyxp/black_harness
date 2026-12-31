@@ -10,6 +10,19 @@
   ],
   "inheritance":[
     {"name":"cr-lines","input":"model=\"a\"\rmodel_reasoning_effort=\"low\"\r","model":"a","effort":"low","rendered":"model = \"a\"\nmodel_reasoning_effort = \"low\"\n"},
-    {"name":"crlf-and-bare-cr","input":"profile='x'\r\n[profiles.x]\rmodel='alternate'\r\nmodel_reasoning_effort='high'\n","model":"alternate","effort":"high","rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"alternate\"\nmodel_reasoning_effort = \"high\"\n"}
+    {"name":"crlf-and-bare-cr","input":"profile='x'\r\n[profiles.x]\rmodel='alternate'\r\nmodel_reasoning_effort='high'\n","model":"alternate","effort":"high","rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"alternate\"\nmodel_reasoning_effort = \"high\"\n"},
+    {"name":"same-table","input":"model=\"first\"\nprofiles.x.model=\"m\"\n[profiles.x]\nmodel_reasoning_effort=\"high\"\n","model":null,"effort":null,"rendered":""},
+    {"name":"parent-table","input":"model=\"first\"\nprofiles.x.model=\"m\"\n[profiles]\nextra=\"yes\"\n","model":null,"effort":null,"rendered":""},
+    {"name":"sibling","input":"profile=\"x\"\nprofiles.x.model=\"m\"\nprofiles.x.model_reasoning_effort=\"high\"\n","model":"m","effort":"high","rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\nmodel_reasoning_effort = \"high\"\n"},
+    {"name":"implicit-parent","input":"profile=\"x\"\n[profiles.x.child]\na=1\n[profiles.x]\nmodel=\"m\"\n","model":"m","effort":null,"rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\n[profiles.x.child]\na = 1\n"},
+    {"name":"explicit-parent","input":"model=\"first\"\n[profiles.x]\nmodel=\"m\"\n[profiles]\nx.model_reasoning_effort=\"high\"\n","model":null,"effort":null,"rendered":""},
+    {"name":"deeper-table","input":"profile=\"x\"\nprofiles.x.model=\"m\"\n[profiles.x.child]\na=1\n","model":"m","effort":null,"rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\n[profiles.x.child]\na = 1\n"},
+    {"name":"array-redefined","input":"model=\"first\"\n[[profiles.x]]\nmodel='m'\n[profiles.x]\na=1\n","model":null,"effort":null,"rendered":""},
+    {"name":"distinct-array-tables","input":"profile=\"x\"\n[profiles.x]\nmodel='m'\n[[profiles.x.items]]\na=1\n[[profiles.x.items]]\na=2\n","model":"m","effort":null,"rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\nitems = [\"{'a': 1}\", \"{'a': 2}\"]\n"},
+    {"name":"quoted-name","input":"profile=\"x.y\"\nprofiles.\"x.y\".model=\"m\"\nprofiles.\"x.y\".model_reasoning_effort=\"max\"\n","model":"m","effort":"max","rendered":"profile = \"x.y\"\n[profiles.\"x.y\"]\nmodel = \"m\"\nmodel_reasoning_effort = \"max\"\n"},
+    {"name":"parent-after-child","input":"profile=\"x\"\n[profiles.x.child]\nkind='inner'\n[profiles]\nx.model='m'\n","model":"m","effort":null,"rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\n[profiles.x.child]\nkind = \"inner\"\n"},
+    {"name":"sibling-after-explicit","input":"profile='b'\n[profiles.a]\nmodel='first'\n[profiles]\nb.model='second'\n","model":"second","effort":null,"rendered":"profile = \"b\"\n[profiles.a]\nmodel = \"first\"\n[profiles.b]\nmodel = \"second\"\n"},
+    {"name":"repeated-section","input":"model=\"first\"\n[profiles.x]\na=1\n[profiles.x]\nb=2\n","model":null,"effort":null,"rendered":""},
+    {"name":"project-duplicate","input":"model=\"first\"\nprojects.\"/Users/demo/repo\".trust_level=\"trusted\"\n[projects.\"/Users/demo/repo\"]\nflag=true\n","model":null,"effort":null,"rendered":""}
   ]
 }

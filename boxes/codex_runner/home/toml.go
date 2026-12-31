@@ -12,9 +12,9 @@ import (
 // The inherited profile is a TOML document. Keep source order for the
 // generated file and convert to ordinary objects for a sorted JSON digest.
 type table struct {
-	values           map[string]any
-	order            []string
-	declared, sealed bool
+	values                   map[string]any
+	order                    []string
+	declared, dotted, sealed bool
 }
 
 func newTable() *table { return &table{values: make(map[string]any)} }
@@ -24,7 +24,7 @@ func (t *table) put(key string, value any) {
 	t.order = append(t.order, key)
 }
 
-func (t *table) nested(keys []string) *table {
+func (t *table) nested(keys []string, dotted bool) *table {
 	for _, key := range keys {
 		if t == nil || t.sealed {
 			return nil
@@ -38,6 +38,14 @@ func (t *table) nested(keys []string) *table {
 			t = list[len(list)-1]
 		} else {
 			t, _ = value.(*table)
+		}
+		// Dotted keys define each parent they traverse. Header-only
+		// intermediates stay implicit and may be declared later.
+		if dotted && t != nil {
+			if t.declared {
+				return nil
+			}
+			t.dotted = true
 		}
 	}
 	return t
@@ -239,7 +247,7 @@ func (r *reader) assign(current *table) bool {
 	if keys == nil || !r.take("=") {
 		return false
 	}
-	target := current.nested(keys[:len(keys)-1])
+	target := current.nested(keys[:len(keys)-1], true)
 	key := keys[len(keys)-1]
 	if target == nil || target.sealed || target.values[key] != nil {
 		return false
@@ -258,7 +266,7 @@ func (r *reader) section(root *table) *table {
 	if keys == nil || !r.take("]") || array && !r.take("]") {
 		return nil
 	}
-	parent := root.nested(keys[:len(keys)-1])
+	parent := root.nested(keys[:len(keys)-1], false)
 	if parent == nil || parent.sealed {
 		return nil
 	}
@@ -270,14 +278,15 @@ func (r *reader) section(root *table) *table {
 			return nil
 		}
 		current := newTable()
+		current.declared = true
 		if !exists {
 			parent.order = append(parent.order, key)
 		}
 		parent.values[key] = append(list, current)
 		return current
 	}
-	t := parent.nested([]string{key})
-	if t == nil || t.declared || t.sealed {
+	t := parent.nested([]string{key}, false)
+	if t == nil || t.declared || t.dotted || t.sealed {
 		return nil
 	}
 	t.declared = true
