@@ -13,11 +13,29 @@ import (
 func sourceCodec(raw string) string {
 	name := strings.ReplaceAll(strings.ToLower(raw), "_", "-")
 	for _, base := range []string{"utf-8", "latin-1", "iso-8859-1", "iso-latin-1"} {
-		if strings.HasPrefix(name, base+"-") {
-			return base
+		if name == base || strings.HasPrefix(name, base+"-") {
+			if base == "utf-8" {
+				return base
+			}
+			return "latin-1"
 		}
 	}
 	return name
+}
+
+// After the BOM check, collapse separator runs and resolve registered
+// aliases. Dots can stand for separators in aliases only. For example,
+// windows.1252 denotes a codec, but utf.8 is not a registered alias.
+func registeredCodec(name string) string {
+	parts := strings.FieldsFunc(name, func(c rune) bool { return c == '-' })
+	key := strings.Join(parts, "-")
+	if alias := sourceAlias(key); alias != "" {
+		return alias
+	}
+	if strings.Contains(key, ".") {
+		return sourceAlias(strings.ReplaceAll(key, ".", "-"))
+	}
+	return key
 }
 
 // Only byte-input compilation interprets source encoding declarations.
@@ -52,25 +70,34 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			continue
 		}
 		name := sourceCodec(match[1])
-		if strings.HasPrefix(text, "\uFEFF") && name != "utf-8" {
+		// Native UTF-8 reports the physical line in the scanner. Codecs
+		// resolved later by alias report byte decoding errors at line zero.
+		if name == "utf-8" {
+			return text, nil
+		}
+		if strings.HasPrefix(text, "\uFEFF") {
 			return "", invalid(1, "encoding conflicts with UTF-8 BOM")
 		}
+		name = registeredCodec(name)
 		var table []rune
 		switch name {
-		case "utf-8", "utf8", "u8", "cp65001":
+		case "utf-8", "utf-8-sig":
+			if !utf8.Valid(raw) {
+				return "", invalid(0, "invalid UTF-8 source")
+			}
 			return text, nil
-		case "utf16", "utf-16":
+		case "utf-16":
 			return decodeWide(raw, binary.NativeEndian)
-		case "utf-16-le", "utf-16le":
+		case "utf-16-le":
 			return decodeWide(raw, binary.LittleEndian)
-		case "utf-16-be", "utf-16be":
+		case "utf-16-be":
 			return decodeWide(raw, binary.BigEndian)
-		case "ascii", "us-ascii", "us", "646":
+		case "ascii":
 			if strings.IndexFunc(text, func(r rune) bool { return r > 127 }) >= 0 {
 				return "", invalid(0, "non-ASCII byte in ASCII source")
 			}
 			return text, nil
-		case "latin-1", "latin1", "iso-8859-1", "iso-latin-1", "iso8859-1":
+		case "latin-1":
 			// Latin-1 maps each byte directly to the same scalar.
 		default:
 			if page := chineseEncoding(name); page.pairs != nil {

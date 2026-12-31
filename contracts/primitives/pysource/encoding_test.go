@@ -34,3 +34,59 @@ func TestUTF16Pairs(t *testing.T) {
 		t.Fatal("truncated pair accepted")
 	}
 }
+
+func TestCodecNamesAndBytes(t *testing.T) {
+	for _, tc := range []struct{ name, encoded, decoded string }{
+		{"utf", "é", "é"},
+		{"_latin1--", "\xe9", "é"},
+		{"windows.1252", "\x80", "€"},
+		{"windows-1250", "\x8a", "Š"},
+		{"windows-1251", "\xc0", "А"},
+		{"windows-1253", "\xc1", "Α"},
+		{"windows-1254", "\xd0", "Ğ"},
+		{"windows-1255", "\xe0", "א"},
+		{"windows-1256", "\xc7", "ا"},
+		{"windows-1257", "\xc0", "Ą"},
+		{"windows-1258", "\xd5", "Ơ"},
+		{"ibm437", "\x80", "Ç"},
+		{"ibm850", "\x9b", "ø"},
+		{"ibm866", "\x80", "А"},
+		{"cskoi8r", "\xc0", "ю"},
+		{"Windows__874", "\xa1", "ก"},
+		{"iso.8859.1", "\xe9", "é"},
+		{"csisolatin2", "\xa1", "Ą"},
+		{"euc.cn", "\xd6\xd0", "中"},
+		{"big5---tw", "\xa4\xa4", "中"},
+	} {
+		prefix := "# coding: " + tc.name + "\ns='"
+		got, err := decodeSource([]byte(prefix + tc.encoded + "'"))
+		if err != nil || got != prefix+tc.decoded+"'" {
+			t.Errorf("%s: %q %v", tc.name, got, err)
+		}
+	}
+	for name, want := range map[string]string{"utf_16le": "utf-16-le", "unicodebigunmarked": "utf-16-be"} {
+		if got := registeredCodec(sourceCodec(name)); got != want {
+			t.Errorf("%s: resolved to %s, want %s", name, got, want)
+		}
+	}
+	for _, name := range []string{"UTF.8", "latin.1", "iso8859.2", "windows..1252", "cp-1252", "ANSI_X3_4_1986", "EUC._CN"} {
+		if _, err := decodeSource([]byte("# coding: " + name + "\npass\n")); err == nil {
+			t.Errorf("unsupported spelling %q accepted", name)
+		}
+	}
+}
+
+func TestUTF8SourceErrorOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line int
+	}{
+		{"utf-8", 2}, {"utf_8", 2}, {"utf-8-sig", 2}, {"utf8", 0}, {"u8", 0}, {"cp65001", 0}, {"__UTF--8__", 0},
+	} {
+		raw := []byte("# coding: " + tc.name + "\nx='\x80'\n")
+		err := CheckPythonSyntaxBatch(map[string][]byte{"x.py": raw})
+		if e, ok := err.(*SyntaxError); !ok || e.Line != tc.line {
+			t.Errorf("%s: want line %d, got %v", tc.name, tc.line, err)
+		}
+	}
+}

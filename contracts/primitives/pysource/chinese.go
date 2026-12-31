@@ -20,25 +20,17 @@ func (ranges chineseRanges) lookup(code int) int {
 
 type chinesePage struct{ pairs, quads chineseRanges }
 
-// sourceCodec already handles underscores and case. CPython collapses the
-// remaining separator runs before checking dotted aliases. A dot remains
-// one separator of its own: EUC.CN is valid, EUC..CN and EUC-.CN are not.
-func chineseAlias(name string) string {
-	parts := strings.FieldsFunc(name, func(c rune) bool { return c == '-' })
-	return strings.ReplaceAll(strings.Join(parts, "-"), ".", "-")
-}
-
 func chineseEncoding(name string) chinesePage {
-	switch chineseAlias(name) {
-	case "gbk", "936", "cp936", "ms936":
+	switch name {
+	case "gbk":
 		return chinesePage{pairs: gbkPairs()}
-	case "gb2312", "chinese", "csiso58gb231280", "euc-cn", "euccn", "eucgb2312-cn", "gb2312-1980", "gb2312-80", "iso-ir-58", "x-mac-simp-chinese":
+	case "gb2312":
 		return chinesePage{pairs: gb2312Pairs()}
-	case "gb18030", "gb18030-2000":
+	case "gb18030":
 		return chinesePage{pairs: gb18030Pairs(), quads: gb18030Quads()}
-	case "big5", "big5-tw", "csbig5", "x-mac-trad-chinese":
+	case "big5":
 		return chinesePage{pairs: big5Pairs()}
-	case "cp950", "950", "ms950":
+	case "cp950":
 		return chinesePage{pairs: cp950Pairs()}
 	}
 	return chinesePage{}
