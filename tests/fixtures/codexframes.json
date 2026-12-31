@@ -1,0 +1,101 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "line": "{\"method\":\"test\\u002fmsg\",\"params\":{\"item\":{\"receiverThreadIds\":[\"a\",\"b\"],\"text\":\"drop me\"}}}",
+      "projection": {
+        "method": "test/msg",
+        "params": {
+          "item": {
+            "receiverThreadIds": [
+              "a",
+              "b"
+            ]
+          }
+        },
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"child\",\"source\":{\"subAgent\":{\"thread_spawn\":{\"parent_thread_id\":\"s\",\"depth\":1}}}}}}",
+      "projection": {
+        "method": "thread/started",
+        "params": {
+          "thread": {
+            "id": "child",
+            "source": {
+              "subAgent": {
+                "thread_spawn": {
+                  "parent_thread_id": "s"
+                }
+              }
+            }
+          }
+        },
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"id\":7,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"s\"}}",
+      "projection": {
+        "id": 7,
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "threadId": "s"
+        },
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"params\":{\"turn\":{\"items\":[{\"id\":\"wrong\"}],\"id\":\"t\",\"status\":\"completed\",\"error\":{\"message\":\"bad\",\"code\":-1}},\"extra\":true},\"method\":\"turn/completed\"}",
+      "projection": {
+        "params": {
+          "turn": {
+            "id": "t",
+            "status": "completed",
+            "error": {
+              "message": "bad",
+              "code": -1
+            }
+          }
+        },
+        "method": "turn/completed",
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"id\":1,\"result\":{\"body\":\"big\",\"item\":{\"id\":\"i\",\"exitCode\":0,\"phase\":\"final\",\"misc\":\"ignored\"}}}",
+      "projection": {
+        "id": 1,
+        "result": {
+          "item": {
+            "id": "i",
+            "exitCode": 0,
+            "phase": "final"
+          }
+        },
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"error\":{\"message\":\"hi\",\"properties\":{}},\"result\":{\"turnId\":\"t\",\"delivery\":\"async\"}}",
+      "projection": {
+        "error": {
+          "message": "hi"
+        },
+        "result": {
+          "turnId": "t",
+          "delivery": "async"
+        },
+        "_oversized": true
+      }
+    },
+    {
+      "line": "{\"id\":null,\"other\":[1,\"\u2603\",true,{},[],null]}",
+      "projection": {
+        "id": null,
+        "_oversized": true
+      }
+    }
+  ]
+}
