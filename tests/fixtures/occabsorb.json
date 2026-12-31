@@ -1,0 +1,8 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "entry":"boxes.worktree_occ._absorb.publication_prefix",
+ "cases":[
+  {"failure":false,"prefix":[{"slice_id":"one","lease_id":"lone","state":"SUBMITTED"},{"slice_id":"two","lease_id":"ltwo","state":"SUBMITTED"}]},
+  {"failure":true,"prefix":[{"slice_id":"one","lease_id":"lone","state":"SUBMITTED"}]}
+ ]
+}
