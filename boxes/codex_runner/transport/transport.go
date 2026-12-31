@@ -146,7 +146,12 @@ func send(conn net.Conn, deadline time.Time, state, request protocol.Message, ch
 		}
 	}
 	_, err = io.Copy(conn, bytes.NewReader(line))
-	return err
+	if err != nil {
+		return err
+	}
+	// The startup deadline covers only the initial request. Later approvals
+	// and cancellation receipts belong to the caller’s separate timeout.
+	return conn.SetWriteDeadline(time.Time{})
 }
 
 // Control treats a missing or unreachable pool as stopped.

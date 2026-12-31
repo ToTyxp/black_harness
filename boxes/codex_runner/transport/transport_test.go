@@ -208,3 +208,42 @@ func TestExchange(t *testing.T) {
 		t.Fatalf("bad reply %v: %v", reply, err)
 	}
 }
+
+type trackedWrites struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *trackedWrites) SetWriteDeadline(at time.Time) error {
+	c.deadlines = append(c.deadlines, at)
+	return c.Conn.SetWriteDeadline(at)
+}
+
+func TestExchangeReleasesInitialDeadline(t *testing.T) {
+	dir := t.TempDir()
+	writeState(t, dir, `{"token":"local"}`)
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	tracked := &trackedWrites{Conn: a}
+	peer := make(chan string, 1)
+	go func() {
+		r := bufio.NewReader(b)
+		r.ReadString('\n')
+		line, _ := r.ReadString('\n')
+		peer <- line
+	}()
+	conn, _, err := Exchange(pipeTransport{client: tracked}, dir, message{"action": "turn"}, time.Second, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tracked.deadlines) != 2 || tracked.deadlines[0].IsZero() || !tracked.deadlines[1].IsZero() {
+		t.Fatalf("initial deadline leaked: %v", tracked.deadlines)
+	}
+	if _, err := io.WriteString(conn, "{\"approval_id\":3}\n"); err != nil || <-peer != "{\"approval_id\":3}\n" {
+		t.Fatalf("callback failed: %v", err)
+	}
+	if err = send(a, time.Now().Add(time.Second), message{"token": "local"}, nil, nil, func() error { return b.Close() }); err == nil {
+		t.Fatal("did not report interrupted write")
+	}
+}
