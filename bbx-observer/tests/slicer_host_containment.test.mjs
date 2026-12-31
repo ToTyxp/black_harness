@@ -341,6 +341,11 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "python3 <<< 'local'",
     'cd vendor | cat subrepo/nested-secret.txt',
     '(cd vendor); cat subrepo/nested-secret.txt',
+    "/usr/bin/python3 -c 'print(1)'",
+    "cat <<'EOF'\nrg local\nEOF",
+    'grep -fdata.json README.md',
+    'rg -fdata.json README.md',
+    'cd packages && true; cd packages/sub && true; cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cat README.md',
   ];
   // Traversal and chained directory changes are indeterminate for these commands.
   const ambiguousCommands = [
@@ -370,6 +375,11 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "python3 <<< \"open('../foreign-repo/secret.txt')\"",
     'cd vendor | cat ../foreign-repo/secret.txt',
     '(cd vendor); cat ../foreign-repo/secret.txt',
+    '/usr/bin/python3 ../foreign-repo/secret.txt',
+    "cat <<'EOF'\nopen('../foreign-repo/secret.txt')\nEOF",
+    'grep -fescape-link.txt README.md',
+    'rg -fescape-link.txt README.md',
+    'cd packages && true; cd packages/sub && true; cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cat escape-link.txt',
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
