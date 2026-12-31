@@ -1,0 +1,16 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "expected": {
+        "run_id": "batch1",
+        "slice_id": "first",
+        "head_sha": "$BASE",
+        "archive": null,
+        "reason": "baseline",
+        "previous_head_sha": "$BASE",
+        "previous_head_source": "ledger"
+      }
+    }
+  ]
+}
