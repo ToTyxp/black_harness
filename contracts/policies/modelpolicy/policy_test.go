@@ -49,7 +49,7 @@ func TestLoadModelPolicy(t *testing.T) {
 	if _, err := LoadModelPolicy(path); err == nil {
 		t.Fatal("missing policy accepted")
 	}
-	if err := os.WriteFile(path, []byte(defaults), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(DefaultJSON), 0600); err != nil {
 		t.Fatal(err)
 	}
 	p, err := LoadModelPolicy(path)
@@ -70,7 +70,7 @@ func TestLoadModelPolicy(t *testing.T) {
 func edited(t *testing.T, key string, v any) []byte {
 	t.Helper()
 	var root map[string]any
-	if err := json.Unmarshal([]byte(defaults), &root); err != nil {
+	if err := json.Unmarshal([]byte(DefaultJSON), &root); err != nil {
 		t.Fatal(err)
 	}
 	parts := strings.Split(key, ".")

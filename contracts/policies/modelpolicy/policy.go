@@ -56,7 +56,7 @@ func (p ModelPolicy) MaxWorkerTurnSec() float64 {
 
 // Default returns caller-owned copies. The embedded policy is validated
 // like a user-supplied file and cannot be changed by another caller.
-func Default() ModelPolicy { return mustParse(defaults) }
+func Default() ModelPolicy { return mustParse(DefaultJSON) }
 
 func mustParse(data string) ModelPolicy {
 	p, err := Parse([]byte(data))

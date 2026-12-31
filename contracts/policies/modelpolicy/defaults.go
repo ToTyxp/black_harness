@@ -1,7 +1,7 @@
 package modelpolicy
 
-// Frozen from model-policy.json at 34b70c13.
-const defaults = `{
+// DefaultJSON is the exact release policy from model-policy.json at 34b70c13.
+const DefaultJSON = `{
   "schema_version": 1,
   "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
   "worker_max_effort": "high",
