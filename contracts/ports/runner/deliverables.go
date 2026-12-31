@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
+
+	"bbx-go/vocab"
 )
 
 func ValidDeliverableOps() []string { return []string{"add", "modify", "delete", "rename"} }
@@ -17,34 +18,19 @@ type DeliverableItem struct {
 	FromPath *string `json:"from_path"`
 }
 
-// Python's error text quotes invalid paths with repr, including embedded controls.
-func quotedPath(s string) string {
-	if strings.Contains(s, "'") && !strings.Contains(s, "\"") {
-		return strconv.Quote(s)
-	}
-	var b strings.Builder
-	b.WriteByte('\'')
-	for _, r := range s {
-		q := strconv.QuoteRune(r)
-		b.WriteString(q[1 : len(q)-1])
-	}
-	b.WriteByte('\'')
-	return b.String()
-}
-
 func relativePath(value any, field string) (string, error) {
 	s, ok := value.(string)
 	if !ok || strings.TrimSpace(s) == "" {
 		return "", fmt.Errorf("%s must be a non-empty relative path", field)
 	}
 	if strings.ContainsAny(s, "\x00\\") || strings.HasPrefix(s, "/") {
-		return "", fmt.Errorf("%s must be a repository-relative POSIX path: %s", field, quotedPath(s))
+		return "", fmt.Errorf("%s must be a repository-relative POSIX path: %s", field, vocab.QuoteDiagnostic(s))
 	}
 	if path.Clean(s) == "." || slices.Contains(strings.Split(s, "/"), "..") {
-		return "", fmt.Errorf("%s contains invalid path segment: %s", field, quotedPath(s))
+		return "", fmt.Errorf("%s contains invalid path segment: %s", field, vocab.QuoteDiagnostic(s))
 	}
 	if path.Clean(s) != s {
-		return "", fmt.Errorf("%s must be normalized relative POSIX path: %s", field, quotedPath(s))
+		return "", fmt.Errorf("%s must be normalized relative POSIX path: %s", field, vocab.QuoteDiagnostic(s))
 	}
 	return s, nil
 }
