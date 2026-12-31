@@ -1,0 +1,144 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.inspect_codex_tool with repo bound to workspace",
+  "cases": [
+    {
+      "cmd": "branch",
+      "args": {
+        "branch": "feat/topic",
+        "goal": "verify",
+        "gate": "true"
+      },
+      "action": "deny",
+      "reason": "Use --coordinator codex when registering the branch.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "cmd": "branch",
+      "args": {
+        "branch": "feat/topic",
+        "goal": "verify",
+        "gate": "true",
+        "coordinator": "codex"
+      },
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "submit",
+      "args": {
+        "branch": "feat/topic",
+        "request_id": "id",
+        "verify_cmd": "true"
+      },
+      "agent": "agy",
+      "action": "deny",
+      "reason": "This operation requires a Codex branch instance.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "cmd": "submit",
+      "args": {
+        "branch": "feat/topic",
+        "request_id": "id",
+        "verify_cmd": "true"
+      },
+      "agent": "codex",
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "wait",
+      "args": {
+        "branch": "feat/topic",
+        "lease_ids": [
+          "l1"
+        ]
+      },
+      "agent": "agy",
+      "action": "deny",
+      "reason": "This operation requires a Codex branch instance.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "cmd": "wait",
+      "args": {
+        "branch": "feat/topic",
+        "lease_ids": [
+          "l1"
+        ]
+      },
+      "agent": "codex",
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "abort",
+      "args": {
+        "branch": "feat/topic",
+        "lease_id": "l1",
+        "reason": "cancel"
+      },
+      "agent": "agy",
+      "action": "deny",
+      "reason": "This operation requires a Codex branch instance.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "cmd": "abort",
+      "args": {
+        "branch": "feat/topic",
+        "lease_id": "l1",
+        "reason": "cancel"
+      },
+      "agent": "codex",
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "delegate",
+      "args": {
+        "action": "open",
+        "branch": "feat/topic",
+        "deputy_id": "new",
+        "allow": [
+          "src/**"
+        ],
+        "goal": "verify",
+        "gate": "true"
+      },
+      "agent": "codex",
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "delegate",
+      "args": {
+        "action": "abort",
+        "branch": "feat/topic--dep-doc"
+      },
+      "agent": "codex",
+      "child": true,
+      "action": "abstain",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "cmd": "delegate",
+      "args": {
+        "action": "abort",
+        "branch": "feat/topic--dep-doc"
+      },
+      "agent": "codex",
+      "child": false,
+      "action": "deny",
+      "reason": "Cannot verify Codex tool arguments or active BBX branch.",
+      "rule": "guard:host.invalid_request"
+    }
+  ]
+}
