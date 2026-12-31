@@ -17,8 +17,9 @@ import (
 // This standalone fixed peer accepts only a handshake and a probe. It has
 // neither a model client nor any network or subprocess capability.
 const fixedPeer = `package main
-import ("encoding/json"; "os"; "fmt"; "strings"; "io")
+import ("encoding/json"; "os"; "fmt"; "strings"; "io"; "time")
 func main() {
+	if _,err:=os.Stat("ignore-eof");err==nil{time.Sleep(30*time.Second);return}
 	if strings.Join(os.Args[1:]," ")!="--no-daemon app-server --stdio"{os.Exit(13)}
 	var m struct{ID int;Method string;Params map[string]any}
 	in:=json.NewDecoder(os.Stdin)
@@ -89,13 +90,27 @@ func TestAppServerProcess(t *testing.T) {
 	// A publication failure must not send the initialization request.
 	blocked := filepath.Join(config, "blocked")
 	check(t, os.WriteFile(blocked, nil, 0600))
-	child, err := a.launch(binary, t.TempDir(), nil)
+	stalled := t.TempDir()
+	check(t, os.WriteFile(filepath.Join(stalled, "ignore-eof"), nil, 0600))
+	child, err := a.launch(binary, stalled, nil)
 	check(t, err)
 	unpublished := NewAppServer(blocked, "instance")
 	if err := unpublished.initialize(t.Context(), child); err == nil {
 		t.Fatal("missing publication")
 	}
-	<-child.exited
+	select {
+	case <-child.exited:
+	default:
+		t.Fatal("returned before the unpublished child exited")
+	}
+	if child.cmd.ProcessState == nil || child.cmd.ProcessState.Success() {
+		t.Fatal("unowned peer ignored EOF and retained the app hold")
+	}
+	released, err = apphold.Released(config)
+	check(t, err)
+	if !released {
+		t.Fatal("unpublished child retained inherited hold")
+	}
 	// An app-server that exits before replying is not ready.
 	b := a.Replacement()
 	defer b.Close(context.Background())

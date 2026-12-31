@@ -94,10 +94,15 @@ func (a *AppServer) initialize(ctx context.Context, child *childProcess) error {
 	a.process = child
 	go a.waitChild(child)
 	if err := apphold.Publish(a.config, a.instance, a.PID()); err != nil {
+		// An unpublished child has no durable owner record for Reap. It is
+		// still our own process and may ignore EOF before the handshake.
+		killErr := child.cmd.Process.Kill()
 		child.stdin.Close()
 		child.stdout.Close()
+		child.stderr.Close()
 		close(a.done)
-		return err
+		<-child.exited
+		return errors.Join(err, killErr)
 	}
 	a.attach(child.stdin, child.stdout)
 	initCtx, cancel := context.WithTimeout(ctx, defaults.AppRPCTimeout)
