@@ -25,20 +25,6 @@ func (s scope) recordImports(stmt []token) {
 	}
 }
 
-// Annotation expressions have a separate scope. The assignment target
-// and an explicit initializer still belong to the current code block.
-func (s scope) recordStatementReads(tokens []token) {
-	colon := atDepth(tokens, 0, ":")
-	if colon > 0 && atDepth(tokens[:colon], 0, "lambda") < 0 {
-		s.recordReads(tokens[:colon])
-		if equal := atDepth(tokens, 0, "="); equal > colon {
-			s.recordReads(tokens[equal+1:])
-		}
-		return
-	}
-	s.recordReads(tokens)
-}
-
 // A type alias binds its name here but evaluates the RHS lazily.
 // The ordinary builtin call type(x) is still a read.
 func typeAliasStatement(stmt []token) bool {
@@ -70,7 +56,7 @@ func (s scope) recordCaseReads(tokens []token) {
 
 func localRead(tokens []token, i int) bool {
 	return identifier(tokens[i].text) && (i == 0 || tokens[i-1].text != "." && tokens[i-1].text != "as") &&
-		(i+1 == len(tokens) || tokens[i+1].text != "=")
+		(i+1 == len(tokens) || tokens[i+1].text != "=" && tokens[i+1].text != ":=")
 }
 
 func (s scope) recordReads(tokens []token) {
@@ -165,16 +151,25 @@ func (s scope) recordDefaultReads(args []token) {
 	}
 }
 
+func annotationConflict(line int, name, directive string) *SyntaxError {
+	return invalid(line, "annotated name '"+name+"' can't be "+directive)
+}
+
 func (s scope) declareName(directive, name token) *SyntaxError {
 	prior, exists := s.declared[name.name]
-	if s.bound[name.name] {
-		return invalid(directive.line, "name '"+name.text+"' assigned before "+directive.text+" declaration")
-	}
-	if s.reads[name.name] {
-		return invalid(directive.line, "name '"+name.text+"' is used prior to "+directive.text+" declaration")
-	}
-	if exists && prior.text != directive.text {
-		return invalid(prior.line, "name '"+name.text+"' is nonlocal and global")
+	// A name may have several binding flags. Preserve the compiler's
+	// diagnostic priority independently of their order in the source.
+	switch {
+	case s.parameters[name.name]:
+		return invalid(directive.line, "name '"+name.name+"' is parameter and "+directive.text)
+	case s.reads[name.name]:
+		return invalid(directive.line, "name '"+name.name+"' is used prior to "+directive.text+" declaration")
+	case s.annotated[name.name]:
+		return annotationConflict(directive.line, name.name, directive.text)
+	case s.bound[name.name]:
+		return invalid(directive.line, "name '"+name.name+"' is assigned to before "+directive.text+" declaration")
+	case exists && prior.text != directive.text:
+		return invalid(prior.line, "name '"+name.name+"' is nonlocal and global")
 	}
 	if s.declared == nil {
 		s.declared = make(map[string]token)

@@ -1,7 +1,10 @@
 package pysource
 
+import "maps"
+
 type bindings struct {
 	bound, imports, reads map[string]bool
+	parameters, annotated map[string]bool
 	declared              map[string]token
 	outer                 *bindings
 	nested                bool
@@ -12,7 +15,7 @@ func (s scope) childBindings(names map[string]bool) *bindings {
 	if s.inFunction {
 		parent = s.bindings
 	}
-	return &bindings{bound: names, outer: parent, nested: true}
+	return &bindings{bound: names, parameters: maps.Clone(names), outer: parent, nested: true}
 }
 
 type freeName struct {
@@ -36,14 +39,15 @@ func (n freeName) resolves() bool {
 
 func (s scope) recordTargets(kind string, tokens []token) {
 	switch kind {
-	case "class": // The defining scope has already processed the class header.
+	case "class", "": // The class header or simple statement was already processed.
 	case "case":
 		s.recordCaseReads(tokens)
+	case "for":
+		split := atDepth(tokens, 0, "in")
+		s.recordTuple(tokens[:split])
+		s.recordReads(tokens[split+1:])
 	default:
-		s.recordStatementReads(tokens)
-	}
-	if kind == "for" {
-		s.recordTuple(tokens[:atDepth(tokens, 0, "in")])
+		s.recordReads(tokens)
 	}
 	for i, t := range tokens {
 		if i == 0 || !identifier(t.text) || i+1 < len(tokens) && tokens[i+1].text == "as" {
@@ -73,6 +77,8 @@ func (s scope) recordTuple(tokens []token) {
 			s.bound[target[0].name] = true
 		} else if len(target) >= 2 && (target[0].text == "(" || target[0].text == "[") {
 			s.recordTuple(target[1 : len(target)-1])
+		} else {
+			s.recordReads(target)
 		}
 	}
 }
@@ -97,15 +103,26 @@ func (s scope) recordAssignments(stmt []token) {
 		}
 		switch {
 		case t.text == "lambda":
+			s.recordReads(stmt[start:])
 			return
-		case t.text == ":" || t.text == "=" || augmentedAssignment(t.text):
+		case t.text == ":":
+			// An annotation is evaluated in a separate scope. Only
+			// the target and its optional initializer belong here.
+			s.recordTuple(stmt[start:i])
+			if equal := atDepth(stmt[i+1:], 0, "="); equal >= 0 {
+				s.recordReads(stmt[i+2+equal:])
+			}
+			return
+		case t.text == "=" || augmentedAssignment(t.text):
 			s.recordTuple(stmt[start:i])
 			start = i + 1
 			if t.text != "=" {
+				s.recordReads(stmt[start:])
 				return
 			}
 		}
 	}
+	s.recordReads(stmt[start:])
 }
 
 // Compile-only checks. AST discovery and the complexity advisory must still
@@ -114,7 +131,7 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 	first := stmt[0]
 	if len(stmt) >= 3 && first.text == "from" && stmt[1].text == "__future__" && stmt[2].text == "import" {
 		if p.pastImports {
-			return invalid(first.line, "future import must occur at the beginning of the file")
+			return invalid(first.line, "from __future__ imports must occur at the beginning of the file")
 		}
 		p.preludeStarted = true
 		return nil
@@ -147,10 +164,14 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 			s.bound[stmt[1].name] = true
 			return nil
 		}
-		if s.nested && len(stmt) > 1 && stmt[1].text == ":" {
-			if directive, exists := s.declared[first.name]; exists {
-				return invalid(first.line, "annotated name '"+first.text+"' can't be "+directive.text)
+		if len(stmt) > 1 && stmt[1].text == ":" {
+			if directive, exists := s.declared[first.name]; s.nested && exists {
+				return annotationConflict(first.line, first.name, directive.text)
 			}
+			if s.annotated == nil {
+				s.annotated = make(map[string]bool)
+			}
+			s.annotated[first.name] = true
 		}
 		s.recordAssignments(stmt)
 		s.recordTargets("", stmt)
