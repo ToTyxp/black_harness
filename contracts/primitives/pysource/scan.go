@@ -6,8 +6,9 @@ package pysource
 import (
 	"fmt"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"bbx-go/contracts/primitives/pathrules/unicodecanon"
 )
 
 type SyntaxError struct {
@@ -26,6 +27,7 @@ func invalid(line int, msg string) *SyntaxError {
 
 type token struct {
 	text        string
+	name        string // Normalized identity, distinct from the exact spelling of keywords.
 	line, depth int
 	decisions   int
 }
@@ -38,11 +40,11 @@ type statement struct {
 }
 
 func nameStart(r rune) bool {
-	return r == '_' || unicode.IsLetter(r)
+	return unicodecanon.IsIdentifierStart(r)
 }
 
 func namePart(r rune) bool {
-	return nameStart(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+	return unicodecanon.IsIdentifierContinue(r)
 }
 
 func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError) {
@@ -192,6 +194,7 @@ func scan(source string) ([]statement, *SyntaxError) {
 				i++
 			}
 			t.text = string(chars[start:i])
+			t.name = unicodecanon.NFKC(t.text)
 		case strings.ContainsRune("([{", c):
 			if n := len(current.tokens); n > 0 && current.tokens[n-1].text == "def" {
 				return nil, invalid(line, "expected function name")

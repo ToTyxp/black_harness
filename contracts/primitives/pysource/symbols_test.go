@@ -83,3 +83,18 @@ func TestGenericDefinitionOutline(t *testing.T) {
 		t.Fatalf("generic declaration: got %+v, want %+v", got, want)
 	}
 }
+
+func TestIdentifierSpelling(t *testing.T) {
+	src := "class Ａ:\n    def Kelvin(self, cafe\u0301): return café\n"
+	want := []pysource.PythonSymbol{{Name: "A", StartLine: 1, EndLine: 2}, {Name: "Kelvin", StartLine: 2, EndLine: 2}}
+	got, ok := pysource.PythonSymbols(src)
+	if !ok || !slices.Equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if _, ok := pysource.PythonSymbols("def ＿bad(): pass"); ok {
+		t.Fatal("normalized an invalid initial character")
+	}
+	if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"x.py": []byte("def f(): return g(K=1, K=2)")}); err == nil {
+		t.Fatal("accepted duplicate normalized keyword")
+	}
+}

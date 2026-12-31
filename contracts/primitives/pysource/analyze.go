@@ -223,15 +223,15 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		if err := p.signature(line, args, names); err != nil {
 			return s, err
 		}
-		s.bound[args[0].text] = true
-		fn := &function{name: args[0].text, cc: 1}
+		s.bound[args[0].name] = true
+		fn := &function{name: args[0].name, cc: 1}
 		p.functions = append(p.functions, fn)
 		return scope{fn: fn, inFunction: true, async: async, bindings: s.childBindings(names)}, nil
 	case "class":
 		if len(args) == 0 || !identifier(args[0].text) {
 			return s, invalid(line, "expected class name")
 		}
-		s.bound[args[0].text] = true
+		s.bound[args[0].name] = true
 		s = scope{fn: s.fn, bindings: s.childBindings(map[string]bool{})}
 	case "else", "try", "finally":
 		if len(args) != 0 {
@@ -364,8 +364,8 @@ func (p *analyzer) parameters(args []token, seen map[string]bool) *SyntaxError {
 			kwargs = true
 			part = part[1:]
 		}
-		name := part[0].text
-		if !identifier(name) || p.compile && seen[name] {
+		name := part[0].name
+		if !identifier(part[0].text) || p.compile && seen[name] {
 			return invalid(line, "invalid or duplicate argument '"+name+"' in function definition")
 		}
 		seen[name] = true

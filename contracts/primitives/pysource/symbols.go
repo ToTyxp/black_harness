@@ -38,7 +38,7 @@ func describe(tokens []token, level, end int) declaration {
 	if tokens[0].text == "async" {
 		name++
 	}
-	return declaration{PythonSymbol{tokens[name].text, tokens[0].line, end}, level}
+	return declaration{PythonSymbol{tokens[name].name, tokens[0].line, end}, level}
 }
 
 // Python represents each elif by an If within the preceding orelse, and

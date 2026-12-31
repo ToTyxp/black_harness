@@ -31,10 +31,10 @@ func checkCallKeywords(tokens []token) *SyntaxError {
 		case "=":
 			if i >= 2 && args.lambdas == 0 && (tokens[i-2].text == "(" || tokens[i-2].text == ",") {
 				name := tokens[i-1]
-				if args.seen[name.text] {
+				if args.seen[name.name] {
 					return invalid(name.line, "keyword argument repeated: "+name.text)
 				}
-				args.seen[name.text] = true
+				args.seen[name.name] = true
 			}
 		}
 	}

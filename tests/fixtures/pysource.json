@@ -1138,6 +1138,80 @@
       "valid": false,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "unicode0.py",
+      "source": "def Kelvin(k): return k\n",
+      "valid": true,
+      "cc": 1,
+      "function": "Kelvin"
+    },
+    {
+      "path": "unicode1.py",
+      "source": "def ℘(x): return x if x else 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "℘"
+    },
+    {
+      "path": "unicode2.py",
+      "source": "def café(arg): return arg or 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "café"
+    },
+    {
+      "path": "unicode3.py",
+      "source": "def f(K, K): return 0\n",
+      "valid": false,
+      "line": 1,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "unicode4.py",
+      "source": "def f(Å, Å): return 0\n",
+      "valid": false,
+      "line": 1,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "unicode5.py",
+      "source": "def ＡＢＣ(x): return x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "ABC"
+    },
+    {
+      "path": "unicode6.py",
+      "source": "def 𝘪𝘧(): pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "if"
+    },
+    {
+      "path": "unicode7.py",
+      "source": "def f(a·b): return a·b\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "unicode8.py",
+      "source": "def f(·x): pass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "unicode9.py",
+      "source": "def f(a²): return a²\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

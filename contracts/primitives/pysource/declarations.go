@@ -22,10 +22,10 @@ type freeName struct {
 // Module globals and attributes of intervening classes do not bind a closure.
 func (n freeName) resolves() bool {
 	for s := n.outer; s != nil; s = s.outer {
-		if s.global[n.text] {
+		if s.global[n.name] {
 			return false
 		}
-		if s.bound[n.text] {
+		if s.bound[n.name] {
 			return true
 		}
 	}
@@ -42,7 +42,7 @@ func (s scope) recordTargets(kind string, tokens []token) {
 		}
 		previous := tokens[i-1].text
 		if previous == "as" || previous == "import" || (kind == "import" || kind == "from") && previous == "," {
-			s.bound[t.text] = true
+			s.bound[t.name] = true
 		}
 	}
 }
@@ -50,7 +50,7 @@ func (s scope) recordTargets(kind string, tokens []token) {
 func (s scope) recordTuple(tokens []token) {
 	for i, t := range tokens {
 		if identifier(t.text) && (i == 0 || tokens[i-1].text != ".") && (i+1 == len(tokens) || tokens[i+1].text != ".") {
-			s.bound[t.text] = true
+			s.bound[t.name] = true
 		}
 	}
 }
@@ -77,7 +77,7 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 			if t.text == "," {
 				continue
 			}
-			if s.bound[t.text] {
+			if s.bound[t.name] {
 				return invalid(first.line, "name '"+t.text+"' assigned before "+first.text+" declaration")
 			}
 			if first.text == "nonlocal" {
@@ -86,12 +86,12 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 				if s.global == nil {
 					s.global = map[string]bool{}
 				}
-				s.global[t.text] = true
+				s.global[t.name] = true
 			}
 		}
 	default:
 		if len(stmt) > 1 && identifier(first.text) && stmt[1].text == ":" {
-			s.bound[first.text] = true
+			s.bound[first.name] = true
 		} else if n := atDepth(stmt, 0, "="); n > 0 {
 			s.recordTuple(stmt[:n])
 		}
