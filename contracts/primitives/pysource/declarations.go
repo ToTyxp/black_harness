@@ -1,8 +1,10 @@
 package pysource
 
 type bindings struct {
-	bound, global map[string]bool
-	outer         *bindings
+	bound, imports, reads map[string]bool
+	declared              map[string]token
+	outer                 *bindings
+	nested                bool
 }
 
 func (s scope) childBindings(names map[string]bool) *bindings {
@@ -10,7 +12,7 @@ func (s scope) childBindings(names map[string]bool) *bindings {
 	if s.inFunction {
 		parent = s.bindings
 	}
-	return &bindings{bound: names, outer: parent}
+	return &bindings{bound: names, outer: parent, nested: true}
 }
 
 type freeName struct {
@@ -22,10 +24,10 @@ type freeName struct {
 // Module globals and attributes of intervening classes do not bind a closure.
 func (n freeName) resolves() bool {
 	for s := n.outer; s != nil; s = s.outer {
-		if s.global[n.name] {
+		if s.declared[n.name].text == "global" {
 			return false
 		}
-		if s.bound[n.name] {
+		if s.bound[n.name] || s.imports[n.name] {
 			return true
 		}
 	}
@@ -33,6 +35,13 @@ func (n freeName) resolves() bool {
 }
 
 func (s scope) recordTargets(kind string, tokens []token) {
+	switch kind {
+	case "class": // The defining scope has already processed the class header.
+	case "case":
+		s.recordCaseReads(tokens)
+	default:
+		s.recordStatementReads(tokens)
+	}
 	if kind == "for" {
 		s.recordTuple(tokens[:atDepth(tokens, 0, "in")])
 	}
@@ -41,7 +50,7 @@ func (s scope) recordTargets(kind string, tokens []token) {
 			continue
 		}
 		previous := tokens[i-1].text
-		if previous == "as" || previous == "import" || (kind == "import" || kind == "from") && previous == "," || i+1 < len(tokens) && tokens[i+1].text == ":=" {
+		if previous == "as" || i+1 < len(tokens) && tokens[i+1].text == ":=" {
 			s.bound[t.name] = true
 		}
 	}
@@ -121,21 +130,30 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 			if t.text == "," {
 				continue
 			}
-			if s.bound[t.name] {
-				return invalid(first.line, "name '"+t.text+"' assigned before "+first.text+" declaration")
+			if err := s.declareName(first, t); err != nil {
+				return err
 			}
 			if first.text == "nonlocal" {
 				p.nonlocals = append(p.nonlocals, freeName{t, s.outer})
-			} else {
-				if s.global == nil {
-					s.global = map[string]bool{}
-				}
-				s.global[t.name] = true
 			}
 		}
+	case "import", "from":
+		if s.nested && stmt[len(stmt)-1].text == "*" {
+			return invalid(first.line, "import * only allowed at module level")
+		}
+		s.recordImports(stmt)
 	default:
+		if typeAliasStatement(stmt) {
+			s.bound[stmt[1].name] = true
+			return nil
+		}
+		if s.nested && len(stmt) > 1 && stmt[1].text == ":" {
+			if directive, exists := s.declared[first.name]; exists {
+				return invalid(first.line, "annotated name '"+first.text+"' can't be "+directive.text)
+			}
+		}
 		s.recordAssignments(stmt)
-		s.recordTargets(first.text, stmt)
+		s.recordTargets("", stmt)
 	}
 	return nil
 }

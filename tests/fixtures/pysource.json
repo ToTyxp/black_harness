@@ -4305,6 +4305,754 @@
       "line": 3,
       "cc": 0,
       "function": ""
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_01.py",
+      "source": "def load():\n    print(entry)\n    global entry\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_02.py",
+      "source": "def load():\n    global entry\n    print(entry)\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_03.py",
+      "source": "def load():\n    entry = 1\n    global entry\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 4,
+      "path": "src/closure_04.py",
+      "source": "def load():\n    global entry\n    value = entry\n    global entry\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_05.py",
+      "source": "def load():\n    global entry\n    global entry\n    entry = 1\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_06.py",
+      "source": "def outer(value):\n    def inner():\n        print(value)\n        nonlocal value\n    return inner\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "path": "src/closure_07.py",
+      "source": "def outer():\n    value = 1\n    def inner():\n        nonlocal value\n        value += 2\n    return inner\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 5,
+      "path": "src/closure_08.py",
+      "source": "def outer():\n    value = 1\n    def inner():\n        value = 2\n        nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 3,
+      "path": "src/closure_09.py",
+      "source": "def outer(value):\n    def inner(value):\n        nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 2,
+      "path": "src/closure_10.py",
+      "source": "def outer(*args, named=None):\n    global named\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_11.py",
+      "source": "value = 1\ndef f():\n    nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_12.py",
+      "source": "def outer():\n    print(value)\n    def inner():\n        nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "path": "src/closure_13.py",
+      "source": "def outer():\n    def inner():\n        return value\n    global value\n    return inner\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 3,
+      "path": "src/closure_14.py",
+      "source": "def outer(value):\n    def inner():\n        global value\n        nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 3,
+      "path": "src/closure_15.py",
+      "source": "def outer(value):\n    def inner():\n        nonlocal value\n        global value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "path": "src/closure_16.py",
+      "source": "def outer(value):\n    def inner():\n        nonlocal value\n        nonlocal value\n        return value\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 5,
+      "path": "src/closure_17.py",
+      "source": "def outer(value):\n    def middle():\n        global value\n        def inner():\n            nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_18.py",
+      "source": "def load():\n    import os as lib\n    global lib\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_19.py",
+      "source": "def load():\n    import os as lib\n    global os\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "path": "src/closure_20.py",
+      "source": "def outer():\n    from package import value as alias\n    def use():\n        nonlocal alias\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_21.py",
+      "source": "def outer():\n    from package import value as alias\n    def use():\n        nonlocal value\n",
+      "valid": false
+    },
+    {
+      "cc": 2,
+      "function": "load",
+      "line": 6,
+      "path": "src/closure_22.py",
+      "source": "def load():\n    try:\n        handle()\n    except ValueError as exc:\n        pass\n    global exc\n",
+      "valid": false
+    },
+    {
+      "cc": 2,
+      "function": "outer",
+      "path": "src/closure_23.py",
+      "source": "def outer():\n    try:\n        handle()\n    except LookupError as failure:\n        def inner():\n            nonlocal failure\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_24.py",
+      "source": "def load(holder):\n    print(holder.key)\n    global key\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "path": "src/closure_25.py",
+      "source": "def load():\n    send(key=1)\n    global key\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_26.py",
+      "source": "def load():\n    send(key=item)\n    global item\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_27.py",
+      "source": "def load(values):\n    values[index] = 1\n    global index\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_28.py",
+      "source": "def outer():\n    def inner(key=source):\n        return key\n    global source\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_29.py",
+      "source": "def outer():\n    def inner():\n        pass\n    global inner\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_30.py",
+      "source": "def load():\n    entry: int\n    global entry\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 3,
+      "path": "src/closure_31.py",
+      "source": "def load():\n    global entry\n    entry: int = 1\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "outer",
+      "line": 4,
+      "path": "src/closure_32.py",
+      "source": "def outer(value):\n    def inner():\n        nonlocal value\n        value: int\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "load",
+      "line": 2,
+      "path": "src/closure_33.py",
+      "source": "def load():\n    print(value); global value\n",
+      "valid": false
+    },
+    {
+      "cc": 2,
+      "function": "load",
+      "line": 4,
+      "path": "src/closure_34.py",
+      "source": "def load():\n    if ready:\n        print(value)\n    global value\n",
+      "valid": false
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "line": 2,
+      "path": "src/closure_35.py",
+      "source": "print(key)\nglobal key\n",
+      "valid": false
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_1.py",
+      "source": "class C:\n    global C\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_2.py",
+      "source": "class C(x):\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_3.py",
+      "source": "class C(metaclass=x):\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_4.py",
+      "source": "class C[T]:\n    global T\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_5.py",
+      "source": "class C:\n    local: T\n    global T\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_6.py",
+      "source": "key: T\nglobal T\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_7.py",
+      "source": "def f():\n    key: T = T\n    global T\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_8.py",
+      "source": "def f(T):\n    def g():\n        key: T\n        nonlocal T\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_9.py",
+      "source": "def f(obj):\n    obj.x=1\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_10.py",
+      "source": "def f():\n    obj.x=1\n    global obj\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_11.py",
+      "source": "def f():\n    def g(x=0): pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_12.py",
+      "source": "def f():\n    def g(x=x): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_13.py",
+      "source": "def f():\n    def g(a=(x,2), *, k=3): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_14.py",
+      "source": "def f():\n    def g(a=holder.x): pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_15.py",
+      "source": "def f():\n    def g(a=h(x=1)): pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_16.py",
+      "source": "def f():\n    def g(a=lambda: x): pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 5,
+      "path": "src/closure_review_17.py",
+      "source": "def f():\n    def g(\n        a=h(key=x),\n    ): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_18.py",
+      "source": "def f():\n    def g(a: x): pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_19.py",
+      "source": "def f():\n    def g() -> x: pass\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_20.py",
+      "source": "def f():\n    local: x\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_21.py",
+      "source": "def f():\n    local: x = 1\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_22.py",
+      "source": "def f():\n    local: int = x\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_23.py",
+      "source": "def f():\n    h.x: int = 1\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_review_24.py",
+      "source": "global x\nx: int\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_25.py",
+      "source": "def f():\n    import x.y\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_26.py",
+      "source": "def f():\n    import x.y\n    def g():\n        nonlocal x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_27.py",
+      "source": "def f():\n    from .m import (x, z as zz)\n    def g():\n        nonlocal x, zz\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_review_28.py",
+      "source": "def f():\n    from a import x\n    return x\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_29.py",
+      "source": "def f():\n    def g(): nonlocal x\n    x = 1\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_30.py",
+      "source": "def f(x):\n    class C:\n        x = 1\n        def g(self): nonlocal x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_review_31.py",
+      "source": "def f():\n    class C:\n        x = 1\n        def g(self): nonlocal x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_review_32.py",
+      "source": "def f():\n    @decorator(x)\n    def g(): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 2,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_33.py",
+      "source": "def f():\n    if x: pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_34.py",
+      "source": "def f():\n    fun=lambda x: x\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_35.py",
+      "source": "def f():\n    fun=lambda a=x: a\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_36.py",
+      "source": "def f():\n    consume(x, lambda y:y)\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_37.py",
+      "source": "def f():\n    data=[x for x in seq]\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_38.py",
+      "source": "def f():\n    data=[i for i in x]\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_40.py",
+      "source": "def f():\n    class C(x): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_41.py",
+      "source": "from __future__ import annotations\ndef f():\n    value: x\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "line": 3,
+      "path": "src/closure_review_42.py",
+      "source": "class C:\n    global x\n    x: int\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_43.py",
+      "source": "def f():\n    def inner(a:int=0,*args,key=x,**kwargs): pass\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_review_44.py",
+      "source": "def f():\n    global x\n    (x): int\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 2,
+      "path": "src/closure_review_45.py",
+      "source": "def f():\n    from m import *\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 4,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_review_46.py",
+      "source": "def f():\n    if x and y: return True\n    elif z: return False\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_1.py",
+      "source": "def f():\n    class C[T](Base[T]): pass\n    global T\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_2.py",
+      "source": "def f():\n    class C[T](Base[T]): pass\n    global Base\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_edge_3.py",
+      "source": "def f():\n    def g[T](arg=source): pass\n    global source\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_4.py",
+      "source": "def f():\n    type Alias = T\n    global T\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_5.py",
+      "source": "def f():\n    type Alias = int\n    global type\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_edge_6.py",
+      "source": "def f():\n    call(lambda: y, x)\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_7.py",
+      "source": "def f():\n    call(lambda: x, y)\n    global x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_edge_8.py",
+      "source": "def f():\n    value[x]: T = 1\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_edge_9.py",
+      "source": "def f():\n    value = {x:key}\n    global x\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_10.py",
+      "source": "def f():\n    class C(metaclass=target): pass\n    global metaclass\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_11.py",
+      "source": "from __future__ import annotations\ndef f():\n    def g(a:T) -> T: pass\n    global T\n",
+      "valid": true
+    },
+    {
+      "cc": 2,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_edge_12.py",
+      "source": "def f():\n    try: call()\n    except* Exception as exc: pass\n    global exc\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_13.py",
+      "source": "def f():\n    import aa.bb as cc, dd\n    def g(): nonlocal cc,dd\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 4,
+      "path": "src/closure_edge_14.py",
+      "source": "def f():\n    local = 1\n    values=[local for local in other]\n    global other\n",
+      "valid": false
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_15.py",
+      "source": "def f():\n    class C:\n        def g(a:T,*,b: Y=1): pass\n        global T,Y\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_16.py",
+      "source": "def f():\n    match value:\n        case _: pass\n    global _\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_17.py",
+      "source": "def f():\n    def g(): nonlocal x\n    import pkg as x\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_18.py",
+      "source": "def f():\n    @wrap(key=1)\n    def g(): pass\n    global key\n",
+      "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "path": "src/closure_edge_19.py",
+      "source": "def f():\n    a = 1  # type: X\n    global X\n",
+      "valid": true
+    },
+    {
+      "cc": 0,
+      "function": "",
+      "path": "src/closure_edge_20.py",
+      "source": "class C:\n    x: package.Node\n    global package\n",
+      "valid": true
     }
   ],
   "oracle": [

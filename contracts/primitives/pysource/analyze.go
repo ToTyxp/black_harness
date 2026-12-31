@@ -277,6 +277,9 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 			return s, err
 		}
 		s.bound[args[0].name] = true
+		if p.compile {
+			s.recordDefaultReads(args)
+		}
 		fn := &function{name: args[0].name, cc: 1}
 		p.functions = append(p.functions, fn)
 		return scope{fn: fn, inFunction: true, async: async, bindings: s.childBindings(names)}, nil
@@ -285,6 +288,9 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 			return s, invalid(line, "expected class name")
 		}
 		s.bound[args[0].name] = true
+		if p.compile {
+			s.recordClassReads(args)
+		}
 		s = scope{fn: s.fn, bindings: s.childBindings(map[string]bool{})}
 	case "else", "try", "finally":
 		if len(args) != 0 {
