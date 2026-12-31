@@ -690,6 +690,10 @@ function resolveWaitTarget(p, event, row, run, instances, leasesById) {
   return { ok: true, row: resolvedRow, run: resolvedRun };
 }
 
+// An incomplete error frame can identify an archived issues verdict without proving a pass.
+export const isTruncatedIssuesReview = p => p?.ok === false && p.truncated === true &&
+  p.evidence_incomplete === true && p.verdict === 'ISSUES_FOUND';
+
 function matchRefreshReview(p, row) {
   if (p.tool_name !== 'bbx_review' || p.preflight_event_id || !row) return null;
   if (!p.instance_id || p.instance_id !== row.instance_id) return null;
@@ -804,7 +808,7 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
       }
       return { ok: true, row: targetRow, run };
     }
-    if (p.ok === false || event.action !== 'turn_complete') {
+    if ((p.ok === false && !isTruncatedIssuesReview(p)) || event.action !== 'turn_complete') {
       if (p.verdict != null || p.round != null || p.reviewed_sha != null || p.gate_only_refresh != null ||
           p.intent_aligned != null) return null;
       const targetRow = row ?? (event.instance_id ? instances.get(event.instance_id) : null) ??
