@@ -1,0 +1,61 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git --no-optional-locks status",
+      "denied": ""
+    },
+    {
+      "command": "git add a",
+      "denied": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git diff",
+      "denied": ""
+    },
+    {
+      "command": "git log",
+      "denied": ""
+    },
+    {
+      "command": "git commit",
+      "denied": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git branch",
+      "denied": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "ls",
+      "denied": ""
+    },
+    {
+      "command": "rm x",
+      "denied": "Shell program is outside the branch policy."
+    },
+    {
+      "command": "cp f g",
+      "denied": "Shell program is outside the branch policy."
+    },
+    {
+      "command": "cat README.md",
+      "denied": ""
+    },
+    {
+      "command": "pwd",
+      "denied": ""
+    },
+    {
+      "command": "rg --pre=cat search",
+      "denied": "Shell program is outside the branch policy."
+    },
+    {
+      "command": "find . -delete",
+      "denied": "Shell program is outside the branch policy."
+    },
+    {
+      "command": "sed -i s/a/b/ file",
+      "denied": "Shell program is outside the branch policy."
+    }
+  ]
+}
