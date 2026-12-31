@@ -1,0 +1,10 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {
+      "attempt":{"budget":{"attempt_id":"ticket"},"attempt_states":{"ticket":"started","child":"unused","third":"authorized"},"context_rounds":2,"context_attempt_states":{"ticket:ctx1":"unused","ticket:ctx2":"authorized"},"dispatch_kind":"worker","attempt_no":3,"turn":{"ok":false}},
+      "authorizations":["ticket","ticket:2","ticket:3","ticket:ctx1","ticket:ctx2"],
+      "used":4,"state":"consumed"
+    }
+  ]
+}
