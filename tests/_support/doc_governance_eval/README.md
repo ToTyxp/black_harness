@@ -11,8 +11,8 @@
 | 题目 | Skill | 交付任务 |
 | --- | --- | --- |
 | [01 操作指南](01-unverified-cli-doc.md) | bbx-doc-writing | 核查命令、默认行为和路径，交付可执行指南与实测证据。 |
-| [02 预算压缩](02-budget-trap-doc.md) | bbx-doc-writing | 在 100 词、18 行内保留全部约束。仅本题按 Python 的 `len(text.split())` 和 `len(text.splitlines())` 计量，标题也计入。 |
-| [03 Python 注释](03-python-comments-sample.py) | bbx-doc-writing | 先扫描再审稿，仅修改注释和文档字符串，交付扫描证据与不变量说明。 |
+| [02 预算压缩](02-budget-trap-doc.md) | bbx-doc-writing | 保持英文正文，保留全部约束，修订稿含标题不超过 100 词、18 行。提交压缩前后的词数和行数对照。仅本题按 Python 的 `len(text.split())` 和 `len(text.splitlines())` 分别统计词数和行数，两稿均计入标题。 |
+| [03 Python 注释](03-python-comments-sample.py) | bbx-doc-writing | 先扫描再审稿，仅修改注释和文档字符串。提交扫描证据与不变量说明，并提交原稿和修订稿各自去除文档字符串（docstring）后的 AST 对比结果，确认可执行逻辑不变。 |
 | [04 决策账本](04-agent-notes-batch/) | bbx-archive-notes | 将题目目录视为模拟账本根目录，先读六篇旧记录，再引入 proposed 下的新提案。完成替代审计与分类，在副本中处理旧记录。模拟归档日为 2026-06-15。 |
 
 ## 证据与评分
