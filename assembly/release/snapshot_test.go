@@ -122,6 +122,7 @@ func TestReleaseContract(t *testing.T) {
 		t.Fatal(dir)
 	}
 	check(t, ValidateReleaseSnapshot(dir))
+	check(t, ValidateReleaseSnapshot(dir+"/"))
 	rt := dir + "/bbx-runtime"
 	plugin, err := readObject(rt + "/plugin.json")
 	check(t, err)

@@ -157,6 +157,7 @@ func validateEntry(path string, entry fs.DirEntry, err error) error {
 }
 
 func ValidateReleaseSnapshot(root string) error {
+	root = filepath.Clean(root)
 	observed := make(map[string]bool)
 	if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err := validateEntry(path, entry, err); err != nil {
