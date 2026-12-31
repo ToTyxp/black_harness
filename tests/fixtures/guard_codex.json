@@ -1,0 +1,279 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.inspect_codex_tool",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "git status"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "git push"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "force_ask",
+        "reason": "Confirm command (git push).",
+        "identity": null,
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "echo ok > .git/config"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Command touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "bbx status /example"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Use the current installed BBX runtime directly.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "python3 -B -m assembly.bbx_cli branch . --branch feat/a --goal demo --gate true"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Run BBX directly from the installed runtime as a separate command.",
+        "identity": null,
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "echo ok"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "   "
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Invalid Codex command.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "echo ok && git push"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "force_ask",
+        "reason": "Confirm command (git push).",
+        "identity": null,
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "git push && echo hi > .git/config"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Command touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "sh -c 'echo ok'"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "cat .system_generated/logs/events"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": true,
+      "expected": {
+        "action": "deny",
+        "reason": "Command touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "cat .system_generated/logs/events"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "child": false,
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "cat .system_generated/logs/events"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "child": false,
+      "expected": {
+        "action": "deny",
+        "reason": "Command touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    }
+  ]
+}
