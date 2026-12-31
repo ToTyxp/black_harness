@@ -1,0 +1,1143 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: command\",\"preflight_event_id\":\"evt_20261231_7c81219da251\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_7c81219da251",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:08.728057+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "stdout": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\n\nHeadless BBX V10 sandboxed worker & OCC runtime\n\npositional arguments:\n  {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc}\n\noptions:\n  -h, --help            show this help message and exit\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "unknown"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"argument command: invalid choice: 'unknown' (choose from 'branch', 'delegate', 'lead', 'submit', 'wait', 'abort', 'review', 'exec', 'consult', 'merge-main', 'merge-branch', 'status', 'run', 'reverify', 'update-spec', 'recast', 'land-batch', 'gc')\",\"preflight_event_id\":\"evt_20261231_e5b7b87158e9\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_e5b7b87158e9",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:09.028092+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "branch",
+        "--help"
+      ],
+      "stdout": "usage: bbx branch [-h] --branch BRANCH [--coordinator {agy,codex}]\n                  [--base BASE] [--plan PLAN] [--goal GOAL] --gate GATE\n                  [--protect PROTECT] [--agy-session AGY_SESSION]\n                  [--frozen-model FROZEN_MODEL]\n                  [--max-effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--max-parallel MAX_PARALLEL]\n                  [--deadline-ts DEADLINE_TS] [--reset]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --coordinator {agy,codex}\n  --base BASE\n  --plan PLAN\n  --goal GOAL\n  --gate GATE\n  --protect PROTECT\n  --agy-session AGY_SESSION\n  --frozen-model FROZEN_MODEL\n  --max-effort {low,medium,high}\n  --max-attempts MAX_ATTEMPTS\n  --max-parallel MAX_PARALLEL\n  --deadline-ts DEADLINE_TS\n  --reset\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "branch"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch, --gate\",\"preflight_event_id\":\"evt_20261231_9ef0d923272c\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_9ef0d923272c",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:09.347705+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "delegate",
+        "--help"
+      ],
+      "stdout": "usage: bbx delegate [-h] --action {open,shrink,escalate,takeover,abort}\n                    --branch BRANCH [--deputy-id DEPUTY_ID] [--allow ALLOW]\n                    [--read-pins READ_PINS] [--protect PROTECT] [--goal GOAL]\n                    [--gate GATE] [--max-attempts MAX_ATTEMPTS]\n                    [--max-parallel MAX_PARALLEL] [--deadline-ts DEADLINE_TS]\n                    [--max-effort {low,medium,high}] [--draft-sha DRAFT_SHA]\n                    [--reason REASON]\n                    repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --action {open,shrink,escalate,takeover,abort}\n  --branch BRANCH\n  --deputy-id DEPUTY_ID\n  --allow ALLOW\n  --read-pins READ_PINS\n  --protect PROTECT\n  --goal GOAL\n  --gate GATE\n  --max-attempts MAX_ATTEMPTS\n  --max-parallel MAX_PARALLEL\n  --deadline-ts DEADLINE_TS\n  --max-effort {low,medium,high}\n  --draft-sha DRAFT_SHA\n  --reason REASON\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "delegate"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --action, --branch\",\"preflight_event_id\":\"evt_20261231_e2ed0f070485\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_e2ed0f070485",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:09.632498+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "lead",
+        "--help"
+      ],
+      "stdout": "usage: bbx lead [-h] --branch BRANCH --tier {flash,inherit}\n                [--conversation CONVERSATION] [--action {sync,repair}]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --tier {flash,inherit}\n  --conversation CONVERSATION\n  --action {sync,repair}\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "lead"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch, --tier\",\"preflight_event_id\":\"evt_20261231_efbff8988334\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_efbff8988334",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:09.908802+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "submit",
+        "--help"
+      ],
+      "stdout": "usage: bbx submit [-h] --branch BRANCH --request-id REQUEST_ID\n                  [--intent INTENT] [--slices SLICES |\n                  --slices-file SLICES_FILE] [--verify-cmd VERIFY_CMD]\n                  [--allow ALLOW] [--read-pins READ_PINS] [--protect PROTECT]\n                  [--context-refs CONTEXT_REFS] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--agy-session AGY_SESSION]\n                  [--model MODEL] [--effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--run-id RUN_ID]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --request-id REQUEST_ID\n  --intent INTENT\n  --slices SLICES\n  --slices-file SLICES_FILE\n  --verify-cmd VERIFY_CMD\n  --allow ALLOW\n  --read-pins READ_PINS\n  --protect PROTECT\n  --context-refs CONTEXT_REFS\n  --plan PLAN\n  --prior-review PRIOR_REVIEW\n  --agy-session AGY_SESSION\n  --model MODEL\n  --effort {low,medium,high}\n  --max-attempts MAX_ATTEMPTS\n  --run-id RUN_ID\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "submit"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch, --request-id\",\"preflight_event_id\":\"evt_20261231_0a3200a5c0c2\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_0a3200a5c0c2",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:10.166246+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "wait",
+        "--help"
+      ],
+      "stdout": "usage: bbx wait [-h] --branch BRANCH [--lease-ids LEASE_IDS]\n                [--timeout-sec TIMEOUT_SEC]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --lease-ids LEASE_IDS\n  --timeout-sec TIMEOUT_SEC\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "wait"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch\",\"preflight_event_id\":\"evt_20261231_e1ac0a9b9be5\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_e1ac0a9b9be5",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:10.450156+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "abort",
+        "--help"
+      ],
+      "stdout": "usage: bbx abort [-h] --branch BRANCH --lease-id LEASE_ID [--reason REASON]\n                 repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help           show this help message and exit\n  --branch BRANCH\n  --lease-id LEASE_ID\n  --reason REASON\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "abort"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch, --lease-id\",\"preflight_event_id\":\"evt_20261231_86f6cb820f91\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_86f6cb820f91",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:10.685294+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "review",
+        "--help"
+      ],
+      "stdout": "usage: bbx review [-h] --branch BRANCH [--focus FOCUS] [--multi-agent |\n                  --no-multi-agent] [--gate GATE] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--protect PROTECT]\n                  [--out OUT] [--agy-session AGY_SESSION]\n                  [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --focus FOCUS\n  --multi-agent\n  --no-multi-agent\n  --gate GATE\n  --plan PLAN\n  --prior-review PRIOR_REVIEW\n  --protect PROTECT\n  --out OUT\n  --agy-session AGY_SESSION\n  --effort {low,medium,high,xhigh,max}\n  --model MODEL\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "review"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, --branch\",\"preflight_event_id\":\"evt_20261231_a528825508ed\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_a528825508ed",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:10.940182+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "exec",
+        "--help"
+      ],
+      "stdout": "usage: bbx exec [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                [--instructions INSTRUCTIONS] [--schema SCHEMA] [--out OUT]\n                [--sandbox {readonly,cow}]\n                [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                [--session SESSION] [--agy-session AGY_SESSION]\n                [--multi-agent]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --prompt PROMPT\n  --prompt-text PROMPT_TEXT\n  --instructions INSTRUCTIONS\n  --schema SCHEMA\n  --out OUT\n  --sandbox {readonly,cow}\n  --effort {low,medium,high,xhigh,max}\n  --model MODEL\n  --session SESSION\n  --agy-session AGY_SESSION\n  --multi-agent\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "exec"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo\",\"preflight_event_id\":\"evt_20261231_8d48b80f3e51\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_8d48b80f3e51",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:11.190661+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "consult",
+        "--help"
+      ],
+      "stdout": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --prompt PROMPT\n  --prompt-text PROMPT_TEXT\n  --effort {low,medium,high,xhigh,max}\n  --multi-agent\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "consult"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo\",\"preflight_event_id\":\"evt_20261231_bceabdb361a1\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_bceabdb361a1",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:11.469266+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "merge-main",
+        "--help"
+      ],
+      "stdout": "usage: bbx merge-main [-h] [--cleanup] repo branch verified_sha\n\npositional arguments:\n  repo\n  branch\n  verified_sha\n\noptions:\n  -h, --help    show this help message and exit\n  --cleanup\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "merge-main"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, branch, verified_sha\",\"preflight_event_id\":\"evt_20261231_770e9c529ed3\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_770e9c529ed3",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:11.798483+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "merge-branch",
+        "--help"
+      ],
+      "stdout": "usage: bbx merge-branch [-h] [--cleanup] repo branch verified_sha\n\npositional arguments:\n  repo\n  branch\n  verified_sha\n\noptions:\n  -h, --help    show this help message and exit\n  --cleanup\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "merge-branch"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, branch, verified_sha\",\"preflight_event_id\":\"evt_20261231_754d9815f151\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_754d9815f151",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:12.053777+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "status",
+        "--help"
+      ],
+      "stdout": "usage: bbx status [-h] [--pool] [--probe] [--stats] [--branch BRANCH]\n                  [--history]\n                  [repo] [run_id] [slice_id]\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help       show this help message and exit\n  --pool\n  --probe\n  --stats\n  --branch BRANCH\n  --history\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "status",
+        "--history"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"status --history requires repo or --stats\",\"preflight_event_id\":\"evt_20261231_4ba6ad05fd0f\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_4ba6ad05fd0f",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:12.337808+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "run",
+        "--help"
+      ],
+      "stdout": "usage: bbx run [-h] [--model MODEL] [--effort {low,medium,high}]\n               [--auto-stage] [--continue] [--note NOTE] [--findings FINDINGS]\n               [--expect-round EXPECT_ROUND] [--max-attempts MAX_ATTEMPTS]\n               [--fresh-session] [--rebase-target]\n               repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help            show this help message and exit\n  --model MODEL\n  --effort {low,medium,high}\n  --auto-stage\n  --continue\n  --note NOTE\n  --findings FINDINGS\n  --expect-round EXPECT_ROUND\n  --max-attempts MAX_ATTEMPTS\n  --fresh-session\n  --rebase-target\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "run"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, run_id, slice_id\",\"preflight_event_id\":\"evt_20261231_577a79820d2d\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_577a79820d2d",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:12.607309+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "reverify",
+        "--help"
+      ],
+      "stdout": "usage: bbx reverify [-h] [--auto-stage] [--expect-round EXPECT_ROUND]\n                    [--note NOTE]\n                    repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help            show this help message and exit\n  --auto-stage\n  --expect-round EXPECT_ROUND\n  --note NOTE\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "reverify"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, run_id, slice_id\",\"preflight_event_id\":\"evt_20261231_a8ea3645419d\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_a8ea3645419d",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:12.884006+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "update-spec",
+        "--help"
+      ],
+      "stdout": "usage: bbx update-spec [-h] --patch PATCH repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help     show this help message and exit\n  --patch PATCH\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "update-spec"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, run_id, slice_id, --patch\",\"preflight_event_id\":\"evt_20261231_992158fe32ee\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_992158fe32ee",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:13.163774+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "recast",
+        "--help"
+      ],
+      "stdout": "usage: bbx recast [-h] [--reason REASON] repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help       show this help message and exit\n  --reason REASON\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "recast"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, run_id, slice_id\",\"preflight_event_id\":\"evt_20261231_dbbd09624dc2\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_dbbd09624dc2",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:13.415435+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "land-batch",
+        "--help"
+      ],
+      "stdout": "usage: bbx land-batch [-h] [--handoff] repo run_id\n\npositional arguments:\n  repo\n  run_id\n\noptions:\n  -h, --help  show this help message and exit\n  --handoff\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "land-batch"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo, run_id\",\"preflight_event_id\":\"evt_20261231_6f97640adfe7\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_6f97640adfe7",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:13.672197+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "gc",
+        "--help"
+      ],
+      "stdout": "usage: bbx gc [-h] [--apply] repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help  show this help message and exit\n  --apply\n",
+      "stderr": "",
+      "exit": 0
+    },
+    {
+      "args": [
+        "gc"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"the following arguments are required: repo\",\"preflight_event_id\":\"evt_20261231_565ea7eb29d1\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_565ea7eb29d1",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:13.932514+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "submit",
+        "/repo",
+        "--branch=b",
+        "--request-id=r",
+        "--slices=[{\"a\":1,\"a\":2}]"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"DUPLICATE_KEY\",\"error\":\"Duplicate JSON key: a\",\"preflight_event_id\":\"evt_20261231_236420545af3\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_236420545af3",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "DUPLICATE_KEY",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.085723+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "review",
+        "/repo",
+        "--branch=b",
+        "--multi-agent",
+        "--no-multi-agent"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"argument --no-multi-agent: not allowed with argument --multi-agent\",\"preflight_event_id\":\"evt_20261231_66a021dab073\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_66a021dab073",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.251534+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "branch",
+        "/repo",
+        "--branch=b",
+        "--gate=g"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"branch requires --plan or --goal\",\"preflight_event_id\":\"evt_20261231_4093873b1e36\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_4093873b1e36",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.397782+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "status",
+        "",
+        "run"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"status run_id requires repo\",\"preflight_event_id\":\"evt_20261231_a37a5589a92f\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_a37a5589a92f",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.522899+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "status",
+        "/repo",
+        "--branch=b",
+        "--stats"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"status --branch conflicts with run_id, --probe, or --stats\",\"preflight_event_id\":\"evt_20261231_95512daa52f5\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_95512daa52f5",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.657611+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "consult",
+        "/repo",
+        "--prompt-text=x",
+        "--prompt=/p"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"argument --prompt: not allowed with argument --prompt-text\",\"preflight_event_id\":\"evt_20261231_60c03aa2b5c7\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_60c03aa2b5c7",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.814077+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "run",
+        "/repo",
+        "run",
+        "slice",
+        "--effort=impossible"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"argument --effort: invalid choice: 'impossible' (choose from 'low', 'medium', 'high')\",\"preflight_event_id\":\"evt_20261231_778cdddf096d\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_778cdddf096d",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:14.987684+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "run",
+        "/repo",
+        "run",
+        "slice",
+        "--findings=[1]"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"--findings requires a JSON array of objects\",\"preflight_event_id\":\"evt_20261231_fa2870366f19\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_fa2870366f19",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:15.147177+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "update-spec",
+        "/repo",
+        "run",
+        "slice",
+        "--patch=not_json"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_JSON\",\"error\":\"Expecting value: line 1 column 1 (char 0)\",\"preflight_event_id\":\"evt_20261231_4d15dc662141\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_4d15dc662141",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_JSON",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:15.293671+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "lead",
+        "/repo",
+        "--branch=feat/demo",
+        "--tier=flash",
+        "--conversation=orphan"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"lead requires --conversation and --action together for a continuation\",\"preflight_event_id\":\"evt_20261231_d067f0e02c14\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_d067f0e02c14",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:15.453953+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "delegate",
+        "/repo",
+        "--branch=feat/demo",
+        "--action=abort"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"delegate abort requires --branch feat/<slug>--dep-<id>\",\"preflight_event_id\":\"evt_20261231_f6869c91cb65\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_f6869c91cb65",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:15.613041+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    },
+    {
+      "args": [
+        "gc",
+        "/repo",
+        "--apply",
+        "--"
+      ],
+      "stdout": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"unrecognized arguments: --\",\"preflight_event_id\":\"evt_20261231_ac642cefe28e\",\"exit_code\":2}\n",
+      "stderr": "",
+      "exit": 2,
+      "events": [
+        {
+          "action": "cli_rejected",
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "component": "bbx_cli",
+          "duration_ms": 0,
+          "event_id": "evt_20261231_ac642cefe28e",
+          "exit_code": 2,
+          "is_anomaly": true,
+          "local_only": {
+            "conversation_id": "",
+            "raw_diag": "INVALID_ARGUMENTS",
+            "repo": "",
+            "transcript_path": "",
+            "workspace": ""
+          },
+          "repo_hash": "unknown",
+          "ts": "2026-12-31T14:15:15.766146+00:00",
+          "ts_minute": "2026-12-31T14:15Z"
+        }
+      ]
+    }
+  ]
+}
