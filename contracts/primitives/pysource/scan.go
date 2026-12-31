@@ -1,0 +1,174 @@
+// Package pysource statically checks Python edits and estimates decision
+// complexity from logical statements. It never imports or executes the input.
+// It is a structural recognizer, not a complete Python grammar or compiler.
+package pysource
+
+import (
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+type SyntaxError struct {
+	Filename string
+	Line     int
+	Message  string
+}
+
+func (e *SyntaxError) Error() string {
+	return fmt.Sprintf("%s:%d: %s", e.Filename, e.Line, e.Message)
+}
+
+func invalid(line int, msg string) *SyntaxError {
+	return &SyntaxError{Line: line, Message: msg}
+}
+
+type token struct {
+	text        string
+	line, depth int
+}
+
+type statement struct {
+	indent int
+	tokens []token
+}
+
+func nameStart(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func namePart(r rune) bool {
+	return nameStart(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+}
+
+func quoted(chars []rune, line int) (int, int, *SyntaxError) {
+	q := chars[0]
+	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
+	start := line
+	i := 1
+	if triple {
+		i = 3
+	}
+	for ; i < len(chars); i++ {
+		switch chars[i] {
+		case '\\':
+			i++
+			if i < len(chars) && chars[i] == '\n' {
+				line++
+			}
+		case '\n':
+			if !triple {
+				return 0, line, invalid(start, "unterminated string literal")
+			}
+			line++
+		case q:
+			if !triple {
+				return i + 1, line, nil
+			}
+			if i+2 < len(chars) && chars[i+1] == q && chars[i+2] == q {
+				return i + 3, line, nil
+			}
+		}
+	}
+	return 0, line, invalid(start, "unterminated string literal")
+}
+
+// Logical newlines inside brackets, strings, or explicit continuations must
+// not open a new suite. Token line numbers retain the original physical line.
+func scan(source string) ([]statement, *SyntaxError) {
+	if !utf8.ValidString(source) || strings.IndexByte(source, 0) >= 0 {
+		return nil, invalid(1, "expected UTF-8 source without NUL")
+	}
+	source = strings.TrimPrefix(source, "\uFEFF")
+	chars := []rune(strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n"))
+	var lines []statement
+	var current statement
+	var stack []token
+	line := 1
+	for i := 0; i < len(chars); {
+		start := i
+		c := chars[i]
+		i++
+		switch c {
+		case ' ', '\t', '\f':
+			if len(current.tokens) == 0 {
+				switch c {
+				case '\t':
+					current.indent += 8 - current.indent%8
+				case '\f':
+					current.indent = 0
+				default:
+					current.indent++
+				}
+			}
+			continue
+		case '#':
+			for i < len(chars) && chars[i] != '\n' {
+				i++
+			}
+			continue
+		case '\n':
+			if len(stack) == 0 {
+				if len(current.tokens) > 0 {
+					lines = append(lines, current)
+				}
+				current = statement{}
+			}
+			line++
+			continue
+		case '\\':
+			if i+1 >= len(chars) || chars[i] != '\n' {
+				return nil, invalid(line, "invalid line continuation")
+			}
+			i++
+			line++
+			continue
+		}
+		t := token{line: line, depth: len(stack)}
+		switch {
+		case c == '\'' || c == '"':
+			n, end, err := quoted(chars[start:], line)
+			if err != nil {
+				return nil, err
+			}
+			line, i = end, start+n
+			t.text = "'"
+		case nameStart(c) || unicode.IsDigit(c):
+			for i < len(chars) && namePart(chars[i]) {
+				i++
+			}
+			t.text = string(chars[start:i])
+		case strings.ContainsRune("([{", c):
+			if n := len(current.tokens); n > 0 && current.tokens[n-1].text == "def" {
+				return nil, invalid(line, "expected function name")
+			}
+			t.text = string(c)
+			stack = append(stack, t)
+		case strings.ContainsRune(")]}", c):
+			open := "([{"[strings.IndexRune(")]}", c)]
+			if len(stack) == 0 || stack[len(stack)-1].text != string(open) {
+				return nil, invalid(line, "mismatched closing delimiter")
+			}
+			stack = stack[:len(stack)-1]
+			t.depth = len(stack)
+			t.text = string(c)
+		case strings.ContainsRune("=+-*/%@&|^~<>!:.,;", c):
+			if i < len(chars) && (chars[i] == '=' || c == '-' && chars[i] == '>' || c == chars[i] && strings.ContainsRune("*/<>", c)) {
+				i++
+			}
+			t.text = string(chars[start:i])
+		default:
+			return nil, invalid(line, "invalid character")
+		}
+		current.tokens = append(current.tokens, t)
+	}
+	if len(stack) > 0 {
+		open := stack[len(stack)-1]
+		return nil, invalid(open.line, fmt.Sprintf("'%s' was never closed", open.text))
+	}
+	if len(current.tokens) > 0 {
+		lines = append(lines, current)
+	}
+	return lines, nil
+}

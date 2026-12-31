@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/pysource",
+  "suite": "occ-core",
+  "source": ["contracts/primitives/batch_edits.py", "contracts/primitives/source_metrics.py"],
+  "fixture": "tests/fixtures/pysource.json",
+  "contract": "TestPythonSourceContract",
+  "integration": "tests/integration/pysource_test.go"
+}

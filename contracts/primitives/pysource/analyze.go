@@ -1,0 +1,322 @@
+package pysource
+
+import (
+	"maps"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+// CheckPythonSyntaxBatch checks just the supplied .py blobs, in stable path
+// order. In addition to structure, check compile-time errors that affect
+// candidate edits such as two independent renames colliding in one signature.
+func CheckPythonSyntaxBatch(files map[string][]byte) error {
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		if !strings.HasSuffix(path, ".py") {
+			continue
+		}
+		if _, err := analyze(string(files[path]), true); err != nil {
+			err.Filename = path
+			return err
+		}
+	}
+	return nil
+}
+
+// PeakFunctionCC counts decisions in each named function separately. As in
+// the source advisory, parse failures leave line counts to the caller.
+func PeakFunctionCC(source string) (int, string) {
+	fns, err := analyze(source, false)
+	if err != nil {
+		return 0, ""
+	}
+	var peak function
+	for _, fn := range fns {
+		if fn.cc > peak.cc {
+			peak = *fn
+		}
+	}
+	return peak.cc, peak.name
+}
+
+type function struct {
+	name string
+	cc   int
+}
+
+type scope struct {
+	fn               *function
+	inFunction, loop bool
+}
+
+type analyzer struct {
+	lines     []statement
+	compile   bool
+	functions []*function
+}
+
+func analyze(source string, compile bool) ([]*function, *SyntaxError) {
+	lines, err := scan(source)
+	if err != nil {
+		return nil, err
+	}
+	p := analyzer{lines: lines, compile: compile}
+	if err = p.block(scope{}, 0); err != nil {
+		return nil, err
+	}
+	return p.functions, nil
+}
+
+func atDepth(tokens []token, depth int, text string) int {
+	for i, t := range tokens {
+		if t.depth == depth && t.text == text {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *analyzer) block(s scope, indent int) *SyntaxError {
+	previous := ""
+	last := 0
+	for len(p.lines) > 0 && p.lines[0].indent >= indent {
+		stmt := p.lines[0]
+		p.lines = p.lines[1:]
+		tokens := stmt.tokens
+		line := tokens[0].line
+		if stmt.indent != indent {
+			return invalid(line, "unexpected indent")
+		}
+		kind, colon := header(tokens)
+		if !follows(previous, kind) {
+			return invalid(line, "unexpected clause")
+		}
+		previous, last = kind, line
+		if kind == "" || kind == "@" {
+			if err := p.simple(s, tokens); err != nil {
+				return err
+			}
+			continue
+		}
+		if colon < 0 {
+			return invalid(line, "expected ':'")
+		}
+		child, err := p.enter(s, kind, tokens[:colon])
+		if err != nil {
+			return err
+		}
+		if colon+1 < len(tokens) {
+			if err := p.simple(child, tokens[colon+1:]); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(p.lines) == 0 {
+			return invalid(line, "expected an indented block")
+		}
+		next := p.lines[0]
+		if next.indent <= indent {
+			return invalid(next.tokens[0].line, "expected an indented block")
+		}
+		if err := p.block(child, next.indent); err != nil {
+			return err
+		}
+	}
+	if !follows(previous, "") {
+		return invalid(last, "missing continuation clause")
+	}
+	return nil
+}
+
+func follows(previous, kind string) bool {
+	switch previous {
+	case "try":
+		return kind == "except" || kind == "finally"
+	case "@":
+		return kind == "def" || kind == "class" || kind == "@"
+	}
+	switch kind {
+	case "elif":
+		return previous == "if" || previous == "elif"
+	case "else":
+		return previous == "if" || previous == "elif" || previous == "while" || previous == "for" || previous == "except"
+	case "except":
+		return previous == "except"
+	case "finally":
+		return previous == "except" || previous == "else"
+	}
+	return true
+}
+
+func header(tokens []token) (string, int) {
+	k := tokens[0].text
+	if k == "async" && len(tokens) > 1 {
+		k = tokens[1].text
+	}
+	colon := atDepth(tokens, 0, ":")
+	switch k {
+	case "@":
+		return k, 0
+	case "def", "class", "if", "elif", "else", "for", "while", "with", "try", "except", "finally":
+		return k, colon
+	case "match", "case":
+		if colon > 1 {
+			return k, colon
+		}
+	}
+	return "", -1
+}
+
+func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxError) {
+	line := head[0].line
+	if head[0].text == "async" {
+		head = head[1:]
+	}
+	args := head[1:]
+	switch kind {
+	case "def":
+		if err := p.signature(line, args); err != nil {
+			return s, err
+		}
+		fn := &function{name: args[0].text, cc: 1}
+		p.functions = append(p.functions, fn)
+		return scope{fn: fn, inFunction: true}, nil
+	case "class":
+		if len(args) == 0 || !identifier(args[0].text) {
+			return s, invalid(line, "expected class name")
+		}
+		s.inFunction, s.loop = false, false
+	case "else", "try", "finally":
+		if len(args) != 0 {
+			return s, invalid(line, "unexpected text before ':'")
+		}
+	case "except":
+		// A bare except is legal.
+	default:
+		if len(args) == 0 {
+			return s, invalid(line, "missing expression")
+		}
+	}
+	if kind == "for" && (atDepth(args, 0, "in") <= 0 || args[len(args)-1].text == "in") {
+		return s, invalid(line, "expected target and iterable")
+	}
+	if kind == "for" || kind == "while" {
+		s.loop = true
+	}
+	if s.fn != nil {
+		switch kind {
+		case "if", "elif", "for", "while", "except":
+			s.fn.cc++
+		}
+		s.fn.cc += expressionCC(args)
+	}
+	return s, nil
+}
+
+// Comprehension filters and loops are not ast.If or ast.For nodes. Each
+// conditional expression contributes its one else; each BoolOp contributes
+// one decision per operator regardless of parenthesization.
+func expressionCC(tokens []token) int {
+	cc := 0
+	for _, t := range tokens {
+		switch t.text {
+		case "and", "or", "else":
+			cc++
+		}
+	}
+	return cc
+}
+
+func identifier(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
+	return nameStart(r) && !strings.Contains(" False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield ", " "+s+" ")
+}
+
+func (p *analyzer) signature(line int, args []token) *SyntaxError {
+	if len(args) < 3 || !identifier(args[0].text) || args[1].text != "(" {
+		return invalid(line, "expected function name and parameter list")
+	}
+	close := atDepth(args, 0, ")")
+	seen := map[string]bool{}
+	for i := 2; i < close; {
+		param := args[i]
+		if param.text == "," {
+			return invalid(param.line, "empty parameter")
+		}
+		if param.text == "*" || param.text == "**" {
+			i++
+			param = args[i]
+		}
+		if param.text != "," && param.text != ")" && param.text != "/" {
+			if !identifier(param.text) || (p.compile && seen[param.text]) {
+				return invalid(param.line, "invalid or duplicate argument '"+param.text+"' in function definition")
+			}
+			seen[param.text] = true
+		}
+		for i < close && (args[i].depth != 1 || args[i].text != ",") {
+			i++
+		}
+		i++
+	}
+	if close+1 < len(args) && (args[close+1].text != "->" || close+2 == len(args)) {
+		return invalid(line, "expected return annotation")
+	}
+	return nil
+}
+
+func (p *analyzer) simple(s scope, tokens []token) *SyntaxError {
+	for len(tokens) > 0 {
+		n := atDepth(tokens, 0, ";")
+		if n < 0 {
+			n = len(tokens)
+		}
+		if n == 0 {
+			return invalid(tokens[0].line, "empty statement")
+		}
+		stmt := tokens[:n]
+		if err := checkSimple(stmt, s, p.compile); err != nil {
+			return err
+		}
+		if s.fn != nil {
+			s.fn.cc += expressionCC(stmt)
+		}
+		if n == len(tokens) {
+			break
+		}
+		tokens = tokens[n+1:]
+	}
+	return nil
+}
+
+func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
+	first, last := stmt[0], stmt[len(stmt)-1]
+	switch first.text {
+	case "return", "yield":
+		if compile && !s.inFunction {
+			return invalid(first.line, "'"+first.text+"' outside function")
+		}
+	case "break", "continue":
+		if compile && !s.loop {
+			return invalid(first.line, "'"+first.text+"' outside loop")
+		}
+	case "=", ":", "async", "if", "def", "class", "else", "for", "while":
+		return invalid(first.line, "invalid statement")
+	}
+	switch last.text {
+	case "=", "+=", "-=", "/=", "*=", "+", "-", "/", "*", "**", "//", "and", "or", "not", "if", "else", "in", "is", "==", "!=", ":", ":=", "import", "from", "as", "assert", "@", "->":
+		if last.text == "*" && first.text == "from" {
+			return nil
+		}
+		return invalid(last.line, "expected expression")
+	}
+	for i := 1; i < len(stmt); i++ {
+		t, prev := stmt[i], stmt[i-1]
+		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
+			return invalid(t.line, "unexpected identifier")
+		}
+		if t.text == "=" && (prev.text == "=" || prev.text == "(" || prev.text == ",") {
+			return invalid(t.line, "invalid assignment")
+		}
+	}
+	return nil
+}

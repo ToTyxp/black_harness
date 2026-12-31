@@ -1,0 +1,310 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "path": "src/file0.py",
+      "source": "raise RuntimeError",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/bad.py",
+      "source": "def broken(",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file2.py",
+      "source": "def broken\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file3.py",
+      "source": "def broken",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file4.py",
+      "source": "value = (\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file5.py",
+      "source": "value = 2\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file6.py",
+      "source": "copied = True\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file7.py",
+      "source": "def f(shared,\n    # separate hunks\n    shared):\n    pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file8.py",
+      "source": "def f(shared,\n    # separate hunks\n    other):\n    pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file9.py",
+      "source": "def outer():\n    if ready: return\n    async def inner():\n        async for item in items:\n            for x in item:\n                while x:\n                    try:\n                        if a and b and c: return x if y else z\n                    except Error: break\n",
+      "valid": true,
+      "cc": 9,
+      "function": "inner"
+    },
+    {
+      "path": "src/file10.py",
+      "source": "def f(): return a or b or c\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "src/file11.py",
+      "source": "def f(): return a or b\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file12.py",
+      "source": "def f(): return a or b or c or d\n",
+      "valid": true,
+      "cc": 4,
+      "function": "f"
+    },
+    {
+      "path": "src/file13.py",
+      "source": "def (\ndef (\ndef (\ndef (\ndef (\ndef (\ndef (\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file14.py",
+      "source": "def check(x):\n    if x: return\n",
+      "valid": true,
+      "cc": 2,
+      "function": "check"
+    },
+    {
+      "path": "src/file15.py",
+      "source": "def check(x):\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n    if x: return\n",
+      "valid": true,
+      "cc": 14,
+      "function": "check"
+    },
+    {
+      "path": "src/file16.py",
+      "source": "# comment\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file17.py",
+      "source": "",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file18.py",
+      "source": "def same(): pass\ndef second(): pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "same"
+    },
+    {
+      "path": "src/file19.py",
+      "source": "return 1\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file20.py",
+      "source": "def f(x, y=3): return x if x else y\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file21.py",
+      "source": "def f(a):\n    # if while except or and\n    return [x for x in a if x and flag]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file22.py",
+      "source": "def f(x):\n    if x: return 1\n    elif not x: return 2\n    else: return 3\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "src/file23.py",
+      "source": "class A:\n    @staticmethod\n    def choose(x):\n        if x and flag: return x\n",
+      "valid": true,
+      "cc": 3,
+      "function": "choose"
+    },
+    {
+      "path": "src/file24.py",
+      "source": "def f():\n    s = \"\"\"if a and b:\n        or x\"\"\"\n    return 'and if'\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file25.py",
+      "source": "if True\n    pass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file26.py",
+      "source": "x =\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file27.py",
+      "source": "if False:\npass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file28.py",
+      "source": "def f():\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file29.py",
+      "source": "a=(1]\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file30.py",
+      "source": "x = 'unfinished\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file31.py",
+      "source": "break\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/file32.py",
+      "source": "def f(a=0, *args, **kw):\r\n\treturn a and kw\r\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file33.py",
+      "source": "def f():\n    return (1 +\n            2)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file34.py",
+      "source": "def f():\n    return a and \\\n          b\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file35.py",
+      "source": "def f():\n    try:\n        pass\n    finally:\n        pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file36.py",
+      "source": "def f():\n    for x in xs:\n        if x: continue\n    else: return False\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "src/file37.py",
+      "source": "def f(中文): return 中文 if 中文 else None\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file38.py",
+      "source": "def a(x, y):\n    return x and (y or x)\n",
+      "valid": true,
+      "cc": 3,
+      "function": "a"
+    },
+    {
+      "path": "src/file39.py",
+      "source": "def f(x):\n    match x:\n        case 1 if a and b: return 2\n        case _: return 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/file40.py",
+      "source": "def f(x):\n    return [x if y else 0 for y in x if y]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    }
+  ],
+  "oracle": [
+    "contracts.primitives.batch_edits.check_python_syntax_batch",
+    "contracts.primitives.source_metrics.collect_hotspot_advisories(max_file_lines=0, max_function_cc=1, max_items=1)"
+  ]
+}
