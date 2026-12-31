@@ -1,0 +1,12 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {
+      "pool_instance_id":"pool",
+      "mode":"0600",
+      "while_held":false,
+      "after_close":true,
+      "record":{"pool_instance_id":"pool","pool_pid":30176,"app_pid":30176,"app_pgid":30176}
+    }
+  ]
+}

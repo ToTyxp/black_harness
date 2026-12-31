@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/apphold",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/_app_hold.py"],
+  "fixture":"tests/fixtures/apphold.json",
+  "contract":"TestAppHoldContract",
+  "integration":"tests/integration/apphold_test.go"
+}
