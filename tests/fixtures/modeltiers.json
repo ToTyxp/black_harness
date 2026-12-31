@@ -1,0 +1,9 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"boxes.codex_runner.model_tiers.resolve_service_tier_candidates",
+  "cases":[
+    {"supported":["priority","standard"],"preference":["fast","default"],"want":["fast","default"]},
+    {"supported":[],"preference":["fast","default"],"want":[]},
+    {"explicit":"default","supported":["ultrafast"],"preference":["fast","default"],"want":["default"]}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/modeltiers",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/model_tiers.py"],
+  "fixture":"tests/fixtures/modeltiers.json",
+  "contract":"TestModelTiersContract",
+  "integration":"tests/integration/modeltiers_test.go"
+}
