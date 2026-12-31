@@ -1,0 +1,8 @@
+{
+ "package":"boxes/codex_runner/daemon",
+ "suite":"codex-runner",
+ "source":["boxes/codex_runner/daemon.py"],
+ "fixture":"tests/fixtures/poolsession.json",
+ "contract":"TestPoolSession",
+ "integration":"tests/integration/poolsession_test.go"
+}

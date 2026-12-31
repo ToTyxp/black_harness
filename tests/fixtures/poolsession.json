@@ -1,0 +1,7 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {"request":{"action":"status","token":"observer"},"reply":{"running":true,"phase":"OPEN","stopping":false,"active_turns":0,"live_turns":[],"max_active_turns":16,"max_active_worker_turns":12,"active_worker_turns":0,"active_read_turns":0,"queued_worker_turns":0,"queued_read_turns":0,"oldest_worker_queue_ms":0.0,"oldest_non_worker_queue_ms":0.0,"app_rss_bytes":null,"rss_backpressure":false,"recent_tok_per_sec":null,"cache_hit_rate":null}},
+  {"request":{"action":"stop","token":"request"},"reply":{"running":true,"phase":"OPEN","stopping":true,"active_turns":0,"live_turns":[],"max_active_turns":16,"max_active_worker_turns":12,"active_worker_turns":0,"active_read_turns":0,"queued_worker_turns":0,"queued_read_turns":0,"oldest_worker_queue_ms":0.0,"oldest_non_worker_queue_ms":0.0,"app_rss_bytes":null,"rss_backpressure":false,"recent_tok_per_sec":null,"cache_hit_rate":null,"codex":"demo","pool_instance_id":"pool","pid":-1,"active_sandboxes":[]}}
+ ]
+}
