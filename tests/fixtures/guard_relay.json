@@ -1,0 +1,258 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "bbx-squad-lead",
+          "Model": "flash",
+          "Prompt": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"flash\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "bbx-squad-lead",
+          "Prompt": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"inherit\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "bbx-squad-lead",
+          "Model": "flash",
+          "Prompt": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"inherit\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "unknown",
+          "Model": "flash",
+          "Prompt": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"flash\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "bbx-squad-lead",
+          "Model": "flash",
+          "Workspace": "/other",
+          "Prompt": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"flash\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "send_message",
+        "args": {
+          "Recipient": "lead",
+          "Message": "同步冻结基准并复验交卷，保留已用修复额度。"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"sync\", \"recipient\": \"lead\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "send_message",
+        "args": {
+          "Recipient": "other",
+          "Message": "同步冻结基准并复验交卷，保留已用修复额度。"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"sync\", \"recipient\": \"lead\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "send_message",
+        "args": {
+          "Recipient": "lead",
+          "Message": "主控批准在原边界内续批一个修复窗口，按原规程复审交卷。"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"repair\", \"recipient\": \"lead\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "send_message",
+        "args": {
+          "Recipient": "lead",
+          "Message": "extra"
+        },
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"repair\", \"recipient\": \"lead\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {},
+        "cwd": "/project",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "{\"bbx_relay\": \"start\", \"tier\": \"flash\", \"lock\": \"[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project protect=docs/**]\"}",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "verdict": {
+        "action": "deny",
+        "reason": "Relay may only contact its registered squad lead.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.relay_denied"
+      }
+    }
+  ]
+}
