@@ -1,0 +1,16 @@
+{
+  "source": {
+    "max_file_bytes": 2097152,
+    "go_roots": ["cmd", "internal/check", "assembly", "boxes", "contracts", "vocab", "tests/integration", "tests/system", "experiments"],
+    "assets": {
+      ".md": ["AGENTS.md", "STEP-0-PLAN.md", "docs/"],
+      ".json": ["check-policy.json", "tests/suites.json", "tests/fixtures/", "docs/"],
+      ".toml": [".codex/config.toml"],
+      ".mod": ["go.mod"],
+      ".sum": ["go.sum"]
+    },
+    "tools": ["go", "git", "bbx-check"]
+  },
+  "deps": {},
+  "budgets": {}
+}
