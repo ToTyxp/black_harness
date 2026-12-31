@@ -1,0 +1,252 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "slices": {
+      "s": {
+        "rounds": [
+          {
+            "lease_id": "l",
+            "turn": {
+              "worker_state": "done",
+              "summary": "result"
+            },
+            "local_verify": {
+              "ok": false,
+              "command": "go test"
+            },
+            "join_verify": {
+              "ok": true
+            },
+            "missing_context_refs": [
+              "a"
+            ],
+            "fence_ok": true
+          }
+        ]
+      }
+    },
+    "landed": {
+      "mode": "absorb_group",
+      "lease_ids": [
+        "l",
+        "m"
+      ],
+      "slice_heads": {
+        "s": "single"
+      },
+      "landed_oid": "group"
+    }
+  },
+  "cases": [
+    {
+      "lease": {
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "ABSORBED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why"
+      },
+      "expected": {
+        "ok": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "ABSORBED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why",
+        "landed_oid": "single",
+        "missing_context_refs": [
+          "a"
+        ],
+        "local_verify": {
+          "ok": false,
+          "command": "go test"
+        },
+        "verify": {
+          "ok": true
+        },
+        "join_verify": {
+          "ok": true
+        },
+        "group_lease_ids": [
+          "l",
+          "m"
+        ],
+        "group_landed_oid": "group",
+        "worker_state": "done",
+        "summary": "result",
+        "fence_ok": true
+      }
+    },
+    {
+      "lease": {
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why"
+      },
+      "expected": {
+        "ok": false,
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why",
+        "reason": "why",
+        "missing_context_refs": [
+          "a"
+        ],
+        "local_verify": {
+          "ok": false,
+          "command": "go test"
+        },
+        "verify": {
+          "ok": true
+        },
+        "join_verify": {
+          "ok": true
+        },
+        "failure_attribution": {
+          "failure_class": "local_candidate_failure",
+          "tree_oid": "tree",
+          "failed_cmd": "go test",
+          "contributing_slices": [
+            "s"
+          ]
+        },
+        "worker_state": "done",
+        "summary": "result",
+        "fence_ok": true
+      }
+    },
+    {
+      "lease": {
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "UNKNOWN",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why"
+      },
+      "expected": {
+        "ok": false,
+        "lease_id": "l",
+        "request_id": "r",
+        "branch": "feat/task",
+        "instance_id": "inst",
+        "run_id": "run",
+        "slice_id": "s",
+        "generation": 1,
+        "state": "UNKNOWN",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": "tree",
+        "manifest_sha256": null,
+        "job_pid": null,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "why",
+        "missing_context_refs": [
+          "a"
+        ],
+        "local_verify": {
+          "ok": false,
+          "command": "go test"
+        },
+        "worker_state": "done",
+        "summary": "result",
+        "fence_ok": true
+      }
+    }
+  ]
+}
