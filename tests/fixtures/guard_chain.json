@@ -1,0 +1,41 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "command_policy.inspect_shell",
+  "cases": [
+    {
+      "src": "(echo ok) && echo complete",
+      "frozen": true,
+      "denied": ""
+    },
+    {
+      "src": "echo ok)",
+      "frozen": true,
+      "denied": "Unbalanced subshell."
+    },
+    {
+      "src": "(echo ok",
+      "frozen": true,
+      "denied": "Unbalanced subshell."
+    },
+    {
+      "src": "echo (echo ok)",
+      "frozen": true,
+      "denied": "Expected a standalone subshell."
+    },
+    {
+      "src": "echo x && echo y",
+      "frozen": false,
+      "denied": ""
+    },
+    {
+      "src": "echo x || echo y; echo z && echo fourth",
+      "frozen": false,
+      "denied": ""
+    },
+    {
+      "src": "echo ok | echo sample",
+      "frozen": false,
+      "denied": ""
+    }
+  ]
+}

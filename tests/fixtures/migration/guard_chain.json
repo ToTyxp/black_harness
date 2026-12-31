@@ -1,0 +1,8 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": ["boxes/security_guard/command_policy.py"],
+  "fixture": "tests/fixtures/guard_chain.json",
+  "contract": "TestGuardChainContract",
+  "integration": "tests/integration/guard_chain_test.go"
+}
