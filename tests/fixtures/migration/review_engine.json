@@ -1,0 +1,8 @@
+{
+  "package":"boxes/review_engine",
+  "suite":"review-engine",
+  "source":["boxes/review_engine/engine.py", "boxes/review_engine/__init__.py"],
+  "fixture":"tests/fixtures/review_engine.json",
+  "contract":"TestReviewEngine",
+  "integration":"tests/integration/review_engine_test.go"
+}

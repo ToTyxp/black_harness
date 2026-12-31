@@ -1,0 +1,349 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "archive": 1,
+      "event": 1,
+      "exit": 0,
+      "name": "fresh",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "contract_version": 2,
+        "detail": "",
+        "diff_stat": "2 files changed",
+        "exit_code": 0,
+        "frozen_objective_reviewed": true,
+        "gate_only_refresh": false,
+        "instance_id": "instance",
+        "intent_aligned": true,
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merged_child_count": 0,
+        "metrics": {},
+        "ok": true,
+        "out": "$ROOT/archive.json",
+        "out_path": "$ROOT/archive.json",
+        "plan_sha256": null,
+        "preflight_checks": {
+          "base_verified": true,
+          "diff_check": {
+            "conflict_markers": [],
+            "ok": true,
+            "whitespace_warning_count": 0,
+            "whitespace_warnings": [],
+            "whitespace_warnings_truncated": false
+          },
+          "gate_verified": {
+            "command": "make check",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "forbid_redundant_tests": true,
+            "full_suite_verified": true,
+            "ok": true,
+            "queue_wait_ms": 0
+          },
+          "head_verified": true,
+          "hotspot_advisories": [],
+          "ok": true,
+          "preflight_gate_ms": 0,
+          "protect_check": {
+            "ok": true,
+            "protect": [
+              "locked/**"
+            ],
+            "violations": []
+          }
+        },
+        "preflight_event_id": "event",
+        "preflight_gate_ms": 0,
+        "prior_reviewed_sha": null,
+        "reason": "",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "review_llm_ms": 0,
+        "review_mode": "trunk_final",
+        "reviewed_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "round": 1,
+        "session_id": null,
+        "summary": "Gate passed.",
+        "verdict": "PASS"
+      },
+      "stopped": 1,
+      "turn": 1,
+      "verify": 1
+    },
+    {
+      "archive": 1,
+      "event": 1,
+      "exit": 0,
+      "name": "delta",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "contract_version": 2,
+        "detail": "",
+        "diff_stat": "2 files changed",
+        "exit_code": 0,
+        "frozen_objective_reviewed": true,
+        "gate_only_refresh": false,
+        "instance_id": "instance",
+        "intent_aligned": true,
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merged_child_count": 0,
+        "metrics": {},
+        "ok": true,
+        "out": "$ROOT/archive.json",
+        "out_path": "$ROOT/archive.json",
+        "plan_sha256": null,
+        "preflight_checks": {
+          "base_verified": true,
+          "diff_check": {
+            "conflict_markers": [],
+            "ok": true,
+            "whitespace_warning_count": 0,
+            "whitespace_warnings": [],
+            "whitespace_warnings_truncated": false
+          },
+          "gate_verified": {
+            "command": "make check",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "forbid_redundant_tests": true,
+            "full_suite_verified": true,
+            "ok": true,
+            "queue_wait_ms": 0
+          },
+          "head_verified": true,
+          "hotspot_advisories": [],
+          "ok": true,
+          "preflight_gate_ms": 0,
+          "protect_check": {
+            "ok": true,
+            "protect": [
+              "locked/**"
+            ],
+            "violations": []
+          }
+        },
+        "preflight_event_id": "event",
+        "preflight_gate_ms": 0,
+        "prior_reviewed_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "reason": "",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "review_llm_ms": 0,
+        "review_mode": "incremental",
+        "reviewed_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "round": 2,
+        "session_id": null,
+        "summary": "Gate passed.",
+        "verdict": "PASS"
+      },
+      "stopped": 1,
+      "turn": 1,
+      "verify": 1
+    },
+    {
+      "archive": 1,
+      "event": 0,
+      "exit": 0,
+      "name": "sync",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "contract_version": 2,
+        "diff_stat": "2 files changed",
+        "exit_code": 0,
+        "frozen_objective_reviewed": true,
+        "gate_only_refresh": true,
+        "instance_id": "instance",
+        "intent_aligned": true,
+        "main_base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "merged_child_count": 0,
+        "ok": true,
+        "out": "$ROOT/archive.json",
+        "out_path": "$ROOT/archive.json",
+        "plan_sha256": null,
+        "preflight_checks": {
+          "base_verified": true,
+          "diff_check": {
+            "conflict_markers": [],
+            "ok": true,
+            "whitespace_warning_count": 0,
+            "whitespace_warnings": [],
+            "whitespace_warnings_truncated": false
+          },
+          "gate_verified": {
+            "command": "make check",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "forbid_redundant_tests": true,
+            "full_suite_verified": true,
+            "ok": true,
+            "queue_wait_ms": 0
+          },
+          "head_verified": true,
+          "hotspot_advisories": [],
+          "ok": true,
+          "preflight_gate_ms": 0,
+          "protect_check": {
+            "ok": true,
+            "protect": [
+              "locked/**"
+            ],
+            "violations": []
+          }
+        },
+        "preflight_gate_ms": 0,
+        "prior_reviewed_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "review_llm_ms": 0,
+        "review_mode": "gate_only_skip",
+        "reviewed_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "round": 2,
+        "skipped_llm": true,
+        "summary": "Carried forward the aligned PASS from review round 1. The gate 'make check' exited 0 at HEAD cccccccccccccccccccccccccccccccccccccccc with refs/heads/main at dddddddddddddddddddddddddddddddddddddddd.",
+        "verdict": "PASS"
+      },
+      "stopped": 0,
+      "turn": 0,
+      "verify": 1
+    },
+    {
+      "archive": 0,
+      "event": 1,
+      "exit": 1,
+      "name": "failed",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "",
+        "exit_code": 1,
+        "instance_id": "instance",
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "metrics": {},
+        "ok": false,
+        "preflight_checks": {
+          "base_verified": true,
+          "diff_check": {
+            "conflict_markers": [],
+            "ok": true,
+            "whitespace_warning_count": 0,
+            "whitespace_warnings": [],
+            "whitespace_warnings_truncated": false
+          },
+          "gate_verified": {
+            "command": "make check",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "forbid_redundant_tests": true,
+            "full_suite_verified": true,
+            "ok": true,
+            "queue_wait_ms": 0
+          },
+          "head_verified": true,
+          "hotspot_advisories": [],
+          "ok": true,
+          "preflight_gate_ms": 0,
+          "protect_check": {
+            "ok": true,
+            "protect": [
+              "locked/**"
+            ],
+            "violations": []
+          }
+        },
+        "preflight_event_id": "runner",
+        "preflight_gate_ms": 0,
+        "reason": "timeout",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "review_llm_ms": 0,
+        "session_id": null,
+        "summary": ""
+      },
+      "stopped": 1,
+      "turn": 1,
+      "verify": 1
+    },
+    {
+      "archive": 0,
+      "event": 1,
+      "exit": 75,
+      "name": "stopped_unknown",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "",
+        "exit_code": 75,
+        "instance_id": "instance",
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "metrics": {},
+        "ok": false,
+        "preflight_checks": {
+          "base_verified": true,
+          "diff_check": {
+            "conflict_markers": [],
+            "ok": true,
+            "whitespace_warning_count": 0,
+            "whitespace_warnings": [],
+            "whitespace_warnings_truncated": false
+          },
+          "gate_verified": {
+            "command": "make check",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "forbid_redundant_tests": true,
+            "full_suite_verified": true,
+            "ok": true,
+            "queue_wait_ms": 0
+          },
+          "head_verified": true,
+          "hotspot_advisories": [],
+          "ok": true,
+          "preflight_gate_ms": 0,
+          "protect_check": {
+            "ok": true,
+            "protect": [
+              "locked/**"
+            ],
+            "violations": []
+          }
+        },
+        "preflight_event_id": "event",
+        "preflight_gate_ms": 0,
+        "reason": "",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "review_llm_ms": 0,
+        "session_id": null,
+        "summary": ""
+      },
+      "stopped": 0,
+      "turn": 1,
+      "verify": 1
+    },
+    {
+      "archive": 0,
+      "event": 0,
+      "exit": 1,
+      "name": "blocked",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "exit_code": 1,
+        "instance_id": "instance",
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ok": false,
+        "reason": "REVIEW_PROTECT_VIOLATION",
+        "repo_head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "violations": [
+          "locked/a"
+        ]
+      },
+      "stopped": 0,
+      "turn": 0,
+      "verify": 0
+    }
+  ],
+  "source": "boxes.review_engine.ReviewEngine.run_review via ReviewEngineBase fixed runner/guard/OCC/ledger. $ROOT denotes the temporary repository. Gate and model timings checked separately."
+}
