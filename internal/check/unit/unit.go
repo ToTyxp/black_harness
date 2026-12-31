@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"bbx-go/internal/check/coverage"
 	"bbx-go/internal/check/inventory"
@@ -23,14 +25,32 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 	if len(packages) == 0 {
 		return errors.New("unit: empty package inventory")
 	}
+	// Each worker owns exactly one result slot. Only the caller writes output.
+	type result struct {
+		events bytes.Buffer
+		err    error
+	}
+	results := make([]result, len(packages))
+	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var workers sync.WaitGroup
+	for i, pkg := range packages {
+		slots <- struct{}{}
+		workers.Go(func() {
+			dest := filepath.Join(dir, url.PathEscape(pkg.Path))
+			// Exclusive creation prevents a stale profile from satisfying this run.
+			err := os.Mkdir(dest, 0700)
+			if err == nil {
+				err = runPackage(root, env, dest, pkg, &results[i].events)
+			}
+			results[i].err = err
+			<-slots
+		})
+	}
+	workers.Wait()
 	var failures []error
-	for _, pkg := range packages {
-		// Exclusive creation prevents a stale profile from satisfying this run.
-		dest := filepath.Join(dir, url.PathEscape(pkg.Path))
-		err := os.Mkdir(dest, 0700)
-		if err == nil {
-			err = runPackage(root, env, dest, pkg, output)
-		}
+	for i, pkg := range packages {
+		_, writeErr := results[i].events.WriteTo(output)
+		err := errors.Join(results[i].err, writeErr)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("unit %s: %w", pkg.Path, err))
 		}
@@ -42,7 +62,14 @@ func isDeclarationOnly(pkg inventory.Package) bool {
 	return len(pkg.Files) == 0 && len(pkg.Declarations) > 0
 }
 
-func runPackage(root string, env []string, dest string, pkg inventory.Package, output io.Writer) error {
+func runPackage(root string, env []string, dest string, pkg inventory.Package, output io.Writer) (err error) {
+	work, err := os.MkdirTemp(dest, "work-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(work)) }()
+	// Preserve the shared Go build cache but keep HOME and temporary paths private.
+	env = append(env[:len(env):len(env)], "HOME="+work, "TMPDIR="+work)
 	if len(pkg.Declarations) != 0 {
 		note := "N/A: declarations without countable statements\n" + strings.Join(pkg.Declarations, "\n") + "\n"
 		if err := os.WriteFile(filepath.Join(dest, "declarations.txt"), []byte(note), 0600); err != nil {
@@ -55,7 +82,7 @@ func runPackage(root string, env []string, dest string, pkg inventory.Package, o
 		}
 		// Type-check pure declarations without claiming unit coverage for them.
 		cmd := exec.Command("go", "build", "-o", os.DevNull, pkg.Path)
-		cmd.Dir, cmd.Env = root, append([]string{}, env...)
+		cmd.Dir, cmd.Env = root, env
 		if log, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("go build: %w\n%s", err, log)
 		}
@@ -64,7 +91,7 @@ func runPackage(root string, env []string, dest string, pkg inventory.Package, o
 
 	profile := filepath.Join(dest, "unit.cover")
 	cmd := exec.Command("go", "test", "-json", "-count=1", "-coverprofile="+profile, pkg.Path)
-	cmd.Dir, cmd.Env = root, append([]string{}, env...)
+	cmd.Dir, cmd.Env = root, env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	events, testErr := cmd.Output()

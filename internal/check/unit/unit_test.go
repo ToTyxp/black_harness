@@ -152,3 +152,76 @@ func TestEveryPackageChecked(t *testing.T) {
 		t.Errorf("expected both missing test suites: %v", err)
 	}
 }
+
+func TestPackageIsolationAndFailureOrder(t *testing.T) {
+	// Both packages fail after exercising the same function. Each must retain
+	// its own events and coverage, independent of which process finishes first.
+	root, env, first := fixture(t, testSource, `import "os"
+ func TestPrivatePaths(t *testing.T) {
+  t.Fatalf("home=%s tmp=%s value=%d", os.Getenv("HOME"), os.TempDir(), Value())
+ }`)
+	before := strings.Join(env, "\n")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "second"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sample.go", "sample_test.go"} {
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "second", name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second := inventory.Package{
+		Path:  testPath + "/second",
+		Files: []string{testPath + "/second/sample.go"},
+		Tests: []string{testPath + "/second/sample_test.go"},
+	}
+	var output, expected bytes.Buffer
+	err := Run(root, env, dir, []inventory.Package{second, first}, &output)
+	if err == nil || !strings.HasPrefix(err.Error(), "unit "+second.Path+":") || !strings.Contains(err.Error(), "\nunit "+first.Path+":") {
+		t.Fatalf("out-of-order or missing failures: %v", err)
+	}
+	if strings.Join(env, "\n") != before {
+		t.Errorf("mutated caller environment: %q", env)
+	}
+	for _, sub := range []string{"bbx-go%2Fsample%2Fsecond", "bbx-go%2Fsample"} {
+		dest := filepath.Join(dir, sub)
+		events, err := os.ReadFile(filepath.Join(dest, "events.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected.Write(events)
+		for _, field := range []string{"home=", "tmp="} {
+			if !bytes.Contains(events, []byte(field+dest+"/work-")) {
+				t.Errorf("missing private %s in %s", field, events)
+			}
+		}
+		if !bytes.Contains(events, []byte(`"Action":"fail"`)) {
+			t.Errorf("missing failure in %s", events)
+		}
+		if info, err := os.Stat(filepath.Join(dest, "unit.cover")); err != nil || info.Size() == 0 {
+			t.Errorf("missing profile for %s: %v", sub, err)
+		}
+		matches, err := filepath.Glob(filepath.Join(dest, "work-*"))
+		if err != nil || len(matches) != 0 {
+			t.Errorf("leftover work tree: %v %v", matches, err)
+		}
+	}
+	if !bytes.Equal(output.Bytes(), expected.Bytes()) {
+		t.Error("output was interleaved or omitted")
+	}
+}
+
+func TestDeclarationNoteFailure(t *testing.T) {
+	dest := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dest, "declarations.txt"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pkg := inventory.Package{Path: testPath, Declarations: []string{testPath + "/sample.go"}}
+	if err := runPackage(t.TempDir(), nil, dest, pkg, io.Discard); err == nil || !strings.Contains(err.Error(), "declarations.txt") {
+		t.Errorf("lost declaration write failure: %v", err)
+	}
+}
