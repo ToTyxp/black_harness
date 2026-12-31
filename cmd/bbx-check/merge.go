@@ -26,7 +26,7 @@ func (w workspace) replay(ref string) error {
 }
 
 func (w workspace) history(rev string) error {
-	first, err := w.git("log", "-1", "--format=%H", rev, "--", "tests/suites.json")
+	first, err := w.git("log", "-1", "--full-history", "--format=%H", rev, "--", "tests/suites.json")
 	if err != nil {
 		return err
 	}

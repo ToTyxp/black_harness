@@ -60,6 +60,19 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+func TestMergedCatalogRemainsRequired(t *testing.T) {
+	w := repository(t)
+	gitTest(t, w, "rm", "-q", "--cached", "tests/suites.json")
+	gitTest(t, w, "commit", "-qm", "feat(test):登记之前")
+	gitTest(t, w, "switch", "-qc", "catalog")
+	snapshot(t, w, "feat(test):登记清单")
+	gitTest(t, w, "switch", "-q", "main")
+	gitTest(t, w, "merge", "--no-ff", "-s", "ours", "-qm", "test(merge):合并漏清单", "catalog")
+	if err := w.replay("HEAD"); err == nil || !strings.Contains(err.Error(), "suites.json") {
+		t.Fatal(err)
+	}
+}
+
 func TestMergeRejectsRepairedHistory(t *testing.T) {
 	w := repository(t)
 	base := snapshot(t, w, "feat(sample):正常提交")
