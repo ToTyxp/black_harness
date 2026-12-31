@@ -1,5 +1,5 @@
 import { CanonicalFact, OrphanFact, QueryError, agyDetailId, commitOid, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
-
+import { isTruncatedIssuesReview } from './traces.mjs';
 const mergeOid = value => commitOid(value) ?? value;
 const reviewOid = value => commitOid(value) ?? identifier(value);
 
@@ -689,10 +689,6 @@ function resolveWaitTarget(p, event, row, run, instances, leasesById) {
   }
   return { ok: true, row: resolvedRow, run: resolvedRun };
 }
-
-// An incomplete error frame can identify an archived issues verdict without proving a pass.
-export const isTruncatedIssuesReview = p => p?.ok === false && p.truncated === true &&
-  p.evidence_incomplete === true && p.verdict === 'ISSUES_FOUND';
 
 function matchRefreshReview(p, row) {
   if (p.tool_name !== 'bbx_review' || p.preflight_event_id || !row) return null;

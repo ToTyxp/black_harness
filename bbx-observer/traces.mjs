@@ -2,7 +2,6 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
-import { isTruncatedIssuesReview } from './correlator.mjs';
 import { CanonicalFact, QueryError, agyDetailId, branch, commitOid, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
@@ -2836,6 +2835,10 @@ function tools(row) {
     ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells }
     : { items, bbx, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
 }
+
+// An incomplete error frame can identify an archived issues verdict without proving a pass.
+export const isTruncatedIssuesReview = p => p?.ok === false && p.truncated === true &&
+  p.evidence_incomplete === true && p.verdict === 'ISSUES_FOUND';
 
 function receipt(row, tool, viaCli = false) {
   const truncatedContent = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content');
