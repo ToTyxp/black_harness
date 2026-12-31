@@ -56,6 +56,9 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.assertNotIn("verify", result)
         run = self.runtime.occ.status(repo, receipt["run_id"])["run"]
         item = run["slices"]["direct"]
+        latest_round = item["rounds"][-1]
+        self.assertIs(latest_round["local_verify"]["ok"], True)
+        self.assertIs(latest_round["join_verify"]["ok"], True)
         self.assertEqual(item["attempts_used"], 0)
         self.assertFalse(Path(item["wt_real"]).exists())
         self.assertEqual((Path(run["child_wt"]) / "result").read_text(), "done\n")
