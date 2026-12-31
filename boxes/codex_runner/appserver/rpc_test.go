@@ -72,7 +72,19 @@ func TestAppServerContract(t *testing.T) {
 	if !slices.Equal(app.ThreadIDs(r), []string{"c", "p"}) || !s.Children["c"] || len(s.Completed) != 0 || len(r.StartDetaching()) != cases[0].(Message)["queued"] {
 		t.Fatalf("unexpected route %+v", s)
 	}
-	app.Forget(r)
+	if app.ForgetIfIdle(r, s) {
+		t.Fatal("forgot active route")
+	}
+	r.Finished("p", "root")
+	r.Finished("c", "t")
+	stale := r.Snapshot()
+	check(t, app.Dispatch(Message{"method": "thread/started", "params": Message{"thread": Message{"id": "late", "parentThreadId": "p"}}}))
+	if app.ForgetIfIdle(r, stale) || !slices.Contains(app.ThreadIDs(r), "late") {
+		t.Fatal("child lost between final observation and removal")
+	}
+	if !app.ForgetIfIdle(r, r.Snapshot()) {
+		t.Fatal("idle route not removed")
+	}
 	if len(app.ThreadIDs(r)) != 0 || app.Replacement() == app {
 		t.Fatal("old routes retained")
 	}

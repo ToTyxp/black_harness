@@ -82,12 +82,20 @@ func (a *AppServer) ThreadIDs(route *TurnRoute) []string {
 	return ids
 }
 
-func (a *AppServer) Forget(route *TurnRoute) {
+// ForgetIfIdle closes the gap between a final detach observation and actually
+// dropping the route. A new dispatch must stay visible for the next pass.
+func (a *AppServer) ForgetIfIdle(route *TurnRoute, prior RouteSnapshot) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	route.mu.Lock()
+	defer route.mu.Unlock()
+	if route.changed != prior.Changed || len(route.active) > 0 || len(route.pending) > 0 {
+		return false
+	}
 	drop := func(_ string, owner *TurnRoute) bool { return owner == route }
 	maps.DeleteFunc(a.routes, drop)
 	maps.DeleteFunc(a.roots, drop)
+	return true
 }
 
 func (a *AppServer) attach(input io.WriteCloser, output io.ReadCloser) {
