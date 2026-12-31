@@ -1445,6 +1445,97 @@
       "valid": true,
       "cc": 3,
       "function": "f"
+    },
+    {
+      "path": "structure10.py",
+      "source": "def f():\n    try: return value\n    except A: return 1\n    except B: return 2\n    finally: release()\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "structure11.py",
+      "source": "def f():\n    try: pass\n    except: pass\n    except Error: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "structure12.py",
+      "source": "def f():\n    try: pass\n    except* Error: pass\n    except ValueError: pass\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure13.py",
+      "source": "def f():\n    try: pass\n    except: pass\n    else: return True\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "structure14.py",
+      "source": "def f():\n    try: pass\n    else: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure15.py",
+      "source": "def f():\n    if name: pass\n    else: pass\n    elif ready: pass\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure16.py",
+      "source": "while True:\n    try:\n        pass\n    finally:\n        break\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure17.py",
+      "source": "def f():\n    except E: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure18.py",
+      "source": "def f():\n    try:\n        pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure19.py",
+      "source": "def f():\n    try: pass\n    except*:\n        pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure20.py",
+      "source": "def f():\n    try: pass\n    except E as e:\n        if e: raise\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "structure34.py",
+      "source": "def f():\n    if a: pass\n    elif a: pass\n    else: pass\n    try: pass\n    except: pass\n",
+      "valid": true,
+      "cc": 4,
+      "function": "f"
     }
   ],
   "oracle": [

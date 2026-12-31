@@ -95,7 +95,8 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 	previous := ""
 	decoratorCC := 0
 	irrefutable := 0
-	last := 0
+	groupHandler := false
+	bareHandler := 0
 	level := depth
 	for len(p.lines) > 0 && p.lines[0].indent >= indent {
 		stmt := p.lines[0]
@@ -130,13 +131,25 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		if !follows(previous, kind) {
 			return invalid(line, "unexpected clause")
 		}
+		if kind == "except" {
+			group := colon > 1 && tokens[1].text == "*"
+			if group && colon == 2 || previous == "except" && group != groupHandler {
+				return invalid(line, "incompatible exception handler")
+			}
+			if p.compile && previous == "except" && bareHandler != 0 {
+				return invalid(bareHandler, "default except must be last")
+			}
+			groupHandler, bareHandler = group, 0
+			if colon == 1 {
+				bareHandler = line
+			}
+		}
 		level = declarationLevel(depth, level, previous, kind)
 		if kind == "else" && previous == "except" {
 			previous = "try-else"
 		} else {
 			previous = kind
 		}
-		last = line
 		if kind == "@" {
 			// A nested FunctionDef owns its decorators. A ClassDef is
 			// traversed by the enclosing function's complexity walk.
@@ -191,7 +204,7 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		}
 	}
 	if !follows(previous, "") {
-		return invalid(last, "missing continuation clause")
+		return invalid(p.endLine, "missing continuation clause")
 	}
 	return nil
 }
