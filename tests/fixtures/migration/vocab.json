@@ -1,0 +1,8 @@
+{
+  "package": "vocab",
+  "suite": "cli-and-protocol",
+  "source": ["vocab/__init__.py", "vocab/errors.py", "vocab/ids.py", "vocab/protocol.py"],
+  "fixture": "tests/fixtures/vocab.json",
+  "contract": "TestVocabContract",
+  "integration": "tests/integration/vocab_test.go"
+}

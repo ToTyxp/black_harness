@@ -1,0 +1,26 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "vocab public functions and BbxError.to_payload",
+  "precondition": "Pure values; no repository or process state",
+  "side_effects": [],
+  "cases": [
+    {"op":"run","raw":"A-1_2.3","phase":"vocab","value":"A-1_2.3"},
+    {"op":"run","raw":1.0,"phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_RUN_ID","error":"Invalid run_id: 1.0"}},
+    {"op":"run","raw":[1.0,-0.0,1e-4,1e-5,1e6,1e15,1e16,1e-6,0.0025],"phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_RUN_ID","error":"Invalid run_id: [1.0, -0.0, 0.0001, 1e-05, 1000000.0, 1000000000000000.0, 1e+16, 1e-06, 0.0025]"}},
+    {"op":"run","raw":"CHildren","phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_RUN_ID","error":"Run ID collides with the managed children directory"}},
+    {"op":"slice","raw":"children","phase":"vocab","value":"children"},
+    {"op":"slice","raw":"group..job","phase":"plan","exit":1,"payload":{"ok":false,"phase":"plan","code":"BAD_SLICE_ID","error":"Invalid slice_id: 'group..job'"}},
+    {"op":"slice","raw":null,"phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_SLICE_ID","error":"Invalid slice_id: None"}},
+    {"op":"run","raw":["quote'",false],"phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_RUN_ID","error":"Invalid run_id: [\"quote'\", False]"}},
+    {"op":"oid","raw":"ABCDEF0123456789ABCDEF0123456789ABCDEF01","phase":"vocab","value":"abcdef0123456789abcdef0123456789abcdef01"},
+    {"op":"oid","raw":"deadbeef","phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_COMMIT_OID","error":"Invalid commit OID: 'deadbeef'"}},
+    {"op":"branch","raw":"feat/login","phase":"vocab","value":"refs/heads/feat/login"},
+    {"op":"branch","raw":"refs/heads/main","allowMain":true,"phase":"vocab","value":"refs/heads/main"},
+    {"op":"branch","raw":"MaIn","phase":"submit","exit":1,"payload":{"ok":false,"phase":"submit","code":"MAIN_BRANCH_DENY","error":"Target branch must not be main"}},
+    {"op":"branch","raw":"feat/x.lock/test","phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_BRANCH","error":"Invalid branch name: 'feat/x.lock/test'"}},
+    {"op":"ordinary","raw":"refs/heads/fix/x","phase":"vocab","value":"refs/heads/fix/x"},
+    {"op":"ordinary","raw":"fix--DEP-child","phase":"vocab","exit":1,"payload":{"ok":false,"phase":"vocab","code":"BAD_BRANCH","error":"Reserved delegation branch: 'fix--DEP-child'"}},
+    {"op":"error","phase":"submit","code":"BAD_BRANCH","message":"Bad target","exitCode":75,"details":{"ok":true,"phase":"wrong","code":"wrong","error":"wrong","id":"x"},"exit":75,"payload":{"ok":false,"phase":"submit","code":"BAD_BRANCH","error":"Bad target","id":"x"}},
+    {"op":"error","phase":"","code":"","message":"","exit":1,"payload":{"ok":false,"phase":"bbx","code":"INTERNAL_ERROR","error":"INTERNAL_ERROR"}}
+  ]
+}
