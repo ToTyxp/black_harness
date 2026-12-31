@@ -1,0 +1,198 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "sources": [
+    "tests/assembly/test_lease_host.py::test_concurrent_replay_is_atomic_for_the_whole_batch",
+    "tests/assembly/test_wave1b_async_scenarios.py::test_s2_parallel_wait_rechecks_tip_after_verification",
+    "tests/assembly/test_wave1b_async_scenarios.py::test_s3_sigkill_requires_bound_stop_confirmation",
+    "tests/assembly/test_lease_host.py::test_killed_camp_parks_all_twelve_tickets_in_one_scan",
+    "contracts/primitives/batch_edits.py",
+    "boxes/worktree_occ/_leases.py"
+  ],
+  "conflict": "result",
+  "cases": [
+    {
+      "id": "alice",
+      "branch": "feat/left",
+      "file": "result",
+      "spec": {
+        "slice_id": "direct",
+        "intent": "Create result",
+        "scope": {
+          "allowed": [
+            "result"
+          ]
+        },
+        "edits": [
+          {
+            "op": "create",
+            "path": "result",
+            "new": "alice delivered\n"
+          }
+        ],
+        "verify_cmd": "test -s result"
+      },
+      "content": "alice delivered\n",
+      "ticket": {
+        "lease_id": "$LEASE",
+        "request_id": "alice",
+        "branch": "feat/left",
+        "instance_id": "$INSTANCE",
+        "run_id": "alice",
+        "slice_id": "direct",
+        "generation": 1,
+        "state": "ACTIVE",
+        "attempt_id": "$ATTEMPT",
+        "binding": {
+          "request_id": "alice",
+          "lease_id": "$LEASE",
+          "generation": 1,
+          "instance_id": "$INSTANCE",
+          "run_id": "alice",
+          "slice_id": "direct",
+          "attempt_id": "$ATTEMPT",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null
+        }
+      }
+    },
+    {
+      "id": "bob",
+      "branch": "feat/right",
+      "file": "result",
+      "spec": {
+        "slice_id": "direct",
+        "intent": "Create result",
+        "scope": {
+          "allowed": [
+            "result"
+          ]
+        },
+        "edits": [
+          {
+            "op": "create",
+            "path": "result",
+            "new": "bob delivered\n"
+          }
+        ],
+        "verify_cmd": "test -s result"
+      },
+      "content": "bob delivered\n",
+      "ticket": {
+        "lease_id": "$LEASE",
+        "request_id": "bob",
+        "branch": "feat/right",
+        "instance_id": "$INSTANCE",
+        "run_id": "bob",
+        "slice_id": "direct",
+        "generation": 1,
+        "state": "ACTIVE",
+        "attempt_id": "$ATTEMPT",
+        "binding": {
+          "request_id": "bob",
+          "lease_id": "$LEASE",
+          "generation": 1,
+          "instance_id": "$INSTANCE",
+          "run_id": "bob",
+          "slice_id": "direct",
+          "attempt_id": "$ATTEMPT",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null
+        }
+      }
+    },
+    {
+      "id": "first",
+      "branch": "feat/left",
+      "file": "one",
+      "spec": {
+        "slice_id": "direct",
+        "intent": "Create one",
+        "scope": {
+          "allowed": [
+            "one"
+          ]
+        },
+        "edits": [
+          {
+            "op": "create",
+            "path": "one",
+            "new": "first delivered\n"
+          }
+        ],
+        "verify_cmd": "test -s one"
+      },
+      "content": "first delivered\n",
+      "ticket": {
+        "lease_id": "$LEASE",
+        "request_id": "first",
+        "branch": "feat/left",
+        "instance_id": "$INSTANCE",
+        "run_id": "first",
+        "slice_id": "direct",
+        "generation": 1,
+        "state": "ACTIVE",
+        "attempt_id": "$ATTEMPT",
+        "binding": {
+          "request_id": "first",
+          "lease_id": "$LEASE",
+          "generation": 1,
+          "instance_id": "$INSTANCE",
+          "run_id": "first",
+          "slice_id": "direct",
+          "attempt_id": "$ATTEMPT",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null
+        }
+      }
+    },
+    {
+      "id": "second",
+      "branch": "feat/left",
+      "file": "two",
+      "spec": {
+        "slice_id": "direct",
+        "intent": "Create two",
+        "scope": {
+          "allowed": [
+            "two"
+          ]
+        },
+        "edits": [
+          {
+            "op": "create",
+            "path": "two",
+            "new": "second delivered\n"
+          }
+        ],
+        "verify_cmd": "test -s two"
+      },
+      "content": "second delivered\n",
+      "ticket": {
+        "lease_id": "$LEASE",
+        "request_id": "second",
+        "branch": "feat/left",
+        "instance_id": "$INSTANCE",
+        "run_id": "second",
+        "slice_id": "direct",
+        "generation": 1,
+        "state": "ACTIVE",
+        "attempt_id": "$ATTEMPT",
+        "binding": {
+          "request_id": "second",
+          "lease_id": "$LEASE",
+          "generation": 1,
+          "instance_id": "$INSTANCE",
+          "run_id": "second",
+          "slice_id": "direct",
+          "attempt_id": "$ATTEMPT",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null
+        }
+      }
+    }
+  ]
+}
