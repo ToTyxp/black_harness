@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_spec.py"],
+  "fixture": "tests/fixtures/occbindspec.json",
+  "contract": "TestOCCBindSpecContract",
+  "integration": "tests/integration/occbindspec_test.go"
+}
