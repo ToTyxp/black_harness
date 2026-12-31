@@ -3,6 +3,7 @@ package worktree_occ
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"maps"
 	"os"
@@ -53,8 +54,8 @@ func GitCommand(repo string, args ...string) []string {
 	return append([]string{"git", "--no-replace-objects", "-C", repo, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
 }
 
-func gitProcess(repo string, extra map[string]string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", GitCommand(repo, args...)[1:]...)
+func gitProcess(ctx context.Context, repo string, extra map[string]string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", GitCommand(repo, args...)[1:]...)
 	env := GitEnv(extra)
 	for _, key := range slices.Sorted(maps.Keys(env)) {
 		cmd.Env = append(cmd.Env, key+"="+env[key])
@@ -71,7 +72,7 @@ func gitFailure(result GitResult, command string) *vocab.BbxError {
 // RunGit preserves stdout bytes, diagnostics and the actual exit code.
 // Unchecked allows Git's documented status codes, never a launch failure.
 func RunGit(repo string, opts GitOptions, args ...string) (GitResult, error) {
-	cmd := gitProcess(repo, opts.Env, args...)
+	cmd := gitProcess(context.Background(), repo, opts.Env, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdin = bytes.NewReader(opts.Input)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
