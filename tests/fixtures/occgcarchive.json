@@ -1,0 +1,16 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc.py:seal_delivery,check_import_archived",
+  "cases": [
+    {
+      "run": "unused",
+      "sealed": true,
+      "archive": true
+    },
+    {
+      "run": "busy",
+      "sealed": false,
+      "archive": false
+    }
+  ]
+}
