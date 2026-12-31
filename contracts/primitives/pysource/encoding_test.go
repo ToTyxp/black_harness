@@ -90,3 +90,49 @@ func TestUTF8SourceErrorOrigin(t *testing.T) {
 		}
 	}
 }
+
+// Freeze one public CPython scalar per additional ASCII-compatible page.
+func TestAdditionalSourceScalars(t *testing.T) {
+	for _, sample := range []struct {
+		name string
+		high byte
+		want rune
+	}{
+		{"1125", 0x80, '\u0410'},
+		{"775", 0x80, '\u0106'},
+		{"852", 0x80, '\u00c7'},
+		{"855", 0x80, '\u0452'},
+		{"857", 0x80, '\u00c7'},
+		{"858", 0x80, '\u00c7'},
+		{"860", 0x80, '\u00c7'},
+		{"861", 0x80, '\u00c7'},
+		{"862", 0x80, '\u05d0'},
+		{"863", 0x80, '\u00c7'},
+		{"865", 0x80, '\u00c7'},
+		{"869", 0x86, '\u0386'},
+		{"cp1051", 0xa1, '\u00c0'},
+		{"kz_1048", 0x80, '\u0402'},
+		{"maccyrillic", 0x80, '\u0410'},
+		{"macgreek", 0x80, '\u00c4'},
+		{"maciceland", 0x80, '\u00c4'},
+		{"mac_centeuro", 0x80, '\u00c4'},
+		{"macturkish", 0x80, '\u00c4'},
+		{"cp154", 0x80, '\u0496'},
+		{"iso_ir_166", 0xa1, '\u0e01'},
+		{"cp720", 0x82, '\u00e9'},
+		{"cp737", 0x80, '\u0391'},
+		{"cp856", 0x80, '\u05d0'},
+		{"cp1006", 0xaf, '\ufe81'},
+		{"koi8_t", 0x80, '\u049b'},
+		{"mac_croatian", 0x80, '\u00c4'},
+		{"mac_farsi", 0x80, '\u00c4'},
+		{"mac_romanian", 0x80, '\u00c4'},
+		{"palmos", 0x83, '\u0192'},
+	} {
+		prefix := "# coding: " + sample.name + "\ns='"
+		decoded, err := decodeSource(append([]byte(prefix), sample.high, '\''))
+		if err != nil || decoded != prefix+string(sample.want)+"'" {
+			t.Errorf("%s 0x%x: got %q %v, want %U", sample.name, sample.high, decoded, err, sample.want)
+		}
+	}
+}
