@@ -1,0 +1,8 @@
+{
+  "package": "contracts/ports/worktree/snapshot",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/ports/worktree_contract.py"],
+  "fixture": "tests/fixtures/branchsnapshot.json",
+  "contract": "TestBranchSnapshotContract",
+  "integration": "tests/integration/branchsnapshot_test.go"
+}

@@ -1,0 +1,209 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "coordinators": [
+    "agy",
+    "codex"
+  ],
+  "instance": {
+    "target_ref": "refs/heads/demo",
+    "instance_id": "inst",
+    "contract_version": 1,
+    "contract": {
+      "protect": [],
+      "plan": null,
+      "goal": "",
+      "gate": "",
+      "agy_session_dir": null,
+      "base_ref": "refs/heads/main",
+      "frozen_model": null,
+      "max_effort": null,
+      "max_attempts": null,
+      "max_parallel": null,
+      "deadline_ts": null,
+      "delegation_id": null,
+      "delegation_depth": 0,
+      "allowed_scope": []
+    },
+    "reviews": [],
+    "merged_verified_sha": null,
+    "merged_children": [],
+    "coordinator": "agy",
+    "gate_verified_sha": null,
+    "gate_verified_contract_version": null
+  },
+  "cases": [
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": false
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/topic",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": false
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": "",
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": false
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "Fix",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": true
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": 0,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": true
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": 0,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": true
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": 0,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": []
+      },
+      "configured": true
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 1,
+        "allowed_scope": []
+      },
+      "configured": true
+    },
+    {
+      "contract": {
+        "protect": [],
+        "plan": null,
+        "goal": "",
+        "gate": "",
+        "agy_session_dir": null,
+        "base_ref": "refs/heads/main",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "delegation_id": null,
+        "delegation_depth": 0,
+        "allowed_scope": [
+          "src"
+        ]
+      },
+      "configured": true
+    }
+  ]
+}
