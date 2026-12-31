@@ -1,0 +1,8 @@
+{
+  "package": "contracts/cli/grammar",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/cli/_cli_options.py"],
+  "fixture": "tests/fixtures/options.json",
+  "contract": "TestOptionsContract",
+  "integration": "tests/integration/options_test.go"
+}

@@ -1,0 +1,1518 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [
+        "status",
+        "--stats",
+        "--history"
+      ],
+      "flags": {
+        "--history": "",
+        "--stats": ""
+      },
+      "operands": [],
+      "decoded": {
+        "branch": null,
+        "command": "status",
+        "history": true,
+        "pool": false,
+        "probe": false,
+        "repo": null,
+        "run_id": null,
+        "slice_id": null,
+        "stats": true
+      }
+    },
+    {
+      "args": [
+        "status",
+        "/r",
+        "--stats",
+        "id"
+      ],
+      "flags": {
+        "--stats": ""
+      },
+      "operands": [
+        "/r",
+        "id"
+      ],
+      "decoded": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": "/r",
+        "run_id": "id",
+        "slice_id": null,
+        "stats": true
+      }
+    },
+    {
+      "args": [
+        "review",
+        "/repo",
+        "--branch=test",
+        "--no-multi-agent"
+      ],
+      "flags": {
+        "--branch": "test",
+        "--no-multi-agent": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "branch": "test",
+        "command": "review",
+        "effort": "high",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": false,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "submit",
+        "/repo",
+        "--branch",
+        "x",
+        "--request-id",
+        "r",
+        "--intent",
+        "i",
+        "--verify-cmd",
+        "test",
+        "--max-attempts",
+        "-2",
+        "--protect=a,b"
+      ],
+      "flags": {
+        "--branch": "x",
+        "--intent": "i",
+        "--max-attempts": "-2",
+        "--protect": "[\"a\", \"b\"]",
+        "--request-id": "r",
+        "--verify-cmd": "test"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "allow": null,
+        "branch": "x",
+        "command": "submit",
+        "context_refs": null,
+        "effort": null,
+        "intent": "i",
+        "max_attempts": "-2",
+        "model": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": [
+          "a",
+          "b"
+        ],
+        "read_pins": null,
+        "repo": "/repo",
+        "request_id": "r",
+        "run_id": null,
+        "slices": null,
+        "slices_file": null,
+        "verify_cmd": "test"
+      }
+    },
+    {
+      "args": [
+        "gc",
+        "--apply",
+        "--apply",
+        "/repo"
+      ],
+      "flags": {
+        "--apply": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "apply": true,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "run",
+        "/repo",
+        "run",
+        "s",
+        "--continue",
+        "--note",
+        "first",
+        "--note",
+        "second"
+      ],
+      "flags": {
+        "--continue": "",
+        "--note": "second"
+      },
+      "operands": [
+        "/repo",
+        "run",
+        "s"
+      ],
+      "decoded": {
+        "auto_stage": false,
+        "command": "run",
+        "continue_turn": true,
+        "effort": null,
+        "expect_round": null,
+        "findings": null,
+        "fresh_session": false,
+        "max_attempts": null,
+        "model": null,
+        "note": "second",
+        "rebase_target": false,
+        "repo": "/repo",
+        "run_id": "run",
+        "slice_id": "s"
+      }
+    },
+    {
+      "args": [
+        "status"
+      ],
+      "flags": {},
+      "operands": [],
+      "decoded": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": null,
+        "run_id": null,
+        "slice_id": null,
+        "stats": false
+      }
+    },
+    {
+      "args": [
+        "branch",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--goal",
+        "ship",
+        "--gate",
+        "test",
+        "--coordinator",
+        "agy",
+        "--reset"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--coordinator": "agy",
+        "--gate": "test",
+        "--goal": "ship",
+        "--reset": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "base": null,
+        "branch": "feat/demo",
+        "command": "branch",
+        "coordinator": "agy",
+        "deadline_ts": null,
+        "frozen_model": null,
+        "gate": "test",
+        "goal": "ship",
+        "max_attempts": null,
+        "max_effort": null,
+        "max_parallel": null,
+        "plan": null,
+        "protect": null,
+        "repo": "/repo",
+        "reset": true
+      }
+    },
+    {
+      "args": [
+        "delegate",
+        "/repo",
+        "--action",
+        "open",
+        "--branch",
+        "feat/demo",
+        "--deputy-id",
+        "api",
+        "--allow",
+        "src",
+        "--goal",
+        "ship",
+        "--gate",
+        "test"
+      ],
+      "flags": {
+        "--action": "open",
+        "--allow": "[\"src\"]",
+        "--branch": "feat/demo",
+        "--deputy-id": "api",
+        "--gate": "test",
+        "--goal": "ship"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "action": "open",
+        "allow": [
+          "src"
+        ],
+        "branch": "feat/demo",
+        "command": "delegate",
+        "deadline_ts": null,
+        "deputy_id": "api",
+        "draft_sha": null,
+        "gate": "test",
+        "goal": "ship",
+        "max_attempts": null,
+        "max_effort": null,
+        "max_parallel": null,
+        "protect": null,
+        "read_pins": null,
+        "reason": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "lead",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--tier",
+        "flash",
+        "--action",
+        "sync",
+        "--conversation",
+        "x"
+      ],
+      "flags": {
+        "--action": "sync",
+        "--branch": "feat/demo",
+        "--conversation": "x",
+        "--tier": "flash"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "action": "sync",
+        "branch": "feat/demo",
+        "command": "lead",
+        "conversation": "x",
+        "lead_repo": "/repo",
+        "repo": "/repo",
+        "tier": "flash"
+      }
+    },
+    {
+      "args": [
+        "submit",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--request-id",
+        "abc",
+        "--slices=[{}]",
+        "--protect=a,b"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--protect": "[\"a\", \"b\"]",
+        "--request-id": "abc",
+        "--slices": "[{}]"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "allow": null,
+        "branch": "feat/demo",
+        "command": "submit",
+        "context_refs": null,
+        "effort": null,
+        "intent": null,
+        "max_attempts": null,
+        "model": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": [
+          "a",
+          "b"
+        ],
+        "read_pins": null,
+        "repo": "/repo",
+        "request_id": "abc",
+        "run_id": null,
+        "slices": [
+          {}
+        ],
+        "slices_file": null,
+        "verify_cmd": null
+      }
+    },
+    {
+      "args": [
+        "wait",
+        "/repo",
+        "--branch=feat/demo",
+        "--lease-ids",
+        "l1,l2",
+        "--timeout-sec",
+        "10"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--lease-ids": "[\"l1\", \"l2\"]",
+        "--timeout-sec": "10"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "branch": "feat/demo",
+        "command": "wait",
+        "lease_ids": [
+          "l1",
+          "l2"
+        ],
+        "repo": "/repo",
+        "timeout_sec": "10"
+      }
+    },
+    {
+      "args": [
+        "abort",
+        "/repo",
+        "--branch=feat/demo",
+        "--lease-id",
+        "l1",
+        "--reason",
+        "bye"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--lease-id": "l1",
+        "--reason": "bye"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "branch": "feat/demo",
+        "command": "abort",
+        "lease_id": "l1",
+        "reason": "bye",
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "review",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--effort",
+        "max",
+        "--multi-agent"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--effort": "max",
+        "--multi-agent": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "branch": "feat/demo",
+        "command": "review",
+        "effort": "max",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": true,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "exec",
+        "/repo",
+        "--prompt-text",
+        "test",
+        "--sandbox",
+        "cow",
+        "--multi-agent"
+      ],
+      "flags": {
+        "--multi-agent": "",
+        "--prompt-text": "test",
+        "--sandbox": "cow"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "agy_session": null,
+        "command": "exec",
+        "effort": null,
+        "instructions": null,
+        "model": null,
+        "multi_agent": true,
+        "out": null,
+        "prompt": null,
+        "prompt_text": "test",
+        "repo": "/repo",
+        "sandbox": "cow",
+        "schema": null,
+        "session": null
+      }
+    },
+    {
+      "args": [
+        "consult",
+        "/repo",
+        "--prompt=/q"
+      ],
+      "flags": {
+        "--prompt": "/q"
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "command": "consult",
+        "effort": null,
+        "multi_agent": false,
+        "prompt": "/q",
+        "prompt_text": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "merge-main",
+        "/repo",
+        "feat/demo",
+        "hash",
+        "--cleanup"
+      ],
+      "flags": {
+        "--cleanup": ""
+      },
+      "operands": [
+        "/repo",
+        "feat/demo",
+        "hash"
+      ],
+      "decoded": {
+        "branch": "feat/demo",
+        "cleanup": true,
+        "command": "merge-main",
+        "repo": "/repo",
+        "verified_sha": "hash"
+      }
+    },
+    {
+      "args": [
+        "merge-branch",
+        "/repo",
+        "feat/demo",
+        "hash"
+      ],
+      "flags": {},
+      "operands": [
+        "/repo",
+        "feat/demo",
+        "hash"
+      ],
+      "decoded": {
+        "branch": "feat/demo",
+        "cleanup": false,
+        "command": "merge-branch",
+        "repo": "/repo",
+        "verified_sha": "hash"
+      }
+    },
+    {
+      "args": [
+        "status",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--history"
+      ],
+      "flags": {
+        "--branch": "feat/demo",
+        "--history": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "branch": "feat/demo",
+        "command": "status",
+        "history": true,
+        "pool": false,
+        "probe": false,
+        "repo": "/repo",
+        "run_id": null,
+        "slice_id": null,
+        "stats": false
+      }
+    },
+    {
+      "args": [
+        "run",
+        "/repo",
+        "r",
+        "s",
+        "--findings=[{}]",
+        "--continue",
+        "--fresh-session"
+      ],
+      "flags": {
+        "--continue": "",
+        "--findings": "[{}]",
+        "--fresh-session": ""
+      },
+      "operands": [
+        "/repo",
+        "r",
+        "s"
+      ],
+      "decoded": {
+        "auto_stage": false,
+        "command": "run",
+        "continue_turn": true,
+        "effort": null,
+        "expect_round": null,
+        "findings": "[{}]",
+        "fresh_session": true,
+        "max_attempts": null,
+        "model": null,
+        "note": "",
+        "rebase_target": false,
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "args": [
+        "reverify",
+        "/repo",
+        "r",
+        "s",
+        "--auto-stage"
+      ],
+      "flags": {
+        "--auto-stage": ""
+      },
+      "operands": [
+        "/repo",
+        "r",
+        "s"
+      ],
+      "decoded": {
+        "auto_stage": true,
+        "command": "reverify",
+        "expect_round": null,
+        "note": "",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "args": [
+        "update-spec",
+        "/repo",
+        "r",
+        "s",
+        "--patch={}"
+      ],
+      "flags": {
+        "--patch": "{}"
+      },
+      "operands": [
+        "/repo",
+        "r",
+        "s"
+      ],
+      "decoded": {
+        "command": "update-spec",
+        "patch": {},
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "args": [
+        "recast",
+        "/repo",
+        "r",
+        "s",
+        "--reason=new"
+      ],
+      "flags": {
+        "--reason": "new"
+      },
+      "operands": [
+        "/repo",
+        "r",
+        "s"
+      ],
+      "decoded": {
+        "command": "recast",
+        "reason": "new",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "args": [
+        "land-batch",
+        "/repo",
+        "r",
+        "--handoff"
+      ],
+      "flags": {
+        "--handoff": ""
+      },
+      "operands": [
+        "/repo",
+        "r"
+      ],
+      "decoded": {
+        "command": "land-batch",
+        "handoff": true,
+        "repo": "/repo",
+        "run_id": "r"
+      }
+    },
+    {
+      "args": [
+        "gc",
+        "/repo",
+        "--apply"
+      ],
+      "flags": {
+        "--apply": ""
+      },
+      "operands": [
+        "/repo"
+      ],
+      "decoded": {
+        "apply": true,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "args": [
+        "bad"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "status",
+        "--",
+        "-x",
+        "y"
+      ],
+      "flags": {},
+      "operands": [
+        "-x",
+        "y"
+      ]
+    },
+    {
+      "args": [
+        "run",
+        "-",
+        "-1",
+        "-.2",
+        "--note=-z"
+      ],
+      "flags": {
+        "--note": "-z"
+      },
+      "operands": [
+        "-",
+        "-1",
+        "-.2"
+      ]
+    },
+    {
+      "args": [
+        "exec",
+        "--sandbox"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "exec",
+        "--sandbox",
+        "--multi-agent"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "exec",
+        "--sandbox=bad"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "status",
+        "--stats=1"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "submit",
+        "--allow=foo,"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "submit",
+        "--protect=[]"
+      ],
+      "flags": {
+        "--protect": "[]"
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "wait",
+        "--lease-ids=ā,你"
+      ],
+      "flags": {
+        "--lease-ids": "[\"\\u0101\", \"\\u4f60\"]"
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "lead",
+        "--unknown"
+      ],
+      "flags": null,
+      "operands": []
+    },
+    {
+      "args": [
+        "gc",
+        "--apply",
+        "--apply"
+      ],
+      "flags": {
+        "--apply": ""
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "review",
+        "--no-multi-agent"
+      ],
+      "flags": {
+        "--no-multi-agent": ""
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "consult",
+        "--prompt-text",
+        "-x"
+      ],
+      "flags": {
+        "--prompt-text": "-x"
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "recast",
+        "--reason=--x"
+      ],
+      "flags": {
+        "--reason": "--x"
+      },
+      "operands": []
+    },
+    {
+      "args": [
+        "status",
+        "--pool",
+        "--branch=x",
+        "--",
+        "-1"
+      ],
+      "flags": {
+        "--branch": "x",
+        "--pool": ""
+      },
+      "operands": [
+        "-1"
+      ]
+    },
+    {
+      "args": [
+        "consult",
+        "--prompt-text",
+        "--sentinel text"
+      ],
+      "flags": {
+        "--prompt-text": "--sentinel text"
+      },
+      "operands": []
+    }
+  ],
+  "checks": [
+    {
+      "mode": "raw",
+      "command": "x",
+      "flags": {},
+      "operands": [],
+      "failure": "Unknown BBX subcommand: x"
+    },
+    {
+      "mode": "raw",
+      "command": "lead",
+      "flags": {
+        "--action": "sync",
+        "--branch": "feat/test",
+        "--tier": "flash"
+      },
+      "operands": [],
+      "failure": "lead requires --conversation and --action together for a continuation"
+    },
+    {
+      "mode": "raw",
+      "command": "lead",
+      "flags": {
+        "--branch": "feat/test",
+        "--tier": "bad"
+      },
+      "operands": [],
+      "failure": "--tier must be one of flash, inherit"
+    },
+    {
+      "mode": "raw",
+      "command": "lead",
+      "flags": {
+        "--action": "sync",
+        "--branch": "feat/test",
+        "--conversation": " ",
+        "--tier": "flash"
+      },
+      "operands": [],
+      "failure": "lead requires --conversation and --action together for a continuation"
+    },
+    {
+      "mode": "raw",
+      "command": "consult",
+      "flags": {},
+      "operands": [],
+      "failure": "consult requires exactly one of --prompt, --prompt-text"
+    },
+    {
+      "mode": "raw",
+      "command": "exec",
+      "flags": {
+        "--prompt": "a",
+        "--prompt-text": "b"
+      },
+      "operands": [],
+      "failure": "exec requires exactly one of --prompt, --prompt-text"
+    },
+    {
+      "mode": "raw",
+      "command": "branch",
+      "flags": {
+        "--branch": "x",
+        "--gate": "test"
+      },
+      "operands": [],
+      "failure": "branch requires --plan or --goal"
+    },
+    {
+      "mode": "raw",
+      "command": "branch",
+      "flags": {
+        "--branch": "x",
+        "--gate": "test",
+        "--plan": "a"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[]",
+        "--slices-file": "x"
+      },
+      "operands": [],
+      "failure": "submit accepts at most one of --slices, --slices-file"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "submit requires --branch"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": " "
+      },
+      "operands": [],
+      "failure": "submit requires nonempty --request-id"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--intent": "i",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "submit --intent requires --verify-cmd"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--allow": "x",
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[]"
+      },
+      "operands": [],
+      "failure": "submit --allow conflicts with --slices or --slices-file"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "-"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "{}"
+      },
+      "operands": [],
+      "failure": "--slices requires a JSON array of objects"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[{\"x\":1,\"x\":2}]"
+      },
+      "operands": [],
+      "failure": "--slices requires valid JSON (DUPLICATE_KEY)"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[{\"edits\":[]}]"
+      },
+      "operands": [],
+      "failure": "--slices[0].edits: Expected an edits array, nonempty for inline or completed edits"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[{\"spec\":{\"context_refs\":[\"a#L3-L1\"]}}]"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[{\"spec\":{\"context_refs\":[\"readme#L2-L3\"]}}]"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--request-id": "r",
+        "--slices": "[{\"spec\":{\"context_refs\":[1]}}]"
+      },
+      "operands": [],
+      "failure": "--slices[0].spec.context_refs: --context-refs requires a list of nonempty strings"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--context-refs": "a:3-2",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "--context-refs: Expected a positive inclusive line range"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": " a , b ",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": "[bad",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "--protect requires a valid JSON array: INVALID_JSON"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": "[1]",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "--protect requires a list of nonempty strings"
+    },
+    {
+      "mode": "raw",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": "[\"foo\", \"\"]",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "--protect requires a list of nonempty strings"
+    },
+    {
+      "mode": "raw",
+      "command": "run",
+      "flags": {
+        "--findings": "["
+      },
+      "operands": [],
+      "failure": "--findings requires valid JSON (INVALID_JSON)"
+    },
+    {
+      "mode": "raw",
+      "command": "run",
+      "flags": {
+        "--findings": "[1]"
+      },
+      "operands": [],
+      "failure": "--findings requires a JSON array of objects"
+    },
+    {
+      "mode": "raw",
+      "command": "update-spec",
+      "flags": {
+        "--patch": "[]"
+      },
+      "operands": [],
+      "failure": "--patch requires a JSON object"
+    },
+    {
+      "mode": "raw",
+      "command": "update-spec",
+      "flags": {
+        "--patch": "{\"scope\":{\"allowed\":[]}}"
+      },
+      "operands": [],
+      "failure": "--patch scope requires both allowed and protected arrays of strings"
+    },
+    {
+      "mode": "raw",
+      "command": "update-spec",
+      "flags": {
+        "--patch": "{\"scope\":{\"allowed\":[],\"protected\":[]}}"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "update-spec",
+      "flags": {
+        "--patch": "-"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "abort",
+      "flags": {
+        "--branch": "x",
+        "--lease-id": " "
+      },
+      "operands": [],
+      "failure": "abort requires nonempty --lease-id"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {},
+      "operands": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "failure": "status accepts at most repo, run_id, and slice_id"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {},
+      "operands": [
+        "",
+        "",
+        "s"
+      ],
+      "failure": "status slice_id requires run_id"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {},
+      "operands": [
+        "",
+        "r"
+      ],
+      "failure": "status run_id requires repo"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {
+        "--branch": "x"
+      },
+      "operands": [],
+      "failure": "status --branch requires repo"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {
+        "--branch": "x",
+        "--probe": ""
+      },
+      "operands": [
+        "repo"
+      ],
+      "failure": "status --branch conflicts with run_id, --probe, or --stats"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {
+        "--history": ""
+      },
+      "operands": [],
+      "failure": "status --history requires repo or --stats"
+    },
+    {
+      "mode": "raw",
+      "command": "status",
+      "flags": {
+        "--history": "",
+        "--stats": ""
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "open",
+        "--branch": "feat/plan"
+      },
+      "operands": [],
+      "failure": "delegate open requires nonempty --deputy-id"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "abort",
+        "--branch": "feat/plan",
+        "--goal": "x"
+      },
+      "operands": [],
+      "failure": "delegate abort does not accept --goal"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "open",
+        "--branch": "feat/plan",
+        "--deputy-id": "api",
+        "--gate": "test",
+        "--goal": "x"
+      },
+      "operands": [],
+      "failure": "delegate open requires nonempty --allow"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "shrink",
+        "--allow": "bad,",
+        "--branch": "feat/plan--dep-api"
+      },
+      "operands": [],
+      "failure": "--allow requires a list of nonempty strings"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "shrink",
+        "--allow": "src",
+        "--branch": "feat/plan--dep-api"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "abort",
+        "--branch": "feat/plan--dep-api"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "abort",
+        "--branch": "main"
+      },
+      "operands": [],
+      "failure": "delegate requires --branch feat/<slug>"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "escalate",
+        "--branch": "feat/plan"
+      },
+      "operands": [],
+      "failure": "delegate escalate requires --branch feat/<slug>--dep-<id>"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "escalate",
+        "--branch": "feat/plan--dep-"
+      },
+      "operands": [],
+      "failure": "delegate requires a valid deputy slug"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "abort",
+        "--branch": "feat/plan--dep-abc--dep-api"
+      },
+      "operands": [],
+      "failure": "Invalid delegation branch name"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "open",
+        "--allow": "a",
+        "--branch": "feat/plan",
+        "--deputy-id": "api--dep-next",
+        "--gate": "test",
+        "--goal": "x"
+      },
+      "operands": [],
+      "failure": "delegate requires a valid deputy slug"
+    },
+    {
+      "mode": "raw",
+      "command": "delegate",
+      "flags": {
+        "--action": "open",
+        "--allow": "a",
+        "--branch": "feat/plan",
+        "--deputy-id": "api",
+        "--gate": "test",
+        "--goal": "x"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "decoded",
+      "command": "x",
+      "flags": {},
+      "operands": [],
+      "failure": "Unknown BBX subcommand: x"
+    },
+    {
+      "mode": "decoded",
+      "command": "update-spec",
+      "flags": {
+        "--patch": "-"
+      },
+      "operands": [],
+      "failure": "--patch requires a JSON object"
+    },
+    {
+      "mode": "decoded",
+      "command": "update-spec",
+      "flags": {
+        "--patch": {
+          "scope": {
+            "allowed": [
+              "a"
+            ],
+            "protected": [
+              "b"
+            ]
+          }
+        }
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "decoded",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": [
+          "x"
+        ],
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": ""
+    },
+    {
+      "mode": "decoded",
+      "command": "submit",
+      "flags": {
+        "--branch": "b",
+        "--protect": "x",
+        "--request-id": "r"
+      },
+      "operands": [],
+      "failure": "--protect requires a list of nonempty strings"
+    }
+  ]
+}
