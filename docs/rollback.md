@@ -1,11 +1,16 @@
+---
+description: 回滚或更换稳定基线时，核对切流准入、磁盘状态兼容性与双向恢复验收步骤。
+kind: governance-reference
+---
+
 # 稳定基线与回滚规范
 
 ## 准入与切流
 
-[稳定名单](../assembly/_defaults.py) `STABLE_RELEASES` 仅含 M2（`3a2f9d53a8a7c4eef1735763785249425c3a2826`）。切换运行时与编排规则，保留配置、日志、业务仓与恢复凭据，见[生命周期](lifecycle.md)。
+[稳定名单](../assembly/_defaults.py) `STABLE_RELEASES` 仅含 M2（`3a2f9d53a8a7c4eef1735763785249425c3a2826`）。切换运行时与编排规则，保留配置、日志、业务仓与恢复凭据，见[生命周期](lifecycle.md)。<!-- volatile-ref: allow pinned STABLE_RELEASES M2 SHA -->
 
 1. 记录 `releases/current` 完整提交、插件链接与活动租约，确认本地 Git 有目标对象，保留原提交供前滚。发布须人工确认。
-2. [发布器](../scripts/publish-release.sh)接收 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`，排空前拒绝名单外目标。缺快照则以 `from_git=True` 本地导出，损坏则停。
+2. [发布器](../scripts/publish-release.sh)接收 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`，排空前拒绝名单外目标。缺快照则以 `from_git=True` 本地导出，损坏则停。<!-- volatile-ref: allow pinned STABLE_RELEASES M2 SHA -->
 3. 排空前，[构建器](../assembly/build_release.py)验只读权限、两件套、六个运行盒、`ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 和 `text_budget.py`，非回滚还验 `batch_edits.py`。隔离加载目标守卫、模型、审查策略，比对两版配置根，失败不切换。
 4. 排空 OCC 写入，回滚时查续读租约。持启动锁排空旧池，原子换指针并接通插件，换链失败复原。解锁后冒烟，失败则重新排空恢复。补救失败即停，核查指针、链接和池。
 5. 用 `bbx status <repo>` 核对批次、租约和合入历史。前滚执行 `./scripts/publish-release.sh --target-sha <完整提交>`，复核状态、事件回放和 `bbx gc <repo>` 干跑结果。
