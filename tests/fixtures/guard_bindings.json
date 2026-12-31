@@ -1,0 +1,209 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "tests/contracts/test_security_guard_boundaries.py::test_coordinator_shell_resolves_local_path_variables",
+  "home": "/example/home",
+  "cases": [
+    {
+      "source": "DIR=left NEXT=\"$DIR\"; echo \"$NEXT\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$NEXT\""
+      ]
+    },
+    {
+      "source": "DIR=left; export DIR=right NEXT=\"$DIR\"; echo \"$NEXT\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$NEXT\""
+      ]
+    },
+    {
+      "source": "DIR=left; true || DIR=right; echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; false && DIR=right; echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; true ||\nDIR=right; echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; false || DIR=right; echo \"$DIR\"",
+      "values": [
+        "right"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; true && DIR=right; echo \"$DIR\"",
+      "values": [
+        "right"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; test -d . && DIR=right; echo \"$DIR\"",
+      "values": [
+        "left",
+        "right"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; test -d . || DIR=right; echo \"$DIR\"",
+      "values": [
+        "left",
+        "right"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; DIR=right true; echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; (DIR=right); echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; DIR=right | echo other; echo \"$DIR\"",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR=left; echo '${DIR}'",
+      "values": [
+        "${DIR}"
+      ],
+      "tokens": [
+        "echo",
+        "'${DIR}'"
+      ]
+    },
+    {
+      "source": "DIR='a b'; echo \"${DIR}\"",
+      "values": [
+        "a b"
+      ],
+      "tokens": [
+        "echo",
+        "\"${DIR}\""
+      ]
+    },
+    {
+      "source": "DIR='a b'; echo ${DIR}",
+      "values": [
+        "${DIR}"
+      ],
+      "tokens": [
+        "echo",
+        "${DIR}"
+      ]
+    },
+    {
+      "source": "DIR='a$b'; echo \"$DIR\"",
+      "values": [
+        "a$b"
+      ],
+      "tokens": [
+        "echo",
+        "\"$DIR\""
+      ]
+    },
+    {
+      "source": "DIR='a$b'; echo $DIR",
+      "values": [
+        "a$b"
+      ],
+      "tokens": [
+        "echo",
+        "$DIR"
+      ]
+    },
+    {
+      "source": "DIR=left; DIR=$UNKNOWN; echo $DIR",
+      "values": [
+        "$DIR"
+      ],
+      "tokens": [
+        "echo",
+        "$DIR"
+      ]
+    },
+    {
+      "source": "DIR=left; echo $DIR",
+      "values": [
+        "left"
+      ],
+      "tokens": [
+        "echo",
+        "$DIR"
+      ]
+    },
+    {
+      "source": "DIR=left; echo \"\\$DIR\"",
+      "values": [
+        "$DIR"
+      ],
+      "tokens": [
+        "echo",
+        "\"\\$DIR\""
+      ]
+    }
+  ]
+}
