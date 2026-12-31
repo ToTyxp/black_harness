@@ -1,0 +1,197 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "repo": "/tmp/project",
+      "current": "/tmp/current",
+      "groups": {
+        "SessionStart": {
+          "matcher": "^(startup|resume|compact|clear|fork)$",
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 10,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "SessionStart",
+                "--repo",
+                "/tmp/project"
+              ]
+            }
+          ]
+        },
+        "PreToolUse": {
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 110,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "PreToolUse",
+                "--repo",
+                "/tmp/project"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "repo": "/tmp/Repo One",
+      "current": "/tmp/BBX Release/current",
+      "groups": {
+        "SessionStart": {
+          "matcher": "^(startup|resume|compact|clear|fork)$",
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 10,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/BBX Release/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "SessionStart",
+                "--repo",
+                "/tmp/Repo One"
+              ]
+            }
+          ]
+        },
+        "PreToolUse": {
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 110,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/BBX Release/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "PreToolUse",
+                "--repo",
+                "/tmp/Repo One"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "repo": "/tmp/It's a 项目",
+      "current": "/tmp/current",
+      "groups": {
+        "SessionStart": {
+          "matcher": "^(startup|resume|compact|clear|fork)$",
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 10,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "SessionStart",
+                "--repo",
+                "/tmp/It's a 项目"
+              ]
+            }
+          ]
+        },
+        "PreToolUse": {
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 110,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/current/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "PreToolUse",
+                "--repo",
+                "/tmp/It's a 项目"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "repo": "/tmp/$demo & more",
+      "current": "/tmp/active+link",
+      "groups": {
+        "SessionStart": {
+          "matcher": "^(startup|resume|compact|clear|fork)$",
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 10,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/active+link/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "SessionStart",
+                "--repo",
+                "/tmp/$demo & more"
+              ]
+            }
+          ]
+        },
+        "PreToolUse": {
+          "hooks": [
+            {
+              "type": "command",
+              "timeout": 110,
+              "argv": [
+                "python3",
+                "-B",
+                "/tmp/active+link/bbx-runtime/assembly/codex_hook.py",
+                "--event",
+                "PreToolUse",
+                "--repo",
+                "/tmp/$demo & more"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "config": null,
+      "want": {}
+    },
+    {
+      "config": "{}",
+      "want": {}
+    },
+    {
+      "config": "{\"hooks\":{\"X\":[]}}",
+      "want": {
+        "hooks": {
+          "X": []
+        }
+      }
+    },
+    {
+      "config": "{\"hooks\":1}",
+      "error": "Invalid hook configuration"
+    },
+    {
+      "config": "[]",
+      "error": "Invalid hook configuration"
+    },
+    {
+      "config": "{\"hooks\":{},\"hooks\":{}}",
+      "error": "Duplicate JSON key: hooks"
+    }
+  ]
+}

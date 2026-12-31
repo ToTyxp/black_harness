@@ -1,0 +1,10 @@
+{
+  "package": "assembly/codexproject",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/codex_project.py"
+  ],
+  "fixture": "tests/fixtures/codexprofile.json",
+  "contract": "TestCodexProfileContract",
+  "integration": "tests/integration/codexprofile_test.go"
+}
