@@ -1,0 +1,36 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "branch_configure",
+  "target": "refs/heads/feat/p",
+  "precondition": "main has one empty commit. Apply operations in order.",
+  "cases": [
+    {
+      "goal": "start",
+      "protect": [
+        "docs",
+        "docs"
+      ],
+      "version": 1,
+      "coordinator": "agy",
+      "unique": [
+        "docs"
+      ]
+    },
+    {
+      "goal": "next",
+      "version": 2,
+      "same": true,
+      "coordinator": "agy",
+      "unique": []
+    },
+    {
+      "goal": "next",
+      "reset": true,
+      "request": "codex",
+      "version": 1,
+      "same": false,
+      "coordinator": "codex",
+      "unique": []
+    }
+  ]
+}
