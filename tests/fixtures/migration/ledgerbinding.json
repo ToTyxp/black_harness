@@ -1,0 +1,10 @@
+{
+  "package": "assembly/ledger",
+  "suite": "cli-and-protocol",
+  "source": [
+    "assembly/container.py"
+  ],
+  "fixture": "tests/fixtures/ledgerbinding.json",
+  "contract": "TestLedgerBindingContract",
+  "integration": "tests/integration/ledgerbinding_test.go"
+}
