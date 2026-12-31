@@ -1,0 +1,79 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "repo": "/project",
+  "child": "/feature checkout",
+  "cwd": "/example",
+  "cases": [
+    {
+      "source": "pwd",
+      "registered": false,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound repository. For shell/Git commands, use `cd /project && ...` or `git -C /project ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "source": "pwd",
+      "registered": true,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound branch or its repository. For shell/Git commands, use `cd '/feature checkout' && ...` or `git -C '/feature checkout' ...` (writable), or `cd /project && ...` or `git -C /project ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "source": "git -C /project status && git -C /project diff --stat",
+      "registered": false,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound repository. For chained Git/shell commands, use `cd /project && ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "source": "git -C /project status && git -C /project diff --stat",
+      "registered": true,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound branch or its repository. For chained Git/shell commands, use `cd '/feature checkout' && ...` (writable), or `cd /project && ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "source": "cd /project && pwd",
+      "registered": false,
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "source": "git --no-optional-locks -C /project status",
+      "registered": false,
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "source": "cd '/feature checkout' && pwd",
+      "registered": false,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound repository. For chained Git/shell commands, use `cd /project && ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "source": "cd '/feature checkout' && pwd",
+      "registered": true,
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "source": "git -C '/feature checkout' status",
+      "registered": true,
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "source": "cd '/feature checkout' && pwd; pwd",
+      "registered": true,
+      "action": "deny",
+      "reason": "Command working directory is outside the bound branch or its repository. For chained Git/shell commands, use `cd '/feature checkout' && ...` (writable), or `cd /project && ...` (read-only). Invoke BBX CLI directly without `cd`.",
+      "rule": "guard:host.branch_protect"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": ["boxes/security_guard/host_guard.py"],
+  "fixture": "tests/fixtures/guard_lead.json",
+  "contract": "TestGuardLeadContract",
+  "integration": "tests/integration/guard_lead_test.go"
+}
