@@ -1,0 +1,31 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "request_id": "r",
+        "run_id": "job",
+        "slices": [
+          "a",
+          "b"
+        ],
+        "generation": 2
+      },
+      "path": "bbx/requests/454349e422f05297191ead13e21d3db520e5abef52055e4964b82fb213f593a1.json",
+      "stored": {
+        "generation": 2,
+        "request_id": "r",
+        "run_id": "job",
+        "slices": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "request_id": "missing",
+      "path": "bbx/requests/ffa63583dfa6706b87d284b86b0d693a161e4840aad2c5cf6b5d27c3b9621f7d.json",
+      "stored": null
+    }
+  ]
+}
