@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "merge, merge_branch",
+  "precondition": "feat/x is a managed branch at the main tip. It has no accepted review.",
+  "cases": [
+    {
+      "branch": "feat/x",
+      "subbranch": false,
+      "code": "DELIVERY_REVIEW_REQUIRED"
+    },
+    {
+      "branch": "feat/x",
+      "subbranch": true,
+      "code": "NOT_A_SUBBRANCH"
+    }
+  ]
+}
