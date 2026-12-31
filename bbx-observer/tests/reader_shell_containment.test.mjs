@@ -4,6 +4,7 @@ import { mkdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readDetail, readStatus, readTraceReplay } from '../reader.mjs';
+import { createTraceCaches, ingestAgySteps } from '../traces.mjs';
 import { auditReplay } from '../cli.mjs';
 import { fixture } from './fixture.mjs';
 import { sessions } from '../public/timeline.mjs';
@@ -446,6 +447,11 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     'cd data.json\ncat escape-link.txt',
     'cd missing-dir && true; cat escape-link.txt',
     'cd missing-dir && true\ncat escape-link.txt',
+    'test -d README.md && cd vendor; cd clean-notes && true; cat escape-link.txt',
+    'cd sub/inner > sub; cat escape-link.txt',
+    'true > sub && cd sub/inner; cat escape-link.txt',
+    'true < missing.txt && cd sub/inner; cat escape-link.txt',
+    'echo ok > missing-dir/out.txt && cd sub/inner; cat escape-link.txt',
   ].map((CommandLine, i) => {
     const id = `c0000000-0000-4000-8000-000000000${600 + i}`;
     const path = join(dir, `.gemini/antigravity/brain/${id}/.system_generated/logs/transcript.jsonl`);
@@ -651,24 +657,11 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     { event_id: 'evt_mw_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
       exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
       local_only: { repo, workspace: repo, conversation_id: makePrintDirId, transcript_path: makePrintDirPath, raw_diag: '' } },
-    agyResponse(repo, localDiffId, 1, at(1), 10),
-    agyResponse(repo, localDiffId, 2, at(2), 11),
-    agyResponse(repo, nestedDiffId, 1, at(1), 12),
-    agyResponse(repo, nestedDiffId, 2, at(2), 13),
-    agyResponse(repo, symlinkDotDotId, 1, at(1), 14),
-    agyResponse(repo, symlinkDotDotId, 2, at(2), 15),
-    agyResponse(repo, globNestedId, 1, at(1), 16),
-    agyResponse(repo, globNestedId, 2, at(2), 17),
-    agyResponse(repo, buildNestedId, 1, at(1), 18),
-    agyResponse(repo, buildNestedId, 2, at(2), 19),
-    agyResponse(repo, redirectOrFallbackId, 1, at(1), 20),
-    agyResponse(repo, redirectOrFallbackId, 2, at(2), 21),
-    agyResponse(repo, directPluginId, 1, at(1), 22),
-    agyResponse(repo, directPluginId, 2, at(2), 23),
-    agyResponse(repo, condJoinId, 1, at(1), 24),
-    agyResponse(repo, condJoinId, 2, at(2), 25),
-    agyResponse(repo, makePrintDirId, 1, at(1), 26),
-    agyResponse(repo, makePrintDirId, 2, at(2), 27),
+    ...[localDiffId, nestedDiffId, symlinkDotDotId, globNestedId, buildNestedId,
+      redirectOrFallbackId, directPluginId, condJoinId, makePrintDirId].flatMap((id, i) => [
+      agyResponse(repo, id, 1, at(1), 10 + i * 2),
+      agyResponse(repo, id, 2, at(2), 11 + i * 2),
+    ]),
   ]));
 
   const replay2 = await readTraceReplay(repo, Date.parse(at(12)));
@@ -682,6 +675,13 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     const detail = await readDetail(repo, `agy:${id}`);
     assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']], CommandLine);
     assert.doesNotMatch(JSON.stringify(detail), /UNVERIFIED_/, CommandLine);
+    if (CommandLine.includes('escape-link.txt')) {
+      const [f] = await ingestAgySteps(id, {
+        repo, paths: new Set([repo]), singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
+        localIds: { instances: new Set([branch.instance_id]) },
+      }, createTraceCaches());
+      assert.deepEqual(f.payload.conflict_steps, [2], CommandLine);
+    }
   }
 
   const nestedDiffDetail = await readDetail(repo, `agy:${nestedDiffId}`);
