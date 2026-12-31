@@ -50,7 +50,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		return "", &SyntaxError{Message: "source code string cannot contain null bytes", noLocation: true}
 	}
 	head := strings.TrimPrefix(text, "\uFEFF")
-	for range 2 {
+	for row := range 2 {
 		i := strings.IndexAny(head, "\r\n")
 		line := head
 		if i >= 0 {
@@ -80,7 +80,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			return text, nil
 		}
 		if strings.HasPrefix(text, "\uFEFF") {
-			return "", invalid(1, "encoding conflicts with UTF-8 BOM")
+			return "", bomConflict(row+1, match[1], name)
 		}
 		name = registeredCodec(name)
 		var table []rune
@@ -97,8 +97,8 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		case "utf-16-be":
 			return decodeWide(raw, binary.BigEndian)
 		case "ascii":
-			if strings.IndexFunc(text, func(r rune) bool { return r > 127 }) >= 0 {
-				return "", invalid(0, "non-ASCII byte in ASCII source")
+			if pos := strings.IndexFunc(text, func(r rune) bool { return r > 127 }); pos >= 0 {
+				return "", codecByteError(name, raw, pos, "ordinal not in range(128)")
 			}
 			return text, nil
 		case "latin-1":
@@ -109,7 +109,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			}
 			table = []rune(sourcePage(name))
 			if len(table) == 0 {
-				return "", invalid(0, "unsupported source encoding: "+match[1])
+				return "", invalid(0, "unknown encoding: "+match[1])
 			}
 		}
 		// A page stores the suffix that needs translation. Latin-1 has
@@ -120,13 +120,13 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			raw = []byte(sourceNewlines(text))
 		}
 		var decoded strings.Builder
-		for _, b := range raw {
+		for pos, b := range raw {
 			r := rune(b)
 			if i := int(b) - offset; i >= 0 {
 				r = table[i]
 			}
 			if r == '\uFFFD' {
-				return "", invalid(0, "undefined byte in "+name+" source")
+				return "", codecByteError("charmap", raw, pos, "character maps to <undefined>")
 			}
 			decoded.WriteRune(r)
 		}
