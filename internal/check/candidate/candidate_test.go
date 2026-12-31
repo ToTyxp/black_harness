@@ -1,10 +1,15 @@
 package candidate
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -195,13 +200,135 @@ func TestExtractionErrors(t *testing.T) {
 	requireError(t, r.extract("missing", dir), "ls-tree")
 	requireError(t, r.extract(tree, dir), dir)
 	for _, path := range []string{"../escape", "x/../other", ".Git/config"} {
-		requireError(t, r.extractFile(record+path, dir), "非法")
+		_, err := parseBlob(record + path)
+		requireError(t, err, "非法")
 	}
-	requireError(t, r.extractFile("100644 blob missing\tfile", dir), "cat-file")
 	write(t, dir, "same", "original")
-	requireError(t, r.extractFile(record+"same/child", dir), "same")
-	requireError(t, r.extractFile(record+"same", dir), "same")
+	for _, path := range []string{"same/child", "same"} {
+		b, err := parseBlob(record + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := r.command("cat-file", "--batch")
+		cmd.Stdin = strings.NewReader(b.oid + "\n")
+		requireError(t, extractBatch(cmd, []blob{b}, dir), "same")
+	}
 	if read(t, dir, "same") != "original" {
 		t.Fatal("overwrote existing file")
+	}
+}
+
+func TestBatchBoundariesAndProcessCount(t *testing.T) {
+	r := newRepo(t)
+	body := strings.Repeat("\x00\xff\n123 blob 4\nx", 8000)
+	files := map[string]string{"a": "", "b": body, "c\n\tz": body, "sub/program": "tail without newline", "z": "\n"}
+	for name, value := range files {
+		write(t, r.root, name, value)
+	}
+	git(t, r, "add", ".")
+	git(t, r, "update-index", "--chmod=+x", "--", "sub/program")
+	tree := git(t, r, "write-tree")
+	index := read(t, r.root, ".git/index")
+	write(t, r.root, "b", "worktree edit")
+	trace := filepath.Join(r.root, ".git", "events.jsonl")
+	env := append(r.env, "GIT_TRACE2_EVENT="+trace)
+	err := Check(r.root, env, "", func(dir, got, parent string) error {
+		if got != tree || parent != "" {
+			t.Fatalf("wrong snapshot %s %s", got, parent)
+		}
+		for name, value := range files {
+			if read(t, dir, name) != value {
+				t.Errorf("wrong bytes: %q", name)
+			}
+			info, err := os.Stat(filepath.Join(dir, name))
+			if err != nil || !info.Mode().IsRegular() || (info.Mode()&0100 != 0) != (name == "sub/program") {
+				t.Errorf("wrong mode: %q %v %v", name, info, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read(t, r.root, ".git/index") != index || read(t, r.root, "b") != "worktree edit" {
+		t.Fatal("index or worktree modified")
+	}
+	processes := 0
+	for line := range strings.Lines(read(t, r.root, ".git/events.jsonl")) {
+		var event struct {
+			Event string
+			Argv  []string
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event == "start" && slices.Contains(event.Argv, "cat-file") {
+			if !slices.Contains(event.Argv, "--batch") {
+				t.Fatalf("not a batch: %q", event.Argv)
+			}
+			processes++
+		}
+	}
+	if processes != 1 {
+		t.Fatalf("expected one cat-file process for %d files, got %d", len(files), processes)
+	}
+}
+
+func TestMissingObjectStopsVisit(t *testing.T) {
+	r := newRepo(t)
+	write(t, r.root, "valid", strings.Repeat("data\n", 50000))
+	git(t, r, "add", "valid")
+	valid := git(t, r, "rev-parse", ":valid")
+	missing := strings.Repeat("f", len(valid))
+	cmd := r.command("mktree", "--missing")
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("100644 blob %s\ta\n100644 blob %s\tlost\n100644 blob %s\tz\n", valid, missing, valid))
+	tree, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := git(t, r, "commit-tree", strings.TrimSpace(string(tree)), "-m", "incomplete")
+	var visited bool
+	err = Check(r.root, r.env, commit, func(_, _, _ string) error { visited = true; return nil })
+	requireError(t, err, "cat-file")
+	if visited || !strings.Contains(err.Error(), "lost") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("missing blob was not identified: %v", err)
+	}
+	if paths, err := filepath.Glob(filepath.Join(r.root, ".git", "bbx-candidate-*")); err != nil || len(paths) != 0 {
+		t.Fatalf("temporary evidence leaked: %v %v", paths, err)
+	}
+}
+
+func TestInvalidBatchResponses(t *testing.T) {
+	for _, tc := range []struct{ name, reply, reason string }{
+		{"no header", "", "对象头"}, {"truncated header", "id blob 1", "对象头"},
+		{"wrong order", "other blob 1\nx\n", "不匹配"}, {"wrong type", "id tree 1\nx\n", "不匹配"},
+		{"missing", "id missing\n", "不匹配"}, {"negative", "id blob -1\n", "对象长度"},
+		{"overflow", "id blob 9223372036854775808\n", "对象长度"}, {"text", "id blob x\n", "对象长度"},
+		{"short payload", "id blob 8\nabc", "EOF"}, {"no delimiter", "id blob 1\nx", "换行"},
+		{"wrong delimiter", "id blob 1\nx!", "换行"}, {"extra bytes", "id blob 0\n\nextra", "结束"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := readBatch(bufio.NewReader(strings.NewReader(tc.reply)), []blob{{"id", "data", 0644}}, t.TempDir())
+			requireError(t, err, tc.reason)
+		})
+	}
+}
+
+func TestBatchCommandFailures(t *testing.T) {
+	r := newRepo(t)
+	dir := t.TempDir()
+	conflict := r.command("cat-file", "--batch")
+	conflict.Stdout = io.Discard
+	if err := extractBatch(conflict, nil, dir); err == nil {
+		t.Error("conflicting stdout accepted")
+	}
+	absent := r.command("cat-file", "--batch")
+	absent.Dir = filepath.Join(r.root, "absent")
+	requireError(t, extractBatch(absent, nil, dir), "git cat-file")
+	bad := r.command("cat-file", "--invalid-batch-option")
+	err := extractBatch(bad, nil, dir)
+	var status *exec.ExitError
+	if !errors.As(err, &status) || !strings.Contains(err.Error(), "git cat-file") {
+		t.Errorf("lost process failure: %v", err)
 	}
 }
