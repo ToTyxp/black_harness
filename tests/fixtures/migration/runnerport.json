@@ -1,0 +1,8 @@
+{
+  "package": "contracts/ports/runner",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/ports/runner_contract.py"],
+  "fixture": "tests/fixtures/runnerport.json",
+  "contract": "TestRunnerPortContract",
+  "integration": "tests/integration/runnerport_test.go"
+}

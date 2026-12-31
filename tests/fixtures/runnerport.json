@@ -1,0 +1,362 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "worker",
+      "input": {
+        "explicit": " low ",
+        "spec": "medium",
+        "effective": "high"
+      },
+      "output": {
+        "normalized": "low",
+        "resolved": "low",
+        "escalated": "high",
+        "tools": [
+          "collabAgentToolCall",
+          "commandExecution",
+          "fileChange",
+          "mcpToolCall",
+          "none",
+          "other",
+          "webSearch"
+        ],
+        "ops": [
+          "add",
+          "modify",
+          "delete",
+          "rename"
+        ],
+        "budget": {
+          "frozen_model": null,
+          "max_effort": "high",
+          "max_attempts": 1,
+          "max_parallel": 1,
+          "deadline_ts": null,
+          "attempt_id": ""
+        },
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "summary",
+            "assumptions",
+            "edits",
+            "reads"
+          ],
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "need_context",
+                "blocked",
+                "failed"
+              ],
+              "description": "Return edits for completed, reads for need_context, both empty for blocked or failed."
+            },
+            "summary": {
+              "type": "string",
+              "description": "Summarize edits, missing context or blockers. The host runs verification."
+            },
+            "edits": {
+              "type": "array",
+              "description": "Nonempty only for completed. Use null for unused fields.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "op",
+                  "path",
+                  "old",
+                  "new",
+                  "from_path",
+                  "start_line",
+                  "end_line"
+                ],
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "enum": [
+                      "create",
+                      "replace",
+                      "edit",
+                      "delete",
+                      "rename"
+                    ]
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "old": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "For edit, use unique nonempty base text or a one-based inclusive start_line..end_line range."
+                  },
+                  "new": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Full text for create (missing file) or replace (existing file), or edit replacement."
+                  },
+                  "from_path": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Source path for rename only."
+                  },
+                  "start_line": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  },
+                  "end_line": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "reads": {
+              "type": "array",
+              "description": "Nonempty only for need_context. Request inclusive one-based lines from the base tree.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path",
+                  "start_line",
+                  "end_line"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "end_line": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "assumptions": {
+              "type": "array",
+              "description": "Material assumptions made while implementing this slice; empty array if none.",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "pool",
+      "input": {
+        "running": true,
+        "stopping": false,
+        "pid": 100,
+        "snapshot_root": "/private",
+        "active_turns": 3,
+        "live_turns": [
+          {
+            "step_count": 1,
+            "session_id": "a",
+            "elapsed_sec": 1,
+            "last_tool_kind": "commandExecution",
+            "effort": "high",
+            "subagent_spawns": 0,
+            "tok_per_sec": 3.75,
+            "thread_id": "private"
+          },
+          {
+            "session_id": "bad id",
+            "step_count": 9007199254740992,
+            "elapsed_sec": -1
+          },
+          {
+            "turn_id": "T-2",
+            "step_count": true
+          }
+        ],
+        "recent_tok_per_sec": 1.5,
+        "cache_hit_rate": 0.9,
+        "reachable": true,
+        "error": "",
+        "pool_instance_id": null
+      },
+      "output": {
+        "running": true,
+        "stopping": false,
+        "active_turns": 3,
+        "live_turns": [
+          {
+            "session_id": "a",
+            "turn_id": null,
+            "step_count": 1,
+            "elapsed_sec": 1,
+            "last_tool_kind": "commandExecution",
+            "effort": "high",
+            "subagent_spawns": 0,
+            "tok_per_sec": 3.75
+          },
+          {
+            "session_id": null,
+            "turn_id": "T-2",
+            "step_count": null,
+            "elapsed_sec": null,
+            "last_tool_kind": null,
+            "effort": null,
+            "subagent_spawns": null,
+            "tok_per_sec": null
+          }
+        ],
+        "recent_tok_per_sec": 1.5,
+        "cache_hit_rate": 0.9
+      }
+    },
+    {
+      "name": "deliverables",
+      "input": [
+        {
+          "path": "a/b",
+          "op": "modify",
+          "from_path": null
+        },
+        {
+          "path": "b/c",
+          "op": "rename",
+          "from_path": "c/d"
+        }
+      ],
+      "output": [
+        {
+          "path": "a/b",
+          "op": "modify",
+          "from_path": null
+        },
+        {
+          "path": "b/c",
+          "op": "rename",
+          "from_path": "c/d"
+        }
+      ]
+    },
+    {
+      "name": "turn",
+      "input": {
+        "ok": false,
+        "exit_code": 75,
+        "stop_unconfirmed": true,
+        "can_retry_salvage": true,
+        "edits": [
+          {
+            "op": "create",
+            "path": "note.txt",
+            "new": "hello"
+          }
+        ],
+        "reads": [
+          {
+            "path": "go.mod",
+            "start_line": 1,
+            "end_line": 2
+          }
+        ]
+      },
+      "output": {
+        "ok": false,
+        "exit_code": 75,
+        "session_id": null,
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [
+          {
+            "op": "create",
+            "path": "note.txt",
+            "old": null,
+            "new": "hello",
+            "from_path": null,
+            "start_line": null,
+            "end_line": null
+          }
+        ],
+        "reads": [
+          {
+            "path": "go.mod",
+            "start_line": 1,
+            "end_line": 2
+          }
+        ],
+        "raw_text": "",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": true
+      }
+    },
+    {
+      "name": "authority",
+      "input": "/",
+      "output": {
+        "protocol": 2,
+        "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1"
+      }
+    },
+    {
+      "name": "retry",
+      "input": {
+        "base": "opaque:2",
+        "started": 1
+      },
+      "output": "opaque:2:2"
+    },
+    {
+      "name": "parent",
+      "input": [
+        {
+          "op": "add",
+          "path": "../bad"
+        }
+      ],
+      "error": "deliverables[0].path contains invalid path segment: '../bad'"
+    },
+    {
+      "name": "duplicate",
+      "input": [
+        {
+          "op": "add",
+          "path": "a"
+        },
+        {
+          "op": "delete",
+          "path": "a"
+        }
+      ],
+      "error": "deliverables contains duplicate path: a"
+    }
+  ]
+}
