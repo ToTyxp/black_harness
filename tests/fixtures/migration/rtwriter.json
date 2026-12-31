@@ -1,0 +1,8 @@
+{
+  "package": "assembly/container",
+  "suite": "assembly-release-smoke",
+  "source": ["assembly/container.py"],
+  "fixture": "tests/fixtures/rtwriter.json",
+  "contract": "TestRuntimeWriterContract",
+  "integration": "tests/integration/rtwriter_test.go"
+}

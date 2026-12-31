@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "runtime": "checkout",
+      "held": false,
+      "created": false
+    },
+    {
+      "runtime": "bbx-runtime",
+      "held": true,
+      "created": true,
+      "file": ".occ-writers.lock",
+      "mode": 384
+    }
+  ]
+}
