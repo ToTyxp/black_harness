@@ -328,6 +328,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cat <<EOF\nlocal\nEOF', 'cat README.md 2>&1', 'cat README.md > "$OUT"',
     'git -C "$UNKNOWN_DIR" -C packages/sub status',
     'make -C "$UNKNOWN_DIR" -C packages/sub test',
+    "grep -n 'escape-link.txt' README.md | wc -l",
+  ];
+  // Traversal and chained directory changes are indeterminate for these commands.
+  const ambiguousCommands = [
     'git diff --no-index packages vendor', 'git diff --no-index -- packages vendor',
     'git diff packages vendor --no-index', 'git grep --no-index SECRET -- vendor',
     'git diff --no-index packages oversized-tree', 'find vendor -type f',
@@ -336,6 +340,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'make -w -sC vendor -C subrepo test', 'make -wsC vendor -C subrepo test',
     'make -sCvendor -Csubrepo test', 'make --directory=vendor --directory=subrepo -f Makefile',
     'make -C vendor -f subrepo/Makefile',
+  ];
+  const conflictingCommands = [
+    'git ls-files --others -- vendor', 'git ls-files -o',
+    "grep -n 'local' escape-link.txt | wc -l",
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
@@ -344,7 +352,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cd vendor && npm --prefix=subrepo test', 'cd vendor && yarn --cwd=subrepo test',
   ];
   for (const [badCall, expectConflict] of [
-    ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }]),
+    ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, false]),
+    ...ambiguousCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }]),
+    ...conflictingCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, true]),
     // The second -C resolves from packages/sub even when Git syntax is unverified.
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../.. status | wc -l' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../.. status --unknown' } }, false],
