@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_camp.py"
+  ],
+  "fixture": "tests/fixtures/occcampreceipt.json",
+  "contract": "TestOCCCampReceipt",
+  "integration": "tests/integration/occcampreceipt_test.go"
+}

@@ -1,0 +1,345 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "valid",
+      "result": {
+        "request_id": "R",
+        "run_id": "run",
+        "tickets": [
+          {
+            "lease_id": "lease",
+            "request_id": "R",
+            "branch": "topic",
+            "instance_id": "I",
+            "run_id": "run",
+            "slice_id": "one",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "attempt",
+            "binding": {
+              "request_id": "R",
+              "lease_id": "lease",
+              "generation": 1,
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "attempt_id": "attempt",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": true,
+        "lease_index_warning": null,
+        "ok": true
+      }
+    },
+    {
+      "input": {
+        "instance_id": "other",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "moved",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "other",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "mismatch",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/other",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "bad_branch",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt"
+              }
+            ]
+          }
+        }
+      },
+      "mode": "missing",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "other"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "order",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "input": {
+        "instance_id": "I",
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "target_ref": "refs/heads/topic",
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "request_id": "R",
+            "run_id": "run",
+            "ok": true,
+            "tickets": [
+              {
+                "lease_id": "lease",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "attempt",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "lease",
+                  "generation": 2,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "attempt",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        }
+      },
+      "mode": "invalid_binding",
+      "error": "INVALID_JOB_RECEIPT",
+      "message": "INVALID_JOB_RECEIPT"
+    }
+  ]
+}
