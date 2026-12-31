@@ -1,0 +1,18 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[{
+    "thread":"root",
+    "turn":"t",
+    "reply":{"data":[{"id":"t","status":"completed"}]},
+    "concurrent":[
+      {"method":"thread/turns/list","params":{"threadId":"root","itemsView":"notLoaded","sortDirection":"desc"}},
+      {"method":"turn/interrupt","params":{"threadId":"root","turnId":"t"}}
+    ],
+    "ordered":[
+      {"method":"thread/backgroundTerminals/clean","params":{"threadId":"root"}},
+      {"method":"thread/unsubscribe","params":{"threadId":"root"}}
+    ],
+    "active":[],
+    "completed":[["root","t"]]
+  }]
+}

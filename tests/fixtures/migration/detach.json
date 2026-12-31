@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/detach",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/_detach.py"],
+  "fixture":"tests/fixtures/detach.json",
+  "contract":"TestDetachContract",
+  "integration":"tests/integration/detach_test.go"
+}
