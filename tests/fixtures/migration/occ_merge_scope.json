@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_merge.py"
+  ],
+  "fixture": "tests/fixtures/occ_merge_scope.json",
+  "contract": "TestMergeScopeContract",
+  "integration": "tests/integration/occ_merge_scope_test.go"
+}
