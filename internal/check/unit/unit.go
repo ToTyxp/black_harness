@@ -33,9 +33,14 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 	results := make([]result, len(packages))
 	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
 	var workers sync.WaitGroup
+	var suiteLock sync.Mutex
 	for i, pkg := range packages {
 		slots <- struct{}{}
 		workers.Go(func() {
+			if needsProcessLock(pkg.Path) {
+				suiteLock.Lock()
+				defer suiteLock.Unlock()
+			}
 			dest := filepath.Join(dir, url.PathEscape(pkg.Path))
 			// Exclusive creation prevents a stale profile from satisfying this run.
 			err := os.Mkdir(dest, 0700)
@@ -56,6 +61,12 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// These two process suites timed out during concurrent launches. Only
+// their measurements exclude one another within a single Run.
+func needsProcessLock(path string) bool {
+	return path == "bbx-go/assembly/release" || path == "bbx-go/boxes/codex_runner/daemon"
 }
 
 func isDeclarationOnly(pkg inventory.Package) bool {
