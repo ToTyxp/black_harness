@@ -176,7 +176,7 @@
 | `assembly/bbx_cli.py` | `assembly/cli`、`assembly/cmd/bbx` | CLI 参数、路由、状态、错误和退出码，另验真实 bbx 入口 |
 | `assembly/bbx_job_host.py` | `assembly/cmd/bbx-job-host`、`assembly/jobhost` | 作业宿主进程、交接、退出和孤儿处理 |
 | `assembly/bbx_mcp.py` | `assembly/cmd/bbx-mcp`、`assembly/mcp` | stdio、取消、重连及工具版本 |
-| `assembly/build_release.py` | `assembly/cmd/bbx-release`、`assembly/release` | 双快照、只读权限、排空、原子切流 |
+| `assembly/build_release.py` | `assembly/cmd/bbx-release`、`assembly/release`、`assembly/cmd/bbx-mcp` | 双快照、只读权限、排空、原子切流 |
 | `assembly/codex_hook.py` | `assembly/codexhook`、`assembly/cmd/bbx-codex-hook` | Codex 项目宿主事件、准入、交互和失败响应 |
 | `assembly/codex_project.py` | `assembly/cmd/bbx-codex-mode`、`assembly/codexproject` | 指定仓启用、状态和停用，不替用户建立信任 |
 | `assembly/confirmation.py` | `assembly/confirmation` | 明确肯定、取消、超时及不可用 |
@@ -197,6 +197,8 @@
 | `assembly/bbx_cli.py`、`assembly/bbx_mcp.py` | 核对独立 CLI 和 stdio 服务的可执行入口、18 个子命令与 15 个工具。MCP 不暴露 `lead`、`recast`、`gc`。CLI 默认带历史，MCP 默认只列活跃分支。 |
 | `assembly/bbx_job_host.py`、`boxes/codex_runner/daemon.py` | 分别验证作业宿主和热池守护进程的启动、握手、资源继承、停止与异常退出。 |
 | `assembly/build_release.py`、`scripts/publish-release.sh` | 验证 `bbx-runtime` 与 `bbx-conductor` 在相同提交下构建，校验只读清单、排空、写锁与 `current` 原子切换。对切换失败要确认旧指针仍有效。 |
+
+原版在目标运行时内加载 MCP 宿主超时。Go 发布器通过所选快照的 `bbx-mcp --release-host-timeout` 取得同一项数据。这个内部发布入口只接受单个固定参数，读取目标自身的策略并输出一个正整数。构建和复用都核对目标预算，探针失败时停止切流。宿主钩子时限仍取发布器自身的配置。运行时 CLI 仍是 18 个子命令，MCP 握手和 15 个工具不变。
 
 工兵仓两个 Git 钩子的原始对象分别为 `6eb871a0d772812a2da4cd8de4f0cab993d4b0ec` 与 `4e1f8072d1dfdecc6a57b255b6a91a8423632e0b`。按 `hooks/rules.py` 反查冻结样本中的 `hook_sources`，另核对两个安装路径、文件模式和二进制来源。本仓自身的 `bbx-check` 提交钩子单独验收。
 

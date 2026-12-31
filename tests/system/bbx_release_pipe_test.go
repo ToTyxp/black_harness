@@ -38,6 +38,7 @@ func main(){
 		}
 		json.NewEncoder(os.Stdout).Encode(map[string]string{"decision":decision,"reason":rule})
 	case "bbx-mcp":
+		if len(os.Args)==2 && os.Args[1]=="--release-host-timeout" {fmt.Println(%d);return}
 		fmt.Println("{\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"bbx\"}}}")
 		fmt.Println(%q)
 	default:os.Exit(7)
@@ -53,7 +54,12 @@ func pipeCheck(t *testing.T, err error) {
 
 func pipeSource(t *testing.T, repo string) {
 	t.Helper()
-	var fixture struct{ Cases []struct{ Tools []string } }
+	var fixture struct {
+		Cases []struct {
+			Tools       []string
+			HostTimeout int
+		}
+	}
 	data, err := os.ReadFile("../fixtures/release.json")
 	pipeCheck(t, err)
 	pipeCheck(t, json.Unmarshal(data, &fixture))
@@ -68,7 +74,7 @@ func pipeSource(t *testing.T, repo string) {
 	for _, name := range []string{"bbx", "bbx-mcp", "bbx-runtime-hook", "bbx-release", "bbx-git-hook", "bbx-job-host", "bbx-pool-daemon", "bbx-codex-hook", "bbx-codex-mode"} {
 		dir := repo + "/assembly/cmd/" + name
 		pipeCheck(t, os.MkdirAll(dir, 0700))
-		pipeCheck(t, os.WriteFile(dir+"/main.go", []byte(fmt.Sprintf(releaseProbe, string(frame))), 0600))
+		pipeCheck(t, os.WriteFile(dir+"/main.go", []byte(fmt.Sprintf(releaseProbe, fixture.Cases[0].HostTimeout, string(frame))), 0600))
 	}
 }
 

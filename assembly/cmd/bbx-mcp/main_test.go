@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,7 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	"bbx-go/assembly/release"
+	"bbx-go/contracts/cli/mcp"
 	"bbx-go/contracts/primitives/runtimeenv"
+	"strconv"
 )
 
 func TestMCPMainContract(t *testing.T) {
@@ -133,5 +137,47 @@ func TestRuntimeEnvironmentHandoff(t *testing.T) {
 	}
 	if env["XDG_CACHE_HOME"] != expected["XDG_CACHE_HOME"] {
 		t.Error("changed literal XDG override")
+	}
+}
+
+func TestReleaseHostTimeoutOnly(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "bbx-runtime")
+	entry := filepath.Join(root, "bin", "bbx-mcp")
+	if err := os.MkdirAll(filepath.Dir(entry), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, nil, 0555); err != nil {
+		t.Fatal(err)
+	}
+	location := func() (string, error) { return entry, nil }
+	missing := func() (string, error) { return "", io.ErrUnexpectedEOF }
+	noWorkspace := func() (string, error) { t.Fatal("unexpected workspace access"); return "", nil }
+	args := []string{release.HostTimeoutProbe}
+	var out bytes.Buffer
+	if code, err := run(args, nil, &out, io.Discard, missing, noWorkspace); code != 1 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatal(code, err)
+	}
+	if code, err := run(args, nil, &out, io.Discard, location, noWorkspace); code != 1 || err == nil || out.Len() != 0 {
+		t.Fatal(code, err, out.String())
+	}
+	if err := release.ExportPolicies(root); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := run(args, nil, &out, io.Discard, location, noWorkspace); code != 0 || err != nil || out.String() != strconv.Itoa(mcp.DefaultTimeouts().HostSec)+"\n" {
+		t.Fatal(code, err, out.String())
+	}
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := run(args, nil, writer, io.Discard, location, noWorkspace); code != 1 || err == nil {
+		t.Fatal(code, err)
+	}
+	for _, argv := range [][]string{{release.HostTimeoutProbe, root}, {release.HostTimeoutProbe + "=" + root}, {release.HostTimeoutProbe, "--protocol-version", "x"}} {
+		out.Reset()
+		if code, err := run(argv, nil, &out, io.Discard, location, noWorkspace); code != 2 || err == nil || out.Len() != 0 {
+			t.Fatalf("unexpected probe invocation: %q, %d %v", argv, code, err)
+		}
 	}
 }

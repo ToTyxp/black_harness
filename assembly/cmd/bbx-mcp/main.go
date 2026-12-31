@@ -16,6 +16,7 @@ import (
 	"bbx-go/assembly/container"
 	"bbx-go/assembly/egress"
 	"bbx-go/assembly/mcp"
+	"bbx-go/assembly/release"
 )
 
 func main() {
@@ -70,6 +71,20 @@ func runtimeEnvironment() map[string]string {
 }
 
 func run(args []string, input *os.File, output, diagnostics io.Writer, executable, cwd func() (string, error)) (int, error) {
+	if len(args) == 1 && args[0] == release.HostTimeoutProbe {
+		entry, err := executable()
+		if err != nil {
+			return 1, err
+		}
+		timeout, err := release.ReleaseHostTimeout(entry)
+		if err != nil {
+			return 1, err
+		}
+		if err := egress.EmitMCPFrame(output, timeout); err != nil {
+			return 1, err
+		}
+		return 0, nil
+	}
 	version, err := protocolVersion(args)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0, errors.New(version)

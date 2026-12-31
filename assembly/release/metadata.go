@@ -19,42 +19,24 @@ import (
 	"bbx-go/contracts/primitives/jsonstrict"
 )
 
+const (
+	modelPolicyFile  = "model-policy.json"
+	reviewPolicyFile = "review-policy.json"
+	guardPolicyFile  = "guard-policy.json"
+)
+
 type object = map[string]any
 
 // ExportPolicies writes only compiler-embedded policy data to a new runtime.
 func ExportPolicies(dir string) error {
 	for _, p := range []struct{ name, data string }{
-		{"model-policy.json", modelpolicy.DefaultJSON}, {"review-policy.json", reviewpolicy.DefaultJSON}, {"guard-policy.json", guardpolicy.DefaultJSON},
+		{modelPolicyFile, modelpolicy.DefaultJSON}, {reviewPolicyFile, reviewpolicy.DefaultJSON}, {guardPolicyFile, guardpolicy.DefaultJSON},
 	} {
 		if err := os.WriteFile(filepath.Join(dir, p.name), []byte(p.data), 0600); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func targetPolicy(root string) (int, []string, error) {
-	model, err := modelpolicy.LoadModelPolicy(filepath.Join(root, "model-policy.json"))
-	if err != nil {
-		return 0, nil, err
-	}
-	review, err := reviewpolicy.LoadReviewPolicy(filepath.Join(root, "review-policy.json"))
-	if err != nil {
-		return 0, nil, err
-	}
-	guard, err := guardpolicy.LoadGuardPolicy(filepath.Join(root, "guard-policy.json"))
-	if err != nil {
-		return 0, nil, err
-	}
-	opts := mcp.DefaultTimeoutOptions()
-	opts.TurnSec = model.MaxTurnSec()
-	opts.WorkerTurnSec = model.MaxWorkerTurnSec()
-	opts.MaxContextRounds = model.WorkerContext.MaxContextRounds
-	opts.CatalogSec = model.Timeouts["model_catalog_sec"]
-	opts.DetachSec = model.Timeouts["detach_sec"]
-	opts.Gate = &review.Preflight.GateExecution
-	timeouts, err := mcp.DeriveTimeouts(opts)
-	return timeouts.HostSec, guard.HostConfirmation.ReleaseRuleFiles, err
 }
 
 func metadata(timeout int) map[string]object {
@@ -75,6 +57,9 @@ func metadata(timeout int) map[string]object {
 }
 
 func writeMetadata(runtime string) error {
+	if err := sealProbe(runtime); err != nil {
+		return err
+	}
 	timeout, _, err := targetPolicy(runtime)
 	if err != nil {
 		return err
@@ -183,7 +168,7 @@ func ValidateReleaseSnapshot(root string) error {
 		executables = append(executables, "bin/"+name)
 	}
 	for _, path := range executables {
-		if info, err := os.Stat(filepath.Join(runtime, path)); err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+		if !validExecutable(filepath.Join(runtime, path), true) {
 			return fmt.Errorf("Missing or non-executable release entry: bbx-runtime/%s", path)
 		}
 	}
@@ -220,7 +205,7 @@ func inventory(observed map[string]bool, executables, rules []string, timeout in
 	for _, name := range executables {
 		add(runtimeBundle, name)
 	}
-	for _, name := range []string{"model-policy.json", "review-policy.json", "guard-policy.json"} {
+	for _, name := range []string{modelPolicyFile, reviewPolicyFile, guardPolicyFile} {
 		add(runtimeBundle, name)
 	}
 	for name := range metadata(timeout) {

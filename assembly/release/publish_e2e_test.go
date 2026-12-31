@@ -2,7 +2,6 @@ package release
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,14 +11,8 @@ import (
 func TestPublishPinnedExecutablePair(t *testing.T) {
 	base := workspace(t)
 	repo, _ := sourceFixture(t, base)
-	var tools []object
-	for _, name := range frozen(t).Tools {
-		tools = append(tools, object{"name": name})
-	}
-	reply, err := json.Marshal(object{"id": 2, "result": object{"tools": tools}})
-	check(t, err)
 	for _, name := range []string{"bbx", "bbx-mcp", "bbx-runtime-hook"} {
-		write(t, repo+"/assembly/cmd/"+name+"/main.go", fmt.Sprintf(smokePeer, string(reply)))
+		write(t, repo+"/assembly/cmd/"+name+"/main.go", peerSource(t, frozen(t).HostTimeout))
 	}
 	sha := commit(t, repo)
 	// A pinned publish must neither compile nor copy a subsequent workspace edit.

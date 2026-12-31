@@ -38,6 +38,7 @@ func main(){
 		if req.ToolCall.Name=="bbx-runtime_bbx_bbx_branch" && fail!="bad-verdict" {decision,rule="deny","guard:host.bbx_role_denied"}
 		json.NewEncoder(os.Stdout).Encode(map[string]string{"decision":decision,"reason":rule})
 	case "bbx-mcp":
+		if args=="--release-host-timeout"{if len(os.Environ())!=0{os.Exit(10)};fmt.Println(%d);return}
 		if os.Getenv("BBX_RUNTIME_BIN")!=filepath.Join(filepath.Dir(os.Args[0]),"bbx"){os.Exit(9)}
 		if fail=="missing-mcp" {os.Exit(6)}
 		data,_:=io.ReadAll(os.Stdin)
@@ -48,7 +49,7 @@ func main(){
 	}
 }`
 
-func peer(t *testing.T, base string) string {
+func peerSource(t *testing.T, timeout int) string {
 	t.Helper()
 	var tools []object
 	for _, name := range frozen(t).Tools {
@@ -56,11 +57,16 @@ func peer(t *testing.T, base string) string {
 	}
 	wire, err := json.Marshal(object{"id": 2, "result": object{"tools": tools}})
 	check(t, err)
-	write(t, base+"/peer.go", fmt.Sprintf(smokePeer, string(wire)))
+	return fmt.Sprintf(smokePeer, timeout, string(wire))
+}
+
+func peer(t *testing.T, base string) string {
+	t.Helper()
+	write(t, base+"/peer.go", peerSource(t, frozen(t).HostTimeout))
 	bin := base + "/peer"
 	cmd := exec.Command("go", "build", "-o", bin, base+"/peer.go")
 	cmd.Env = buildEnv()
-	_, err = output(cmd)
+	_, err := output(cmd)
 	check(t, err)
 	return bin
 }

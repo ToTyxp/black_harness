@@ -91,6 +91,7 @@ func sourceFixture(t *testing.T, base string) (string, string) {
 	for _, name := range append(binaries(), "bbx-git-hook") {
 		write(t, repo+"/assembly/cmd/"+name+"/main.go", "package main\nfunc main(){}\n")
 	}
+	write(t, repo+"/assembly/cmd/bbx-mcp/main.go", peerSource(t, frozen(t).HostTimeout))
 	exporter := fmt.Sprintf("package main\nimport(\"os\";\"path/filepath\")\nfunc main(){\n"+
 		"if len(os.Args)!=3 || os.Args[1]!=\"--write-policy-dir\"{os.Exit(1)}\n"+
 		"for name,data:=range map[string]string{\"model-policy.json\":%q,\"review-policy.json\":%q,\"guard-policy.json\":%q}{"+
@@ -206,6 +207,8 @@ func TestFinishFailures(t *testing.T) {
 func TestPolicyAndMetadata(t *testing.T) {
 	base := workspace(t)
 	rejected(t, ExportPolicies(base+"/missing"), "model-policy")
+	rejected(t, writeMetadata(base), "non-executable")
+	installProbe(t, base)
 	rejected(t, writeMetadata(base), "model-policy")
 	write(t, base+"/model-policy.json", modelpolicy.DefaultJSON)
 	_, _, err := targetPolicy(base)
@@ -224,7 +227,7 @@ func TestPolicyAndMetadata(t *testing.T) {
 	changed, err := json.Marshal(policy)
 	check(t, err)
 	write(t, base+"/review-policy.json", string(changed))
-	timeout, _, err := targetPolicy(base)
+	timeout, err := localHostTimeout(base)
 	check(t, err)
 	if timeout <= frozen(t).HostTimeout {
 		t.Fatal("lost target gate budget", timeout)
@@ -288,7 +291,11 @@ func TestMetadataMismatch(t *testing.T) {
 	rt := root + "/" + runtimeBundle
 	check(t, os.Mkdir(root+"/"+conductorBundle, 0700))
 	for _, name := range binaries() {
-		write(t, rt+"/bin/"+name, "fixture")
+		if name == "bbx-mcp" {
+			installProbe(t, rt)
+		} else {
+			write(t, rt+"/bin/"+name, "fixture")
+		}
 	}
 	for _, hook := range hookFiles() {
 		write(t, rt+"/"+hook, "fixture")
@@ -314,7 +321,11 @@ func TestRejectAdditionalReleaseFiles(t *testing.T) {
 	check(t, os.CopyFS(root+"/"+conductorBundle, os.DirFS("../../boxes/conductor")))
 	rt := root + "/" + runtimeBundle
 	for _, name := range binaries() {
-		write(t, rt+"/bin/"+name, "fixture")
+		if name == "bbx-mcp" {
+			installProbe(t, rt)
+		} else {
+			write(t, rt+"/bin/"+name, "fixture")
+		}
 	}
 	for _, hook := range hookFiles() {
 		write(t, rt+"/"+hook, "fixture")
