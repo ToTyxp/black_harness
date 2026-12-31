@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/pathrules",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/path_rules.py"],
+  "fixture": "tests/fixtures/pathrules_locks.json",
+  "contract": "TestProtection",
+  "integration": "tests/integration/pathrules_locks_test.go"
+}

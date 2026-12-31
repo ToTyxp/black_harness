@@ -1,0 +1,86 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "tests/_support/subagent_lock.cases.json",
+  "cases": [
+    {
+      "name": "whitespace-and-quoted-heads",
+      "protect": [
+        "docs/**"
+      ],
+      "hits": [
+        "docs",
+        "Docs/other",
+        "docs/a>\ufeff"
+      ]
+    },
+    {
+      "name": "quoted-catch-all",
+      "protect": [
+        "app/[[...slug]]/page.tsx"
+      ],
+      "hits": [
+        "app/[[...slug]]/page.tsx"
+      ]
+    },
+    {
+      "name": "balanced-nested-brackets",
+      "protect": [
+        "app/[[...slug]]/page.tsx"
+      ],
+      "hits": [
+        "app/[[...slug]]/page.tsx"
+      ]
+    },
+    {
+      "name": "deputy-unquoted-angle-bracket",
+      "protect": [
+        "src/api",
+        "src/a>b"
+      ],
+      "hits": [
+        "src/a>b",
+        "src/api"
+      ]
+    },
+    {
+      "name": "nested-protect-before-adjacent-markup",
+      "protect": [
+        "app/a<b/[[...slug]]"
+      ],
+      "hits": [
+        "app/a<b/[[...slug]]"
+      ]
+    },
+    {
+      "name": "protect-preserves-bom-and-ends-before-next-line",
+      "protect": [
+        "docs/a>\ufeff"
+      ],
+      "hits": [
+        "docs/a>\ufeff"
+      ]
+    },
+    {
+      "name": "escaped-opening-bracket",
+      "protect": [
+        "pages/[[]id].*"
+      ],
+      "hits": [
+        "pages/[id].ts"
+      ]
+    },
+    {
+      "name": "class-and-trailing-directory",
+      "protect": [
+        "Lib/[a-z].ts",
+        "docs/**"
+      ],
+      "hits": [
+        "docs",
+        "Docs/other",
+        "docs/a>\ufeff",
+        "LIB/Q.ts"
+      ]
+    }
+  ]
+}
