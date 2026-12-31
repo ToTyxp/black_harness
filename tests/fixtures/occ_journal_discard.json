@@ -1,0 +1,19 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "discard_pending",
+  "precondition": "A cold .pending and .history exist for each key. The second key also has a permanent receipt.",
+  "cases": [
+    {
+      "key": "x",
+      "receipt": false,
+      "pending": false,
+      "history": false
+    },
+    {
+      "key": "y",
+      "receipt": true,
+      "pending": false,
+      "history": true
+    }
+  ]
+}

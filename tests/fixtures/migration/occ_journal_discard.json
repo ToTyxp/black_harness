@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_journals.py"
+  ],
+  "fixture": "tests/fixtures/occ_journal_discard.json",
+  "contract": "TestJournalDiscardContract",
+  "integration": "tests/integration/occ_journal_discard_test.go"
+}
