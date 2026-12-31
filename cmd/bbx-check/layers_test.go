@@ -17,3 +17,11 @@ func TestLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMissingRaceTool(t *testing.T) {
+	w, out := testWorkspace(t)
+	t.Setenv("PATH", t.TempDir())
+	if err := w.command([]string{"race"}); err == nil || !strings.Contains(out.String(), "race") {
+		t.Fatal(err, out)
+	}
+}
