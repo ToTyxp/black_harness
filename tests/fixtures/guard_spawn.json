@@ -1,0 +1,165 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "lock": "[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/project protect=docs/**]",
+  "deputy": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=1 repo=/project protect=docs/**]",
+  "cases": [
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "bbx-deputy-lead",
+        "Prompt": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=1 repo=/project protect=docs/**]"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "bbx-deputy-lead",
+        "Prompt": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=2 repo=/project protect=docs/**]"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "bbx-deputy-lead",
+        "Prompt": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=1 repo=/project]"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "bbx-deputy-lead",
+        "Prompt": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=1 repo=/other protect=docs/**]"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "Subagents": [
+          {
+            "TypeName": "bbx-deputy-lead",
+            "Prompt": "[SUBAGENT_LOCK role=deputy branch=feat/topic--dep-doc parent=feat/topic delegation=d gen=1 repo=/project protect=docs/**]"
+          }
+        ]
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "other",
+        "Prompt": "Task"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "Subagents": []
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "Subagents": [
+          false
+        ]
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "Subagents": [
+          {}
+        ],
+        "Prompt": "Task"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "invoke_subagent",
+      "args": {
+        "TypeName": "bbx-deputy-lead",
+        "Prompt": "Task"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "manage_subagents",
+      "args": {
+        "Action": "list"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "manage_subagents",
+      "args": {
+        "Action": "kill"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "manage_subagents",
+      "args": {
+        "Action": "other"
+      },
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "manage_subagents",
+      "args": {
+        "Action": "list"
+      },
+      "deputy": true,
+      "action": "deny",
+      "reason": "Deputies cannot manage subagents.",
+      "rule": "guard:deputy.spawn_denied"
+    },
+    {
+      "tool": "define_subagent",
+      "args": {},
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    },
+    {
+      "tool": "run_workflow",
+      "args": {},
+      "action": "deny",
+      "reason": "Invalid squad subagent operation.",
+      "rule": "guard:host.subagent_role_denied"
+    }
+  ]
+}
