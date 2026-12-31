@@ -1,0 +1,10 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {"frame_type":"started_attempt","started_attempt_id":"a","pool_binding":{"pool_instance_id":"p","thread_id":"r","turn_id":"t","lease_id":"l","generation":1}}
+ ],
+ "replies":[
+  {"frame":{"action":"cancel"},"canceled":true},
+  {"frame":{},"canceled":false}
+ ]
+}
