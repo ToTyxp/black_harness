@@ -1825,6 +1825,66 @@
       "valid": true,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "review20.py",
+      "source": "def f():\n    try: pass\n    except* E as e: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review21.py",
+      "source": "def f():\n    try: pass\n    except A, B as e: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review22.py",
+      "source": "def f():\n    try: pass\n    except A, B: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review23.py",
+      "source": "def f():\n    try: pass\n    except as e: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review24.py",
+      "source": "def f():\n    try: pass\n    except E as: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review48.py",
+      "source": "def f():\n    try: pass\n    except (A,B) as e: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review49.py",
+      "source": "def f():\n    try: pass\n    except* A, B: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review67.py",
+      "source": "def f():\n    try: pass\n    except (A,B) as a.b: pass\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

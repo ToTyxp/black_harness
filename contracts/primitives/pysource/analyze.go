@@ -284,7 +284,9 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 			return s, invalid(line, "unexpected text before ':'")
 		}
 	case "except":
-		// A bare except is legal.
+		if !validHandler(args) {
+			return s, invalid(line, "invalid exception binding")
+		}
 	default:
 		if len(args) == 0 {
 			return s, invalid(line, "missing expression")
@@ -315,6 +317,16 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		s.fn.cc += expressionCC(args)
 	}
 	return s, nil
+}
+
+// Python 3.14 permits an unparenthesized exception list only without an
+// alias. An alias binds one name to the exception, never an attribute.
+func validHandler(args []token) bool {
+	if len(args) > 0 && args[0].text == "*" {
+		args = args[1:]
+	}
+	as := atDepth(args, 0, "as")
+	return as < 0 || as > 0 && as == len(args)-2 && identifier(args[as+1].text) && atDepth(args, 0, ",") < 0
 }
 
 // Comprehension filters and loops are not ast.If or ast.For nodes. Each
