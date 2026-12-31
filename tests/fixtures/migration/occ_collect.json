@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-gc",
+  "source": [
+    "boxes/worktree_occ/_journals.py"
+  ],
+  "fixture": "tests/fixtures/occ_collect.json",
+  "contract": "TestCollectBranchContract",
+  "integration": "tests/integration/occ_collect_test.go"
+}

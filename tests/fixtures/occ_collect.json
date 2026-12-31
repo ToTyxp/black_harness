@@ -1,0 +1,31 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "collect_branch_snapshots",
+  "precondition": "Snapshot inst_orphan, no Git reference or checkout",
+  "cases": [
+    {
+      "apply": false,
+      "branches": [
+        {
+          "target_ref": "refs/heads/feat/orphan",
+          "instance_id": "inst_orphan",
+          "reclaimable": true
+        }
+      ],
+      "removed": []
+    },
+    {
+      "apply": true,
+      "branches": [
+        {
+          "target_ref": "refs/heads/feat/orphan",
+          "instance_id": "inst_orphan",
+          "reclaimable": true
+        }
+      ],
+      "removed": [
+        "refs/heads/feat/orphan"
+      ]
+    }
+  ]
+}
