@@ -11,6 +11,12 @@
     },
     "tools": ["go", "git", "bbx-check"]
   },
-  "deps": {},
+  "deps": {
+    "module": "bbx-go",
+    "external": {
+      "golang.org/x/sys": ["golang.org/x/sys/unix"],
+      "golang.org/x/text": ["golang.org/x/text/..."]
+    }
+  },
   "budgets": {}
 }
