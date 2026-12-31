@@ -1,0 +1,156 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "contracts/primitives/path_rules.py",
+  "cases": [
+    {
+      "left": "a/*",
+      "right": "b/*",
+      "witness": null
+    },
+    {
+      "left": "src/*_a.py",
+      "right": "src/*_b.py",
+      "witness": null
+    },
+    {
+      "left": "src/ab*",
+      "right": "src/*ba",
+      "witness": "src/aba"
+    },
+    {
+      "left": "d/*",
+      "right": "d/*",
+      "witness": "d/a"
+    },
+    {
+      "left": "d/?.",
+      "right": "d/.?",
+      "witness": null
+    },
+    {
+      "left": "src",
+      "right": "src/a.py",
+      "witness": "src"
+    },
+    {
+      "left": "src",
+      "right": "another/a.py",
+      "witness": null
+    },
+    {
+      "left": "d/a?",
+      "right": "d/ab/c",
+      "witness": "d/ab"
+    },
+    {
+      "left": "*.md",
+      "right": "README.md",
+      "witness": null
+    },
+    {
+      "left": "dir/**",
+      "right": "dir",
+      "witness": "dir"
+    },
+    {
+      "left": "**",
+      "right": "**",
+      "witness": "a"
+    },
+    {
+      "left": "d/\u00e9",
+      "right": "d/e\u0301",
+      "witness": "d/e\u0301"
+    },
+    {
+      "left": "d/a?",
+      "right": "d/xx",
+      "witness": null
+    },
+    {
+      "left": "d/**",
+      "right": "d/*",
+      "witness": "d/a"
+    },
+    {
+      "left": "d/***",
+      "right": "d/***",
+      "witness": "d/a"
+    },
+    {
+      "left": "d/??",
+      "right": "d/??",
+      "witness": "d/\u00df"
+    },
+    {
+      "left": "d/?\u00e9",
+      "right": "d/*\u00e9",
+      "witness": "d/a\u00e9"
+    },
+    {
+      "left": "d/*ff*",
+      "right": "d/*i*",
+      "witness": "d/\ufb03"
+    },
+    {
+      "left": "d/*\u1161*",
+      "right": "d/*\u1100*",
+      "witness": "d/\uac00"
+    },
+    {
+      "left": "d/*\u1100*",
+      "right": "d/*\u11a8*",
+      "witness": "d/\uac01"
+    },
+    {
+      "left": "d/*\u1161*",
+      "right": "d/*\u11a8*",
+      "witness": "d/\uac01"
+    },
+    {
+      "left": "d/\u00e0\u0316*",
+      "right": "d/*",
+      "witness": "d/\u00e0\u0316"
+    },
+    {
+      "left": "a/\u1f82",
+      "right": "a/*",
+      "witness": "a/\u03b1\u0313\u0300\u03b9"
+    },
+    {
+      "left": "d/??",
+      "right": "d/\u1100?",
+      "witness": "d/\uac00"
+    },
+    {
+      "left": "d/.?",
+      "right": "d/??",
+      "witness": "d/.a"
+    },
+    {
+      "left": "d/a*s*",
+      "right": "d/a*f*",
+      "witness": "d/afs"
+    },
+    {
+      "left": "d/*",
+      "right": "d/*\u212a*",
+      "witness": "d/k"
+    },
+    {
+      "left": "d/xx?",
+      "right": "d/y??",
+      "witness": null
+    },
+    {
+      "left": "d/\u11a8?",
+      "right": "d/??",
+      "witness": "d/\u11a8a"
+    },
+    {
+      "left": "d/\u1100\u1161\u11a8?",
+      "right": "d/??",
+      "witness": null
+    }
+  ]
+}
