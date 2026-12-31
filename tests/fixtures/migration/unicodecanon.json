@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/pathrules/unicodecanon",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/path_rules.py"],
+  "fixture": "tests/fixtures/unicodecanon.json",
+  "contract": "TestUnicodeCanonContract",
+  "integration": "tests/integration/unicodecanon_test.go"
+}

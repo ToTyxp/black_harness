@@ -1,0 +1,323 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "unicode": "16.0.0",
+  "cases": [
+    {
+      "input": "",
+      "nfd": "",
+      "nfc": "",
+      "fold": "",
+      "casefold": "",
+      "classes": []
+    },
+    {
+      "input": "./A/B",
+      "nfd": "./A/B",
+      "nfc": "./A/B",
+      "fold": "./a/b",
+      "casefold": "./a/b",
+      "classes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "caf\u00e9",
+      "nfd": "cafe\u0301",
+      "nfc": "caf\u00e9",
+      "fold": "cafe\u0301",
+      "casefold": "caf\u00e9",
+      "classes": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "cafe\u0301",
+      "nfd": "cafe\u0301",
+      "nfc": "caf\u00e9",
+      "fold": "cafe\u0301",
+      "casefold": "cafe\u0301",
+      "classes": [
+        0,
+        0,
+        0,
+        0,
+        230
+      ]
+    },
+    {
+      "input": "Stra\u00dfe/\u1e9e/\ufb03",
+      "nfd": "Stra\u00dfe/\u1e9e/\ufb03",
+      "nfc": "Stra\u00dfe/\u1e9e/\ufb03",
+      "fold": "strasse/ss/ffi",
+      "casefold": "strasse/ss/ffi",
+      "classes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\u039f\u03a3\u03c2\u03c3/\u0130\u0131",
+      "nfd": "\u039f\u03a3\u03c2\u03c3/I\u0307\u0131",
+      "nfc": "\u039f\u03a3\u03c2\u03c3/\u0130\u0131",
+      "fold": "\u03bf\u03c3\u03c3\u03c3/i\u0307\u0131",
+      "casefold": "\u03bf\u03c3\u03c3\u03c3/i\u0307\u0131",
+      "classes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\u03a3\u0345\u0315\u0300",
+      "nfd": "\u03a3\u0300\u0315\u0345",
+      "nfc": "\u03a3\u0300\u0315\u0345",
+      "fold": "\u03c3\u0300\u0315\u03b9",
+      "casefold": "\u03c3\u03b9\u0315\u0300",
+      "classes": [
+        0,
+        240,
+        232,
+        230
+      ]
+    },
+    {
+      "input": "\u0301\u0323",
+      "nfd": "\u0323\u0301",
+      "nfc": "\u0323\u0301",
+      "fold": "\u0323\u0301",
+      "casefold": "\u0301\u0323",
+      "classes": [
+        230,
+        220
+      ]
+    },
+    {
+      "input": "a\u0308\u0301",
+      "nfd": "a\u0308\u0301",
+      "nfc": "\u00e4\u0301",
+      "fold": "a\u0308\u0301",
+      "casefold": "a\u0308\u0301",
+      "classes": [
+        0,
+        230,
+        230
+      ]
+    },
+    {
+      "input": "A\u030b\u030a",
+      "nfd": "A\u030b\u030a",
+      "nfc": "A\u030b\u030a",
+      "fold": "a\u030b\u030a",
+      "casefold": "a\u030b\u030a",
+      "classes": [
+        0,
+        230,
+        230
+      ]
+    },
+    {
+      "input": "A\u0323\u030a",
+      "nfd": "A\u0323\u030a",
+      "nfc": "\u1ea0\u030a",
+      "fold": "a\u0323\u030a",
+      "casefold": "a\u0323\u030a",
+      "classes": [
+        0,
+        220,
+        230
+      ]
+    },
+    {
+      "input": "A\u0327\u030a",
+      "nfd": "A\u0327\u030a",
+      "nfc": "\u00c5\u0327",
+      "fold": "a\u0327\u030a",
+      "casefold": "a\u0327\u030a",
+      "classes": [
+        0,
+        202,
+        230
+      ]
+    },
+    {
+      "input": "\u0344",
+      "nfd": "\u0308\u0301",
+      "nfc": "\u0308\u0301",
+      "fold": "\u0308\u0301",
+      "casefold": "\u0344",
+      "classes": [
+        230
+      ]
+    },
+    {
+      "input": "\u212b\u212a",
+      "nfd": "A\u030aK",
+      "nfc": "\u00c5K",
+      "fold": "a\u030ak",
+      "casefold": "\u00e5k",
+      "classes": [
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\u1f8a",
+      "nfd": "\u0391\u0313\u0300\u0345",
+      "nfc": "\u1f8a",
+      "fold": "\u03b1\u0313\u0300\u03b9",
+      "casefold": "\u1f02\u03b9",
+      "classes": [
+        0
+      ]
+    },
+    {
+      "input": "\u2126",
+      "nfd": "\u03a9",
+      "nfc": "\u03a9",
+      "fold": "\u03c9",
+      "casefold": "\u03c9",
+      "classes": [
+        0
+      ]
+    },
+    {
+      "input": "\u09c7\u09be",
+      "nfd": "\u09c7\u09be",
+      "nfc": "\u09cb",
+      "fold": "\u09c7\u09be",
+      "casefold": "\u09c7\u09be",
+      "classes": [
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\uac00\uac01",
+      "nfd": "\u1100\u1161\u1100\u1161\u11a8",
+      "nfc": "\uac00\uac01",
+      "fold": "\u1100\u1161\u1100\u1161\u11a8",
+      "casefold": "\uac00\uac01",
+      "classes": [
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\u1100\u1161\u11a8",
+      "nfd": "\u1100\u1161\u11a8",
+      "nfc": "\uac01",
+      "fold": "\u1100\u1161\u11a8",
+      "casefold": "\u1100\u1161\u11a8",
+      "classes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\u1100\u1161\u11a7",
+      "nfd": "\u1100\u1161\u11a7",
+      "nfc": "\uac00\u11a7",
+      "fold": "\u1100\u1161\u11a7",
+      "casefold": "\u1100\u1161\u11a7",
+      "classes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\ub05d",
+      "nfd": "\u1101\u1173\u11c0",
+      "nfc": "\ub05d",
+      "fold": "\u1101\u1173\u11c0",
+      "casefold": "\ub05d",
+      "classes": [
+        0
+      ]
+    },
+    {
+      "input": "\uac01\u11a8",
+      "nfd": "\u1100\u1161\u11a8\u11a8",
+      "nfc": "\uac01\u11a8",
+      "fold": "\u1100\u1161\u11a8\u11a8",
+      "casefold": "\uac01\u11a8",
+      "classes": [
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\ud834\udd5e",
+      "nfd": "\ud834\udd57\ud834\udd65",
+      "nfc": "\ud834\udd57\ud834\udd65",
+      "fold": "\ud834\udd57\ud834\udd65",
+      "casefold": "\ud834\udd5e",
+      "classes": [
+        0
+      ]
+    },
+    {
+      "input": "\ud803\udd50",
+      "nfd": "\ud803\udd50",
+      "nfc": "\ud803\udd50",
+      "fold": "\ud803\udd70",
+      "casefold": "\ud803\udd70",
+      "classes": [
+        0
+      ]
+    },
+    {
+      "input": "\ud81b\udd63\ud81b\udd67",
+      "nfd": "\ud81b\udd63\ud81b\udd67",
+      "nfc": "\ud81b\udd69",
+      "fold": "\ud81b\udd63\ud81b\udd67",
+      "casefold": "\ud81b\udd63\ud81b\udd67",
+      "classes": [
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\ud83d\udc08/\ud801\udc00",
+      "nfd": "\ud83d\udc08/\ud801\udc00",
+      "nfc": "\ud83d\udc08/\ud801\udc00",
+      "fold": "\ud83d\udc08/\ud801\udc28",
+      "casefold": "\ud83d\udc08/\ud801\udc28",
+      "classes": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "input": "\udbff\udfff",
+      "nfd": "\udbff\udfff",
+      "nfc": "\udbff\udfff",
+      "fold": "\udbff\udfff",
+      "casefold": "\udbff\udfff",
+      "classes": [
+        0
+      ]
+    }
+  ]
+}
