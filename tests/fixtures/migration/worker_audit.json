@@ -1,0 +1,8 @@
+{
+ "package":"assembly/container",
+ "suite":"assembly-occ-delivery",
+ "source":["assembly/container.py"],
+ "fixture":"tests/fixtures/worker_audit.json",
+ "contract":"TestWorkerAuditContract",
+ "integration":"tests/integration/worker_audit_test.go"
+}

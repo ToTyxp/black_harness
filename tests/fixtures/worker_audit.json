@@ -1,0 +1,282 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "event": {
+        "component": "bbx_cli",
+        "action": "other_tool",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      },
+      "operation": "repo",
+      "repo": "/repo"
+    },
+    {
+      "event": {
+        "component": "worktree_occ",
+        "action": "verify_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "GIT_FENCE_DENY",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": {
+          "lease_id": "l1",
+          "session_id": "thread"
+        },
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": "l1",
+        "provider": null
+      },
+      "name": "valid",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "reverify",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "reverify",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "success",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": true,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "turn_failed",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": false,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": {
+        "component": "worktree_occ",
+        "action": "verify_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "GIT_FENCE_DENY",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": {
+          "lease_id": "l1",
+          "session_id": null
+        },
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": "l1",
+        "provider": null
+      },
+      "name": "missing_session",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "bad_turn",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": "invalid"
+      }
+    },
+    {
+      "event": null,
+      "name": "bad_failure",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": "invalid",
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "bad_phase",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "merge"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "bad_code",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "OTHER",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "l1",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "empty_lease",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "lease_id": "",
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    },
+    {
+      "event": null,
+      "name": "missing_lease",
+      "operation": "worker",
+      "repo": "/repo",
+      "result": {
+        "dispatch_kind": "worker",
+        "failure": {
+          "code": "GIT_FENCE_DENY",
+          "error": "private path",
+          "phase": "audit"
+        },
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "session_id": "thread"
+        }
+      }
+    }
+  ],
+  "source": "assembly.container.record_codex_turn_event / record_repo_registration / record_worker_audit with a capture-only ledger (elapsed milliseconds checked separately)"
+}
