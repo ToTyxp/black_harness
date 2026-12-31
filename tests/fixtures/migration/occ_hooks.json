@@ -1,0 +1,8 @@
+{
+  "package":"boxes/worktree_occ/hooks",
+  "suite":"occ-core",
+  "source":["boxes/worktree_occ/hooks/rules.py"],
+  "fixture":"tests/fixtures/occ_hooks.json",
+  "contract":"TestOCCHooksContract",
+  "integration":"tests/integration/occ_hooks_test.go"
+}

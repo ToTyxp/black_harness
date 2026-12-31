@@ -1,0 +1,35 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "message": "feat(ui): Add page\n\nIntent: page\nApproach: write page\nVerify: go test\nFormat: f3-pure-git\n# ignore\n\n",
+      "identity": [
+        "r1",
+        "ui",
+        "round1"
+      ],
+      "lines": [
+        "feat(ui): Add page",
+        "",
+        "Intent: page",
+        "Approach: write page",
+        "Verify: go test",
+        "Format: f3-pure-git",
+        "",
+        "BBX-Run: r1",
+        "BBX-Slice: ui",
+        "BBX-Round: round1"
+      ],
+      "raw": ":000000 100644 000000 abc A\u0000dir/a\nb\u0000",
+      "change": [
+        [
+          "dir/a\nb",
+          "100644",
+          "abc"
+        ]
+      ],
+      "limit": 2097152,
+      "text": "2 MiB"
+    }
+  ]
+}
