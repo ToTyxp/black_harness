@@ -1,0 +1,10 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {
+      "reads":[{"path":"missing","start_line":1,"end_line":9},{"path":"src/code","start_line":1,"end_line":9}],
+      "encoded":"{\"context\":[{\"path\":\"missing\",\"missing\":true},{\"path\":\"src/code\",\"size\":5,\"line_count\":2,\"start_line\":1,\"end_line\":2,\"text\":\"1: a\\r\\n2: b\\n\"}]}",
+      "pinned":"src/code"
+    }
+  ]
+}

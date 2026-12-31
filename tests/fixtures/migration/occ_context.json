@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_context_pack.py"
+  ],
+  "fixture": "tests/fixtures/occ_context.json",
+  "contract": "TestOCCContextContract",
+  "integration": "tests/integration/occ_context_test.go"
+}
