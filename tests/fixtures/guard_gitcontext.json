@@ -1,0 +1,33 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git -C /outside status",
+      "denied": "Command path is outside the locked checkout."
+    },
+    {
+      "command": "git --git-dir /outside status",
+      "denied": "Git global option is outside the read-only policy."
+    },
+    {
+      "command": "git -C /repo/a status",
+      "denied": ""
+    },
+    {
+      "command": "git -C /repo/.git status",
+      "denied": "Command touches a protected path."
+    },
+    {
+      "command": "git -c alias.a=b status",
+      "denied": "Git global option is outside the read-only policy."
+    },
+    {
+      "command": "git -C /docs status",
+      "denied": ""
+    },
+    {
+      "command": "git -C /secret status",
+      "denied": "Command touches a protected path."
+    }
+  ]
+}
