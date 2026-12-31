@@ -1,0 +1,562 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "startup"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "SessionStart",
+          "additionalContext": "协调规则\n"
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "resume",
+        "agent_id": "agent"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "compact"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "SessionStart",
+          "additionalContext": "协调规则\n"
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "fork"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "SessionStart",
+          "additionalContext": "协调规则\n"
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "subagent"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "other"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT/repo/nested",
+        "source": "startup"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "S",
+        "cwd": "$ROOT",
+        "source": "startup"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "SessionStart",
+        "session_id": "",
+        "cwd": "$ROOT/repo",
+        "source": "startup"
+      },
+      "event": "SessionStart",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {
+        "systemMessage": "BBX could not verify the project hook. Check the active release and project registration."
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git status"
+        }
+      },
+      "event": "PreToolUse",
+      "verdict": "abstain",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "git status"
+        },
+        "cwd": "$ROOT/repo",
+        "workspace": "$ROOT/repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "S",
+        "subagent": false
+      },
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "operation"
+        }
+      },
+      "event": "PreToolUse",
+      "verdict": "force_ask",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX confirmation denied. [policy] 确认操作"
+        }
+      },
+      "status": 0,
+      "req": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "operation"
+        },
+        "cwd": "$ROOT/repo",
+        "workspace": "$ROOT/repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "S",
+        "subagent": false
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_force_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "$ROOT/repo",
+        "repo": "$ROOT/repo",
+        "conversation_id": "S",
+        "transcript_path": "",
+        "raw_diag": "[Bash] [policy] 确认操作",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "prompt": "$ROOT/repo\n[policy] 确认操作\noperation"
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "operation"
+        }
+      },
+      "event": "PreToolUse",
+      "verdict": "ask",
+      "decision": "approved",
+      "expect": {},
+      "status": 0,
+      "req": {
+        "tool_name": "Bash",
+        "args": {
+          "command": "operation"
+        },
+        "cwd": "$ROOT/repo",
+        "workspace": "$ROOT/repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "S",
+        "subagent": false
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "$ROOT/repo",
+        "repo": "$ROOT/repo",
+        "conversation_id": "S",
+        "transcript_path": "",
+        "raw_diag": "[Bash] [policy] 确认操作",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "prompt": "$ROOT/repo\n[policy] 确认操作\noperation"
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "read",
+        "tool_input": {},
+        "parent_thread_id": "p"
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "[policy] 确认操作"
+        }
+      },
+      "status": 0,
+      "req": {
+        "tool_name": "read",
+        "args": {},
+        "cwd": "$ROOT/repo",
+        "workspace": "$ROOT/repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "S",
+        "subagent": true
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "SUBAGENT_GUARD_DENY",
+        "workspace": "$ROOT/repo",
+        "repo": "$ROOT/repo",
+        "conversation_id": "S",
+        "transcript_path": "",
+        "raw_diag": "[read] [policy] 确认操作",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "read",
+        "tool_input": {},
+        "agent_type": "child"
+      },
+      "event": "PreToolUse",
+      "verdict": "ask",
+      "decision": "timeout",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX confirmation timeout. [policy] 确认操作"
+        }
+      },
+      "status": 0,
+      "req": {
+        "tool_name": "read",
+        "args": {},
+        "cwd": "$ROOT/repo",
+        "workspace": "$ROOT/repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "S",
+        "subagent": true
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "$ROOT/repo",
+        "repo": "$ROOT/repo",
+        "conversation_id": "S",
+        "transcript_path": "",
+        "raw_diag": "[read] [policy] 确认操作",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "prompt": "$ROOT/repo\n[policy] 确认操作\nread"
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "read",
+        "tool_input": null
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {},
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "Bash",
+        "tool_input": null
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX requires a structured tool payload."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": "mcp__tool",
+        "tool_input": false
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX requires a structured tool payload."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": "",
+        "tool_name": " ",
+        "tool_input": {}
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX could not verify the project hook. Check the active release and project registration."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "bad",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": ""
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX could not verify the project hook. Check the active release and project registration."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "relative",
+        "source": ""
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX could not verify the project hook. Check the active release and project registration."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    },
+    {
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "S",
+        "cwd": "$ROOT/repo",
+        "source": ""
+      },
+      "event": "PreToolUse",
+      "verdict": "deny",
+      "decision": "denied",
+      "expect": {
+        "hookSpecificOutput": {
+          "hookEventName": "PreToolUse",
+          "permissionDecision": "deny",
+          "permissionDecisionReason": "BBX could not verify the project hook. Check the active release and project registration."
+        }
+      },
+      "status": 0,
+      "req": null,
+      "audit": null,
+      "prompt": ""
+    }
+  ]
+}
