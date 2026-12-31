@@ -1,0 +1,76 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "contracts/primitives/path_rules.py",
+  "cases": [
+    {
+      "path": "main/FILE",
+      "fold": "main/file",
+      "metadata": false
+    },
+    {
+      "path": "\u010d/\u00df/\u00c9",
+      "fold": "c\u030c/ss/e\u0301",
+      "metadata": false
+    },
+    {
+      "path": "X/.GiT/a",
+      "fold": "x/.git/a",
+      "metadata": true
+    },
+    {
+      "path": ".JJ/check",
+      "fold": ".jj/check",
+      "metadata": true
+    },
+    {
+      "path": "src/.Task-TMP/new",
+      "fold": "src/.task-tmp/new",
+      "metadata": true
+    },
+    {
+      "path": "src/\u017f.md",
+      "fold": "src/s.md",
+      "metadata": false
+    },
+    {
+      "path": "x/e\u0301",
+      "fold": "x/e\u0301",
+      "metadata": false
+    },
+    {
+      "path": "a/\ud55c.\uae00",
+      "fold": "a/\u1112\u1161\u11ab.\u1100\u1173\u11af",
+      "metadata": false
+    },
+    {
+      "path": ".gitignore",
+      "fold": ".gitignore",
+      "metadata": false
+    },
+    {
+      "path": "Docs/**",
+      "fold": "docs/**",
+      "metadata": false
+    },
+    {
+      "path": "app/[[...slug]]/page.tsx",
+      "fold": "app/[[...slug]]/page.tsx",
+      "metadata": false
+    },
+    {
+      "path": "X/\u1f82",
+      "fold": "x/\u03b1\u0313\u0300\u03b9",
+      "metadata": false
+    },
+    {
+      "path": "f/a\u0315\u0300",
+      "fold": "f/a\u0300\u0315",
+      "metadata": false
+    },
+    {
+      "path": "A/\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301",
+      "fold": "a/\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301",
+      "metadata": false
+    }
+  ]
+}
