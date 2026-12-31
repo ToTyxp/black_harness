@@ -30,7 +30,7 @@ func (mode literalMode) escapeWidth(tail []rune) int {
 		close := slices.IndexFunc(tail, func(r rune) bool {
 			return r == '}' || r == '\n' || r == '\'' || r == '"'
 		})
-		if close < 3 || tail[1] != '{' || tail[close] != '}' {
+		if close < 3 || tail[1] != '{' || tail[close] != '}' || !validUnicodeName(string(tail[2:close])) {
 			return -1
 		}
 		return close + 1

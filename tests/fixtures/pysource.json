@@ -4297,6 +4297,14 @@
       "valid": true,
       "cc": 1,
       "function": "build"
+    },
+    {
+      "path": "src/strings_unicode_unknown.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\N{NOT A CHARACTER NAME}\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
