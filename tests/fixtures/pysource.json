@@ -2833,6 +2833,30 @@
       "function": ""
     },
     {
+      "path": "tuplecheck30.py",
+      "source": "f(a=,)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck61.py",
+      "source": "f(a=1,b=,)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "tuplecheck78.py",
+      "source": "f((1,2),value=,)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
       "path": "literalreceiver0.py",
       "source": "obj().x, = rows\n",
       "valid": true,
@@ -3002,6 +3026,14 @@
       "function": ""
     },
     {
+      "path": "literalreceiver24.py",
+      "source": "call(a=, b=1)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
       "path": "literalreceiver25.py",
       "source": "f(a=)\n",
       "valid": false,
@@ -3028,6 +3060,14 @@
     {
       "path": "literalreceiver28.py",
       "source": "[a,,b], c = data\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "literalreceiver29.py",
+      "source": "call(x=,)\n",
       "valid": false,
       "line": 1,
       "cc": 0,

@@ -581,7 +581,7 @@ func badPair(prev, next string) bool {
 	case ")", "]", "}":
 		return needsOperand(prev) || prev == "."
 	case ",", "if":
-		return prev == "," || prev == "(" || prev == "[" || prev == "{"
+		return prev == "=" || prev == "," || prev == "(" || prev == "[" || prev == "{"
 	case "and", "or":
 		return needsOperand(prev)
 	case "*", "**":
