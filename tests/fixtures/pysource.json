@@ -867,6 +867,141 @@
       "line": 1,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "src/file0.py",
+      "source": "def inner():\n    nonlocal missing\n    return missing\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "inner"
+    },
+    {
+      "path": "src/bad.py",
+      "source": "def a():\n    global a\n    a = 1\n    return a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "a"
+    },
+    {
+      "path": "src/file2.py",
+      "source": "def f():\n    value = 1\n    global value\n    return value\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/file8.py",
+      "source": "def before():\n    pass\nfrom __future__ import annotations\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "before"
+    },
+    {
+      "path": "src/declarations0.py",
+      "source": "nonlocal x\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/declarations1.py",
+      "source": "def outer(x):\n    def inner():\n        nonlocal x\n        x += 1\n    return inner\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "src/declarations2.py",
+      "source": "def f(x):\n    global x\n    return x\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations3.py",
+      "source": "def f():\n    global x\n    x=1\n    global x\n",
+      "valid": false,
+      "line": 4,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations4.py",
+      "source": "def f():\n    if flag: value=1\n    global value\n",
+      "valid": false,
+      "line": 3,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations5.py",
+      "source": "def f():\n    obj.value = 5\n    global value\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations6.py",
+      "source": "def f():\n    for i in range(2):\n        i += 3\n    return i\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations7.py",
+      "source": "def f():\n    x=1\n    def g():\n        nonlocal x\n        return x\n    return g\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations12.py",
+      "source": "from __future__ import annotations\ndef f(): return 4",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations13.py",
+      "source": "'''doc'''\nfrom __future__ import annotations\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/declarations14.py",
+      "source": "def f():\n    from __future__ import annotations\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations15.py",
+      "source": "pass; from __future__ import annotations",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/declarations16.py",
+      "source": "from __future__ import annotations\nfrom __future__ import division\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/declarations17.py",
+      "source": "def f():\n    return 3\n    global g\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
     }
   ],
   "oracle": [

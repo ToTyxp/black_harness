@@ -47,14 +47,17 @@ type function struct {
 type scope struct {
 	fn                      *function
 	inFunction, loop, async bool
+	outerFunction           bool
+	bound                   map[string]bool
 }
 
 type analyzer struct {
-	lines     []statement
-	compile   bool
-	functions []*function
-	symbols   []declaration
-	endLine   int
+	lines                       []statement
+	compile                     bool
+	functions                   []*function
+	symbols                     []declaration
+	endLine                     int
+	preludeStarted, pastImports bool
 }
 
 func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
@@ -63,7 +66,7 @@ func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
 		return nil, err
 	}
 	p := analyzer{lines: lines, compile: compile}
-	if err = p.block(scope{}, 0, 0, 0); err != nil {
+	if err = p.block(scope{bound: map[string]bool{}}, 0, 0, 0); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -98,6 +101,9 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		if p.compile {
 			if err := checkCallKeywords(tokens); err != nil {
 				return err
+			}
+			if kind != "" {
+				p.pastImports = true
 			}
 		}
 		if !follows(previous, kind) {
@@ -204,17 +210,20 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 	args := head[1:]
 	switch kind {
 	case "def":
-		if err := p.signature(line, args); err != nil {
+		names := map[string]bool{}
+		if err := p.signature(line, args, names); err != nil {
 			return s, err
 		}
+		s.bound[args[0].text] = true
 		fn := &function{name: args[0].text, cc: 1}
 		p.functions = append(p.functions, fn)
-		return scope{fn: fn, inFunction: true, async: async}, nil
+		return scope{fn: fn, inFunction: true, async: async, bound: names, outerFunction: s.inFunction || s.outerFunction}, nil
 	case "class":
 		if len(args) == 0 || !identifier(args[0].text) {
 			return s, invalid(line, "expected class name")
 		}
-		s.inFunction, s.loop, s.async = false, false, false
+		s.bound[args[0].text] = true
+		s = scope{fn: s.fn, bound: map[string]bool{}, outerFunction: s.inFunction || s.outerFunction}
 	case "else", "try", "finally":
 		if len(args) != 0 {
 			return s, invalid(line, "unexpected text before ':'")
@@ -270,7 +279,7 @@ func identifier(s string) bool {
 	return nameStart(r) && !strings.Contains(" False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield ", " "+s+" ")
 }
 
-func (p *analyzer) signature(line int, args []token) *SyntaxError {
+func (p *analyzer) signature(line int, args []token, names map[string]bool) *SyntaxError {
 	open := atDepth(args, 0, "(")
 	if open < 1 || !identifier(args[0].text) || !validTypeParams(args[1:open]) {
 		return invalid(line, "expected function name and parameter list")
@@ -279,7 +288,7 @@ func (p *analyzer) signature(line int, args []token) *SyntaxError {
 	if close+1 < len(args) && (args[close+1].text != "->" || close+2 == len(args)) {
 		return invalid(line, "expected return annotation")
 	}
-	return p.parameters(args[open+1 : close])
+	return p.parameters(args[open+1:close], names)
 }
 
 func validTypeParams(prefix []token) bool {
@@ -309,8 +318,7 @@ func parameterEnd(args []token) int {
 	return len(args)
 }
 
-func (p *analyzer) parameters(args []token) *SyntaxError {
-	seen := map[string]bool{}
+func (p *analyzer) parameters(args []token, seen map[string]bool) *SyntaxError {
 	var slash, star, kwargs, defaulted bool
 	for len(args) > 0 {
 		end := parameterEnd(args)
@@ -373,6 +381,11 @@ func (p *analyzer) simple(s scope, tokens []token) *SyntaxError {
 		stmt := tokens[:n]
 		if err := checkSimple(stmt, s, p.compile); err != nil {
 			return err
+		}
+		if p.compile {
+			if err := p.declaration(s, stmt); err != nil {
+				return err
+			}
 		}
 		if s.fn != nil {
 			s.fn.cc += expressionCC(stmt)
