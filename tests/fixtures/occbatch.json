@@ -1,0 +1,107 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "branch": "task",
+        "slices": [
+          {
+            "slice_id": "first",
+            "intent": "fix",
+            "verify_cmd": "go test",
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            }
+          }
+        ],
+        "run_id": "batch1"
+      },
+      "expected": {
+        "run_id": "batch1",
+        "run": {
+          "base_sha": "$BASE",
+          "branch_contract": {
+            "protect": [],
+            "plan": null,
+            "goal": "",
+            "gate": "",
+            "agy_session_dir": null,
+            "base_ref": "refs/heads/main",
+            "frozen_model": null,
+            "max_effort": null,
+            "max_attempts": null,
+            "max_parallel": null,
+            "deadline_ts": null,
+            "delegation_id": null,
+            "delegation_depth": 0,
+            "allowed_scope": []
+          },
+          "child_wt": "$WORKSPACE/children/task-5e36da6717ea94aa",
+          "contract_version": 1,
+          "created_at": "$CREATED",
+          "goal": "",
+          "instance_id": "$INSTANCE",
+          "landed": null,
+          "manifest": {
+            "first": {
+              "context_refs": [],
+              "intent": "fix",
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ],
+                "protected": []
+              },
+              "verify_cmd": "go test"
+            }
+          },
+          "partial_landed": null,
+          "pending_f3_landing": null,
+          "pending_landing": null,
+          "planned_slices": [
+            "first"
+          ],
+          "requested_goal": "",
+          "run_id": "batch1",
+          "slices": {
+            "first": {
+              "attempts_used": 0,
+              "base_sha": "$BASE",
+              "generation": 1,
+              "head_sha": "$BASE",
+              "pending_f3_rebase": null,
+              "pending_rebase": null,
+              "pending_recast": null,
+              "pending_stage": null,
+              "ready": true,
+              "rounds": [],
+              "session_id": null,
+              "slice_id": "first",
+              "spec": {
+                "context_refs": [],
+                "contract_version": 1,
+                "instance_id": "$INSTANCE",
+                "intent": "fix",
+                "scope": {
+                  "allowed": [
+                    "src/**"
+                  ],
+                  "protected": []
+                },
+                "verify_cmd": "go test"
+              },
+              "spec_version": 1,
+              "staged_oid": null,
+              "staged_round_id": null,
+              "wt_real": "$WORKSPACE/batch1/wt-first"
+            }
+          },
+          "target_ref": "refs/heads/feat/task"
+        }
+      },
+      "replay_equal": true
+    }
+  ]
+}
