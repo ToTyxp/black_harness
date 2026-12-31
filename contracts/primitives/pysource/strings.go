@@ -1,19 +1,54 @@
 package pysource
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
-// escapeWidth counts runes consumed after a backslash, or returns -1 on
-// malformed input. Even a raw f-string needs braces processed separately.
-func (mode literalMode) escapeWidth(tail []rune) int {
+// CPython expands non-ASCII source to \UXXXXXXXX before unicodeescape
+// decoding. A single backslash preceding that expansion becomes \u005c.
+func unicodeEscapeSize(chars []rune) int {
+	size := 0
+	escaped := false
+	for _, r := range chars {
+		if r < utf8.RuneSelf {
+			size++
+		} else {
+			size += len(`\U00000000`)
+			if escaped {
+				size += len(`\u005c`) - 1
+			}
+		}
+		escaped = !escaped && r == '\\'
+	}
+	return size
+}
+
+func (mode literalMode) escapeError(before, consumed []rune, line int, reason string, spec bool) *SyntaxError {
+	if mode.binary {
+		return invalid(line, fmt.Sprintf(`(value error) invalid \x escape at position %d`, len(before)))
+	}
+	start := unicodeEscapeSize(before)
+	end := start + unicodeEscapeSize(consumed)
+	message := fmt.Sprintf("'unicodeescape' codec can't decode bytes in position %d-%d: %s", start, end, reason)
+	// A format specification propagates the decoder's own unlocated error.
+	if spec {
+		return &SyntaxError{Message: message, noLocation: true}
+	}
+	return invalid(line, "(unicode error) "+message)
+}
+
+// Return the number of runes consumed after the backslash, including only
+// the hex digits that actually belong to a malformed escape.
+func (mode literalMode) escapeWidth(tail []rune) (int, string) {
 	if len(tail) == 0 || mode.formatted && (tail[0] == '{' || tail[0] == '}') {
-		return 0
+		return 0, ""
 	}
 	if mode.raw {
-		return 1
+		return 1, ""
 	}
 	// Byte strings accept hex escapes but leave Unicode escapes as text.
 	var digits int
@@ -25,24 +60,39 @@ func (mode literalMode) escapeWidth(tail []rune) int {
 	case !mode.binary && tail[0] == 'U':
 		digits = 8
 	case !mode.binary && tail[0] == 'N':
-		// The braces belong to the named character, even inside an f-string.
-		// Never take a closing brace from a later literal.
-		close := slices.IndexFunc(tail, func(r rune) bool {
-			return r == '}' || r == '\n' || r == '\'' || r == '"'
-		})
-		if close < 3 || tail[1] != '{' || tail[close] != '}' || !validUnicodeName(string(tail[2:close])) {
-			return -1
-		}
-		return close + 1
+		return mode.namedEscape(tail)
 	default:
-		return 1
+		return 1, ""
 	}
-	if len(tail) <= digits {
-		return -1
+	n := 1
+	for n <= digits && n < len(tail) && strings.ContainsRune("0123456789abcdefABCDEF", tail[n]) {
+		n++
 	}
-	value, err := strconv.ParseUint(string(tail[1:1+digits]), 16, 32)
-	if err != nil || value > utf8.MaxRune {
-		return -1
+	if n <= digits {
+		return n, fmt.Sprintf(`truncated \%c%s escape`, tail[0], strings.Repeat("X", digits))
 	}
-	return 1 + digits
+	value, _ := strconv.ParseUint(string(tail[1:n]), 16, 32)
+	if value > utf8.MaxRune {
+		return n, "illegal Unicode character"
+	}
+	return n, ""
+}
+
+func (mode literalMode) namedEscape(tail []rune) (int, string) {
+	const malformed = `malformed \N character escape`
+	if len(tail) < 2 || tail[1] != '{' {
+		return 1, malformed
+	}
+	// The braces belong to this named character, even in an f-string.
+	close := slices.IndexFunc(tail, func(r rune) bool { return r == '}' || r == '\n' || r == mode.quote })
+	if close < 0 {
+		return len(tail), malformed
+	}
+	if close == 2 || tail[close] != '}' {
+		return close, malformed
+	}
+	if !validUnicodeName(string(tail[2:close])) {
+		return close + 1, "unknown Unicode character name"
+	}
+	return close + 1, ""
 }

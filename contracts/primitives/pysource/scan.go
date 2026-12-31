@@ -94,10 +94,12 @@ func checkLiteralGroups(tokens []token) *SyntaxError {
 
 type literalMode struct {
 	raw, binary, formatted bool
+	quote                  rune
 }
 
 func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, int, int, *SyntaxError) {
 	q := chars[0]
+	mode.quote = q
 	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
 	start := line
 	cc := 0
@@ -105,14 +107,20 @@ func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, i
 	if triple {
 		i = 3
 	}
+	var badEscape *SyntaxError
+	segment, segmentLine := i, line
 	for ; i < len(chars); i++ {
 		switch chars[i] {
 		case '{', '}':
 			if !mode.formatted {
 				continue
 			}
+			if badEscape != nil {
+				return 0, line, 0, badEscape
+			}
 			if i+1 < len(chars) && chars[i+1] == chars[i] {
 				i++
+				segment, segmentLine = i+1, line
 				continue
 			}
 			if chars[i] == '}' {
@@ -125,10 +133,11 @@ func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, i
 			cc += decisions
 			line += strings.Count(string(chars[i+1:i+1+n]), "\n")
 			i += n
+			segment, segmentLine = i+1, line
 		case '\\':
-			n := mode.escapeWidth(chars[i+1:])
-			if n < 0 {
-				return 0, line, 0, invalid(start, "invalid string escape")
+			n, reason := mode.escapeWidth(chars[i+1:])
+			if reason != "" && badEscape == nil {
+				badEscape = mode.escapeError(chars[segment:i], chars[i+1:i+1+n], segmentLine, reason, false)
 			}
 			i += n
 			if n == 1 && chars[i] == '\n' {
@@ -140,12 +149,16 @@ func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, i
 			}
 			line++
 		case q:
-			if !triple {
-				return i + 1, line, cc, nil
+			if triple && (i+2 >= len(chars) || chars[i+1] != q || chars[i+2] != q) {
+				continue
 			}
-			if i+2 < len(chars) && chars[i+1] == q && chars[i+2] == q {
-				return i + 3, line, cc, nil
+			if mode.binary && !asciiByteLiteral(chars[:i]) {
+				return 0, line, 0, invalid(start, "bytes can only contain ASCII literal characters")
 			}
+			if triple {
+				i += 2
+			}
+			return i + 1, line, cc, badEscape
 		}
 	}
 	return 0, line, 0, invalid(start, "unterminated string literal")
@@ -236,9 +249,6 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 			n, end, cc, err := quoted(chars[start:], line, mode, &t.interpolations)
 			if err != nil {
 				return nil, err
-			}
-			if t.bytesLiteral && !asciiByteLiteral(chars[start:start+n]) {
-				return nil, invalid(line, "bytes can only contain ASCII literal characters")
 			}
 			t.literalStart = line
 			line, i = end, start+n

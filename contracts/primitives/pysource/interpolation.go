@@ -9,13 +9,14 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 	end := -1
 	cc := 0
 	var formatFields [][]token
+	var segment int
 	fieldLine, counted := line, 0
 	for i := 0; i < len(chars); i++ {
 		c := chars[i]
 		if end >= 0 && c == '\\' {
-			n := mode.escapeWidth(chars[i+1:])
-			if n < 0 {
-				return 0, 0, invalid(line, "invalid string escape")
+			n, reason := mode.escapeWidth(chars[i+1:])
+			if reason != "" {
+				return 0, 0, mode.escapeError(chars[segment:i], chars[i+1:i+1+n], line, reason, true)
 			}
 			i += n
 			continue
@@ -29,6 +30,7 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 			}
 			cc += child
 			i += n
+			segment = i + 1
 			continue
 		}
 		if end >= 0 && c != '}' {
@@ -53,6 +55,10 @@ func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (i
 					return 0, 0, invalid(line, "invalid conversion character")
 				}
 				end = i
+				segment = i + 1
+				if c == '!' {
+					segment = i + 3
+				}
 			}
 		case '}':
 			if depth > 0 {
