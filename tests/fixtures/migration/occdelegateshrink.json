@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_delegations.py"],
+  "fixture": "tests/fixtures/occdelegateshrink.json",
+  "contract": "TestOCCDelegateShrinkContract",
+  "integration": "tests/integration/occdelegateshrink_test.go"
+}
