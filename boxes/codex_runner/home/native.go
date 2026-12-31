@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/primitives/jsonstrict"
@@ -69,8 +70,11 @@ func InheritedEffort(home string) *string {
 	return &value
 }
 
+// Python str.strip also treats the four ASCII information separators as space.
+func modelWhitespace(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
+
 func InheritedModel(home string) *string {
-	value := strings.TrimSpace(effectiveValue(home, "model"))
+	value := strings.TrimFunc(effectiveValue(home, "model"), modelWhitespace)
 	if value == "" {
 		return nil
 	}

@@ -30,6 +30,10 @@
     {"name":"big-positive","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=9223372036854775808\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775808\n"},
     {"name":"big-negative","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=-9223372036854775809\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = -9223372036854775809\n"},
     {"name":"big-hex","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=0x8000_0000_0000_0000\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775808\n"},
-    {"name":"unrounded","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=9223372036854775809\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775809\n"}
+    {"name":"unrounded","input":"profile='work'\n[profiles.work]\nmodel='chosen'\nmodel_context_window=9223372036854775809\n","model":"chosen","effort":null,"rendered":"profile = \"work\"\n[profiles.work]\nmodel = \"chosen\"\nmodel_context_window = 9223372036854775809\n"},
+    {"name":"unicode-trim","input":"model=\"\\u001cexample\\u001c\"\n","model":"example","effort":null,"rendered":"model = \"\\u001cexample\\u001c\"\n"},
+    {"name":"unicode-empty","input":"model=\"\\u001c\\u001d\\u001e\\u001f\"\n","model":null,"effort":null,"rendered":"model = \"\\u001c\\u001d\\u001e\\u001f\"\n"},
+    {"name":"unicode-profile","input":"profile='chosen'\nmodel='outer'\n[profiles.chosen]\nmodel=\"\\u001d\"\n","model":null,"effort":null,"rendered":"model = \"outer\"\nprofile = \"chosen\"\n[profiles.chosen]\nmodel = \"\\u001d\"\n"},
+    {"name":"unicode-nested","input":"profile='chosen'\n[profiles.chosen]\nmodel=\"\\u001f  example  \\u001e\"\n","model":"example","effort":null,"rendered":"profile = \"chosen\"\n[profiles.chosen]\nmodel = \"\\u001f  example  \\u001e\"\n"}
   ]
 }
