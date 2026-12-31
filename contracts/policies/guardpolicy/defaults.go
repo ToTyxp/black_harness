@@ -1,7 +1,7 @@
 package guardpolicy
 
-// Frozen from guard-policy.json at 34b70c13.
-const defaults = `{
+// DefaultJSON is the exact release policy from guard-policy.json at 34b70c13.
+const DefaultJSON = `{
   "schema_version": 1,
   "limits": {
     "max_blob_bytes": 2097152,

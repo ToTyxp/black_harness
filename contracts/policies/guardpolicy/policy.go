@@ -13,7 +13,7 @@ import (
 )
 
 // Default returns a fresh snapshot so callers cannot change another role's policy.
-func Default() GuardPolicy        { return mustParse(defaults) }
+func Default() GuardPolicy        { return mustParse(DefaultJSON) }
 func GetGuardPolicy() GuardPolicy { return Default() }
 
 func mustParse(data string) GuardPolicy {
