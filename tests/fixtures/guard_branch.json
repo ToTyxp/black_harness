@@ -1,0 +1,150 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "command_policy.inspect_shell",
+  "cwd": "/example",
+  "cases": [
+    {
+      "command": "git merge topic",
+      "role": "deputy",
+      "denied": "Deputies cannot merge, rewrite history or publish Git refs.",
+      "rule": "guard:deputy.git_denied"
+    },
+    {
+      "command": "git pull",
+      "role": "deputy",
+      "denied": "Deputies cannot merge, rewrite history or publish Git refs.",
+      "rule": "guard:deputy.git_denied"
+    },
+    {
+      "command": "git merge topic && git add file",
+      "role": "squad_lead",
+      "denied": "Git merge, restore, and reset require a separate write command to check branch protection.",
+      "rule": ""
+    },
+    {
+      "command": "git merge topic && echo ok > report",
+      "role": "squad_lead",
+      "denied": "Git merge, restore, and reset require a separate write command to check branch protection.",
+      "rule": ""
+    },
+    {
+      "command": "git restore file && git add file",
+      "role": "squad_lead",
+      "protect": [
+        "docs"
+      ],
+      "denied": "Git merge, restore, and reset require a separate write command to check branch protection.",
+      "rule": ""
+    },
+    {
+      "command": "git reset file && touch docs",
+      "role": "squad_lead",
+      "protect": [
+        "docs"
+      ],
+      "denied": "Git merge, restore, and reset require a separate write command to check branch protection.",
+      "rule": ""
+    },
+    {
+      "command": "file --compile docs",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "file --dec docs",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "file -z docs",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "file docs",
+      "role": "squad_lead",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "printf -v result",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "rg --pre arg",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "find . -delete",
+      "role": "squad_lead",
+      "denied": "Shell program is outside the branch policy.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "rg words docs",
+      "role": "squad_lead",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "env CI=yes make check",
+      "role": "squad_lead",
+      "frozen": true,
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "CI=on make check",
+      "role": "squad_lead",
+      "frozen": true,
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "env CI=yes make check",
+      "role": "squad_lead",
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "env make check",
+      "role": "squad_lead",
+      "frozen": true,
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "CDPATH=x make check",
+      "role": "squad_lead",
+      "frozen": true,
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "echo *.md",
+      "role": "squad_lead",
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "command -- echo test",
+      "role": "squad_lead",
+      "frozen": true,
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "command": "echo ok &",
+      "role": "squad_lead",
+      "denied": "Branch locks require inspectable shell commands.",
+      "rule": "guard:host.branch_protect"
+    }
+  ]
+}
