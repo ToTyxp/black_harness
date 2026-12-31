@@ -5,14 +5,11 @@ import (
 	"slices"
 
 	"bbx-go/assembly/container"
+	"bbx-go/assembly/defaults"
 	"bbx-go/contracts/cli/grammar"
+	"bbx-go/contracts/ports/ledger"
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
-)
-
-const (
-	statusRecentLimit  = 5
-	statusHistoryLimit = 50
 )
 
 func statusHistory(args grammar.Namespace) bool {
@@ -57,9 +54,9 @@ func probeStatus(rt *container.RuntimeContainer, args grammar.Namespace, payload
 		}
 	}
 	if Flag(args, "stats") {
-		limit := statusRecentLimit
+		limit := defaults.StatusRecentLimit
 		if statusHistory(args) {
-			limit = statusHistoryLimit
+			limit = ledger.DefaultSummaryLimit
 		}
 		stats, err := rt.Ledger.SummarizeRecent("", limit)
 		if err != nil {

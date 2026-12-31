@@ -301,6 +301,65 @@
       "code": 1,
       "history_arg": null,
       "limit": 50
+    },
+    {
+      "profile": "mcp",
+      "history": true,
+      "repo": null,
+      "pool": false,
+      "probe": false,
+      "stats": true,
+      "payload": {
+        "ok": false,
+        "contract_version": "16.0",
+        "proxy_ok": true,
+        "codex_bin": "bin",
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        },
+        "detail": "test",
+        "ledger_stats": {
+          "total_events": 7,
+          "anomaly_count": 1,
+          "recent_anomalies": [
+            {
+              "kind": "one"
+            }
+          ],
+          "avg_tok_per_sec": null,
+          "cache_hit_rate": null
+        }
+      },
+      "code": 1,
+      "history_arg": null,
+      "limit": 50
     }
   ]
 }

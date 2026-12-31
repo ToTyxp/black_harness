@@ -11,6 +11,7 @@ import (
 const (
 	MCPOutputLimitBytes  = receipt.MCPOutputLimitBytes
 	MCPPreviewBytes      = receipt.MCPPreviewBytes
+	StatusRecentLimit    = 5
 	HookTimeoutSec       = 10
 	ConfirmTimeoutSec    = 90
 	CodexGuardTimeoutSec = ConfirmTimeoutSec + 20

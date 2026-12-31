@@ -73,7 +73,7 @@ func TestCLIStatusContract(t *testing.T) {
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Baseline != "34b70c13aa33e8052f001f2d97695b91aea87f88" || len(fixture.Cases) == 0 {
+	if fixture.Baseline != "34b70c13aa33e8052f001f2d97695b91aea87f88" || len(fixture.Cases) != 8 {
 		t.Fatal("missing status oracle")
 	}
 	speed, ratio := 7.5, 0.5
