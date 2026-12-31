@@ -1,0 +1,103 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": {
+        "handoff": false,
+        "repo": "/repo",
+        "run_id": "r"
+      },
+      "command": "land-batch",
+      "event_id": "land-event",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "advanced": true,
+          "landed_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "partial": false,
+          "run_id": "r",
+          "preflight_event_id": "land-event"
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "land_batch",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "advanced": true,
+        "landed_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "partial": false,
+        "run_id": "r"
+      },
+      "port_exit": 0
+    },
+    {
+      "args": {
+        "handoff": true,
+        "repo": "/repo",
+        "run_id": "r"
+      },
+      "command": "land-batch",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "advanced": false,
+          "partial": true,
+          "pending_slices": [
+            "s"
+          ],
+          "run_id": "r"
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "land_batch",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "advanced": false,
+        "partial": true,
+        "pending_slices": [
+          "s"
+        ],
+        "run_id": "r"
+      },
+      "port_exit": 0
+    }
+  ],
+  "source": "assembly.bbx_cli handler via frozen ports (duration_ms normalized separately)"
+}

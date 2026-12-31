@@ -1,0 +1,8 @@
+{
+  "package": "assembly/cli",
+  "suite": "assembly-occ-delivery",
+  "source": ["assembly/bbx_cli.py"],
+  "fixture": "tests/fixtures/cli_land.json",
+  "contract": "TestCLILandBatchContract",
+  "integration": "tests/integration/cli_land_test.go"
+}
