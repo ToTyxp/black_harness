@@ -49,17 +49,35 @@ export function decodeShellWord(raw, { delimiter = false } = {}) {
 // operators remain visible even when they occur before the first command.
 export function splitShellCommands(source) {
   const commands = [];
-  let tokens = [], pending = '', valid = true, cursor = 0, openParens = 0;
+  let tokens = [], pending = '', valid = true, cursor = 0, openParens = 0, lineHeredocs = [];
   const flush = separator => {
     const closeParens = Number(separator === ')');
     if (!tokens.length && separator && separator !== '\n') valid = false;
+    let cmd = null;
     if (tokens.length || pending || openParens || closeParens || !valid) {
-      commands.push({ tokens, separator, openParens, closeParens, syntaxOk: valid && !pending, heredocBodies: [] });
+      cmd = { tokens, separator, openParens, closeParens, syntaxOk: valid && !pending, heredocBodies: [] };
+      commands.push(cmd);
     }
+    for (const hd of lineHeredocs) hd.command ??= cmd;
     tokens = [];
     pending = '';
     valid = true;
     openParens = 0;
+    if (separator === '\n' && lineHeredocs.length) {
+      while (cursor < source.length && lineHeredocs.length) {
+        const nl = source.indexOf('\n', cursor);
+        const rawLine = nl < 0 ? source.slice(cursor) : source.slice(cursor, nl);
+        cursor = nl < 0 ? source.length : nl + 1;
+        const hd = lineHeredocs[0];
+        const check = hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+        if (check === hd.delimiter) { lineHeredocs.shift(); continue; }
+        hd.command?.heredocBodies.push(rawLine);
+      }
+      if (lineHeredocs.length) {
+        for (const hd of lineHeredocs) if (hd.command) hd.command.syntaxOk = false;
+        lineHeredocs = [];
+      }
+    }
   };
   while (cursor < source.length) {
     if (source[cursor] === ' ' || source[cursor] === '\t') { cursor++; continue; }
@@ -74,7 +92,15 @@ export function splitShellCommands(source) {
       pending = redirect;
     } else if (word !== undefined) {
       if (word === '\\\n') continue;
-      tokens.push({ raw: word, redirect: pending, isHeredoc: /^\d*<<-?$/.test(pending) });
+      const isHeredoc = /^\d*<<-?$/.test(pending);
+      if (isHeredoc) {
+        lineHeredocs.push({
+          command: null,
+          delimiter: decodeShellWord(word, { delimiter: true }).value,
+          stripTabs: pending.includes('-'),
+        });
+      }
+      tokens.push({ raw: word, redirect: pending, isHeredoc });
       pending = '';
     } else if (separator !== undefined) {
       if (separator === '(' && !tokens.length && !pending) openParens++;
@@ -82,6 +108,7 @@ export function splitShellCommands(source) {
     }
   }
   flush('');
+  if (lineHeredocs.length && commands.length) commands.at(-1).syntaxOk = false;
   if (commands.at(-1)?.separator === '&&') commands.at(-1).syntaxOk = false;
   return commands;
 }
@@ -251,10 +278,14 @@ function directBbx(words) {
 // reporting, including paths embedded in scripts and --option=value arguments.
 const embeddedPath = /(?:^|[\s'"`(,=;:])((?:file:\/\/\/|~\/|\/|\.\.?\/|[\w.-]+\/)[^'"`\s(),;]*)/g;
 const nonFileUrl = /\b(?!file:\/\/)[a-z][a-z0-9+.-]*:\/\/[^\s'"`(),;]*/gi;
+const systemBinPrefixRe = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/bin)\//;
 function collectEvidence(words, seg, { includeFirst = false } = {}) {
   const paths = new Set(seg.readOps);
   for (const [index, word] of words.entries()) {
     const v = word.value;
+    if (!includeFirst && index === 0 && !word.hasGlob && systemBinPrefixRe.test(v) && !/[\s'"`(),;=:]/.test(v)) {
+      continue;
+    }
     if (word.hasGlob && word.globDir) seg.globDirs.push(word.globDir);
     if (!word.hasGlob && !v.startsWith('-') && (includeFirst || index || v.includes('/')) &&
         (/^(?:\/|~\/|\.\.?\/|file:\/\/)/.test(v) || /^[\w.@+-]+(?:\/[\w.@+-]+)*$/.test(v))) {
@@ -266,6 +297,10 @@ function collectEvidence(words, seg, { includeFirst = false } = {}) {
     if (relAttached) paths.add(relAttached[1]);
     const relAttached2 = /^-[A-Za-z]{2}([A-Za-z0-9._@-]+\/.+)$/.exec(v);
     if (relAttached2) paths.add(relAttached2[1]);
+    const dotAttached = /^-[A-Za-z]{1,2}([A-Za-z0-9_-]*\.[A-Za-z0-9._-]+)$/.exec(v);
+    if (dotAttached) paths.add(dotAttached[1]);
+    const fAttached = /^-[A-Za-z]*f([A-Za-z0-9._-]+)$/.exec(v);
+    if (fAttached) paths.add(fAttached[1]);
     const eq = v.indexOf('=');
     if (eq > 0 && /^[\w./~@+-]+$/.test(v.slice(eq + 1))) paths.add(v.slice(eq + 1));
     const scan = v.replace(nonFileUrl, ' ');
@@ -322,6 +357,7 @@ export function inspectShellSegments(line) {
       if (rawBbx(joined) || rawBbx(joined.replace(/\\\n|['"\\]/g, ''))) hasBbx = true;
     }
     if (direct && (commands.length !== 1 || cmd.separator || words.length !== all.length || !words.every(plain))) valid = false;
+    if (cmd.heredocBodies?.length) valid = false;
     if (!valid || !recognized) {
       unverified = true;
       for (const word of all) {
@@ -332,6 +368,9 @@ export function inspectShellSegments(line) {
       if (!recognized) {
         const evidenceWords = all.filter(word => !word.consumed && !word.badRedirect);
         if (evidenceWords.length) collectEvidence(evidenceWords, seg);
+      }
+      for (const bodyLine of cmd.heredocBodies ?? []) {
+        collectEvidence([{ value: bodyLine, raw: bodyLine, hasGlob: false }], seg);
       }
     }
     // Literal BBX argv is validated by cliTool against its own command contract.
@@ -398,6 +437,18 @@ export async function evaluateShellCalls({
     const initialCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
     if (!initialCwd) unverified = true;
     else apply(await verifyTargetPath(initialCwd, false));
+    const maxBranchCwds = 8;
+    const dedupCwds = list => {
+      const uniq = [...new Set(list)];
+      if (uniq.length > maxBranchCwds) {
+        unverified = true;
+        const kept = initialCwd && uniq.includes(initialCwd)
+          ? [initialCwd, ...uniq.filter(c => c !== initialCwd).slice(0, maxBranchCwds - 1)]
+          : uniq.slice(0, maxBranchCwds);
+        return new Set([...kept, null]);
+      }
+      return new Set(uniq.length ? uniq : [null]);
+    };
     let entryCwds = new Set([initialCwd]);
     let pendingTrueCwds = new Set();
     let pendingFalseCwds = new Set();
@@ -405,9 +456,9 @@ export async function evaluateShellCalls({
     for (const seg of call.segments ?? []) {
       for (let k = 0; k < (seg.openParens ?? 0); k++) {
         cwdStack.push({
-          entryCwds: new Set(entryCwds),
-          pendingTrueCwds: new Set(pendingTrueCwds),
-          pendingFalseCwds: new Set(pendingFalseCwds),
+          entryCwds: [...entryCwds],
+          pendingTrueCwds: [...pendingTrueCwds],
+          pendingFalseCwds: [...pendingFalseCwds],
         });
         pendingTrueCwds = new Set();
         pendingFalseCwds = new Set();
@@ -451,20 +502,18 @@ export async function evaluateShellCalls({
         }
       }
       if (seg.separator === '&&') {
-        entryCwds = new Set([...pendingTrueCwds, ...segTrueCwds]);
-        pendingFalseCwds = new Set([...pendingFalseCwds, ...segFalseCwds]);
+        entryCwds = dedupCwds([...pendingTrueCwds, ...segTrueCwds]);
+        pendingFalseCwds = dedupCwds([...pendingFalseCwds, ...segFalseCwds]);
         pendingTrueCwds = new Set();
       } else if (seg.separator === '||') {
-        entryCwds = new Set([...pendingFalseCwds, ...segFalseCwds]);
-        pendingTrueCwds = new Set([...pendingTrueCwds, ...segTrueCwds]);
+        entryCwds = dedupCwds([...pendingFalseCwds, ...segFalseCwds]);
+        pendingTrueCwds = dedupCwds([...pendingTrueCwds, ...segTrueCwds]);
         pendingFalseCwds = new Set();
       } else {
-        entryCwds = new Set([...pendingTrueCwds, ...pendingFalseCwds, ...segTrueCwds, ...segFalseCwds]);
+        entryCwds = dedupCwds([...pendingTrueCwds, ...pendingFalseCwds, ...segTrueCwds, ...segFalseCwds]);
         pendingTrueCwds = new Set();
         pendingFalseCwds = new Set();
       }
-      // Keep checking absolute operands even when no successful cwd is known.
-      if (!entryCwds.size) entryCwds.add(null);
     }
     if (cwdStack.length) unverified = true;
   }
