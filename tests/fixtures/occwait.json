@@ -1,0 +1,213 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "run": {
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/feat/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "feat/topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "UNKNOWN",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null,
+              "detail": "stop"
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "rounds": []
+          }
+        }
+      },
+      "result": {
+        "ok": false,
+        "lease_id": "L",
+        "request_id": "R",
+        "branch": "feat/topic",
+        "instance_id": "I",
+        "run_id": "run",
+        "slice_id": "one",
+        "generation": 1,
+        "state": "UNKNOWN",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "A",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": null,
+        "manifest_sha256": null,
+        "job_pid": 0,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "stop"
+      }
+    },
+    {
+      "run": {
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/feat/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "feat/topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ESCALATED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null,
+              "detail": "stop"
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "rounds": []
+          }
+        }
+      },
+      "result": {
+        "ok": false,
+        "lease_id": "L",
+        "request_id": "R",
+        "branch": "feat/topic",
+        "instance_id": "I",
+        "run_id": "run",
+        "slice_id": "one",
+        "generation": 1,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "A",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": null,
+        "manifest_sha256": null,
+        "job_pid": 0,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "stop",
+        "reason": "stop"
+      }
+    },
+    {
+      "run": {
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/feat/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "feat/topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ABORTED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null,
+              "detail": "stop"
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "rounds": []
+          }
+        }
+      },
+      "result": {
+        "ok": false,
+        "lease_id": "L",
+        "request_id": "R",
+        "branch": "feat/topic",
+        "instance_id": "I",
+        "run_id": "run",
+        "slice_id": "one",
+        "generation": 1,
+        "state": "ABORTED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "attempt_id": "A",
+        "created_ts": 0.0,
+        "updated_ts": 0.0,
+        "candidate_oid": null,
+        "manifest_sha256": null,
+        "job_pid": 0,
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "detail": "stop"
+      }
+    }
+  ]
+}
