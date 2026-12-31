@@ -21,10 +21,16 @@ func reclaimableChild(repo, path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	anchor, e1 := Line(repo, "for-each-ref", "--count=1", "--contains", head, "refs/heads/", "refs/tags/")
-	clean, e2 := Clean(path, head, false)
-	other, e3 := Output(path, "ls-files", "--others", "-z")
-	return anchor != "" && clean && len(other) == 0, errors.Join(e1, e2, e3)
+	anchor, err := Line(repo, "for-each-ref", "--count=1", "--contains", head, "refs/heads/", "refs/tags/")
+	if err != nil || anchor == "" {
+		return false, err
+	}
+	clean, err := Clean(path, head, false)
+	if err != nil || !clean {
+		return false, err
+	}
+	other, err := Output(path, "ls-files", "--others", "-z")
+	return len(other) == 0, err
 }
 
 func (out gcReport) collectChildren(repo string, state *State, v gcOwnership, deputies map[string]bool, trees []WorktreeEntry, apply bool) error {

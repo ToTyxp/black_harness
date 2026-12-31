@@ -89,3 +89,15 @@ func TestGCReservedChildren(t *testing.T) {
 		t.Fatal("missing child HEAD accepted")
 	}
 }
+
+func TestGCUnanchoredChild(t *testing.T) {
+	repo, _ := cowRepo(t, "main", "base")
+	oid := cowGit(t, repo, "-c", "user.name=test", "-c", "user.email=x@example.invalid", "commit-tree", "HEAD^{tree}", "-m", "unanchored")
+	child := filepath.Join(t.TempDir(), "child")
+	cowGit(t, repo, "worktree", "add", "--detach", child, oid)
+	index := cowGit(t, child, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	cowOK(t, os.WriteFile(index, []byte("invalid"), 0600))
+	if ok, err := reclaimableChild(repo, child); ok || err != nil {
+		t.Fatalf("unanchored child was examined: %t %v", ok, err)
+	}
+}
