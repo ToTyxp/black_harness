@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_delegations.py"],
+  "fixture": "tests/fixtures/occdelegateopen.json",
+  "contract": "TestOCCDelegateOpenContract",
+  "integration": "tests/integration/occdelegateopen_test.go"
+}
