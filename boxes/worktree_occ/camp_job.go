@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
 	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
@@ -84,8 +83,7 @@ func (j campJob) finishFailure(events *worktree.WorkerEvents, started time.Time,
 		}
 		key = ordered[len(ordered)-1]
 	}
-	_, err = events.Finish(request.Repo, runner.TurnResult{ExitCode: 1, Reason: reason}, leaseTime()-time.Since(started).Seconds(), &key)
-	return err
+	return finishSyntheticFailure(events, request.Repo, reason, leaseTime()-time.Since(started).Seconds(), &key)
 }
 
 func (j campJob) execute(dispatch func(RoundRequest) (map[string]any, error), events *worktree.WorkerEvents) (out map[string]any, err error) {

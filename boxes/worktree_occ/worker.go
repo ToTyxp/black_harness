@@ -43,13 +43,20 @@ func workerFailure(turn runner.TurnResult, err error) runner.TurnResult {
 	return turn
 }
 
-func workerCallFailure(session *string, err error) runner.TurnResult {
+func (w *workerDispatch) callWorker(quota *WorkerBudget, req runner.TurnRequest, session *string) (runner.TurnResult, error) {
+	if _, err := quota.ReserveAttempt(nil); err != nil {
+		return runner.TurnResult{}, err
+	}
+	result, err := w.rounds.workerTurn(req)
+	if err == nil {
+		return result, nil
+	}
 	var e *vocab.BbxError
 	if !errors.As(err, &e) {
-		return runner.TurnResult{ExitCode: vocab.TempFailureExitCode, SessionID: session, Reason: "TURN_INTERRUPTED", Detail: err.Error(), StartUnknown: true}
+		return runner.NewTurnResult(runner.TurnResult{ExitCode: vocab.TempFailureExitCode, SessionID: session, Reason: "TURN_INTERRUPTED", Detail: err.Error(), StartUnknown: true})
 	}
 	uncertain := e.Phase != "preflight" && e.Phase != "budget" && e.Phase != "ledger"
-	return workerFailure(runner.TurnResult{SessionID: session, StartUnknown: uncertain}, e)
+	return workerFailure(runner.TurnResult{SessionID: session, StartUnknown: uncertain}, e), nil
 }
 
 func continuationReservation(attempt map[string]any, number int) map[string]any {
@@ -115,14 +122,9 @@ func (w *workerDispatch) turn(policy modelpolicy.WorkerContextPolicy, prompt str
 		binding = &b
 		return nil
 	}
-	var result runner.TurnResult
-	if _, err := quota.ReserveAttempt(nil); err != nil {
+	result, err := w.callWorker(quota, req, session)
+	if err != nil {
 		result = workerFailure(runner.TurnResult{}, err)
-	} else {
-		result, err = w.rounds.workerTurn(req)
-		if err != nil {
-			result = workerCallFailure(session, err)
-		}
 	}
 	quota.mu.Lock()
 	result = checkWorkerBinding(result, binding, number)

@@ -55,6 +55,9 @@ func TestOCCAttemptsContract(t *testing.T) {
 			if repo != "repo" || started <= 0 {
 				t.Fatal("missing event identity")
 			}
+			if turn.Reason == "tier_retry" && turn.Phase != "turn" || turn.Reason == "NO_COMMITS" && turn.Phase != "" {
+				t.Errorf("unexpected event %s phase=%q", turn.Reason, turn.Phase)
+			}
 			receipts = append(receipts, *key+"="+turn.Reason)
 			return "recorded", nil
 		},

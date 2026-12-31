@@ -90,7 +90,7 @@ func TestOCCJobEvents(t *testing.T) {
 	failed := func(RoundRequest) (map[string]any, error) { return nil, vocab.NewError("dispatch", "FAILED", "reason") }
 	finishCount := 0
 	events := &worktree.WorkerEvents{Finish: func(repo string, result runner.TurnResult, started float64, key *string) (string, error) {
-		if repo != "repo" || result.Reason != "FAILED" || result.ExitCode != 1 || result.OK || started <= 0 || key == nil || *key != "A" {
+		if repo != "repo" || result.Reason != "FAILED" || result.Phase != "turn" || result.ExitCode != 1 || result.OK || started <= 0 || key == nil || *key != "A" {
 			t.Fatal("wrong finish evidence", result, key)
 		}
 		finishCount++

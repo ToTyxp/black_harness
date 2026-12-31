@@ -111,6 +111,16 @@ func authorizationOutcome(turn runner.TurnResult, key string) string {
 	return "unused"
 }
 
+// Only synthetic failures need a fresh turn. Forward a worker's actual
+// receipt unchanged, including any explicitly supplied phase.
+func finishSyntheticFailure(events *worktree.WorkerEvents, repo, reason string, started float64, key *string) error {
+	turn, err := runner.NewTurnResult(runner.TurnResult{ExitCode: 1, Reason: reason})
+	if err == nil {
+		_, err = events.Finish(repo, turn, started, key)
+	}
+	return err
+}
+
 func (q *WorkerBudget) Settle(turn runner.TurnResult) (runner.TurnResult, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -148,7 +158,7 @@ func (q *WorkerBudget) Settle(turn runner.TurnResult) (runner.TurnResult, error)
 		for i, id := range q.order {
 			key = id
 			if i+1 < len(q.order) {
-				if _, err := q.events.Finish(q.repo, runner.TurnResult{ExitCode: 1, Reason: "tier_retry"}, start, &id); err != nil {
+				if err := finishSyntheticFailure(q.events, q.repo, "tier_retry", start, &id); err != nil {
 					return turn, err
 				}
 			}

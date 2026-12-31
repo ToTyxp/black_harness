@@ -10,6 +10,7 @@ import (
 
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/runner"
+	"bbx-go/contracts/ports/worktree"
 	"bbx-go/contracts/primitives/batchedits"
 	"bbx-go/vocab"
 )
@@ -35,6 +36,7 @@ func workerFixture(t *testing.T, repo string) *workerDispatch {
 func workerString(s string) *string { return &s }
 
 func TestOCCWorkerContract(t *testing.T) {
+	t.Run("interrupted callback", testWorkerInterruption)
 	fixture, err := ReadJSON("../../tests/fixtures/occ_worker.json")
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +110,43 @@ func TestOCCWorkerContract(t *testing.T) {
 	roundFailure(t, firstBind(runner.PoolBinding{}), "LEASE_MISMATCH")
 }
 
+func testWorkerInterruption(t *testing.T) {
+	init, repo := engineRepo(t)
+	var event runner.TurnResult
+	events := &worktree.WorkerEvents{
+		Preflight: func(string, string) (string, error) { return "fixed", nil },
+		Finish: func(_ string, turn runner.TurnResult, _ float64, _ *string) (string, error) {
+			event = turn
+			return "recorded", nil
+		},
+	}
+	calls := 0
+	e := NewWorktreeOccEngine(func(runner.TurnRequest) (runner.TurnResult, error) {
+		calls++
+		return runner.TurnResult{}, errors.New("fixed failure")
+	}, EngineOptions{ConfigDir: init.ConfigDir, WorkerEvents: events})
+	id, sid := "example", "direct"
+	_, err := e.BatchInit(repo, worktree.BatchInitOptions{Branch: "task", RunID: &id, Slices: []map[string]any{{
+		"slice_id": sid, "intent": "Create result", "scope": map[string]any{"allowed": []string{"result"}}, "verify_cmd": "test -s result",
+	}}})
+	stateMust(t, err)
+	result, err := e.RunSlice(repo, id, sid, worktree.RunSliceOptions{})
+	stateMust(t, err)
+	status, err := e.Status(repo, worktree.StatusOptions{RunID: &id, SliceID: &sid})
+	stateMust(t, err)
+	saved := Latest(rowMap(rowMap(rowMap(status["run"])["slices"])[sid]))
+	for _, attempt := range []map[string]any{result, saved} {
+		turn := rowMap(attempt["turn"])
+		if turn["phase"] != "turn" || turn["exit_code"] != vocab.TempFailureExitCode || turn["reason"] != "TURN_INTERRUPTED" ||
+			turn["detail"] != "fixed failure" || turn["start_unknown"] != true || turn["preflight_event_id"] != "recorded" {
+			t.Errorf("unexpected interrupted turn: %+v", turn)
+		}
+	}
+	if calls != 1 || event.Phase != "turn" || event.Reason != "TURN_INTERRUPTED" || !event.StartUnknown {
+		t.Fatalf("calls=%d event=%+v", calls, event)
+	}
+}
+
 func TestWorkerPromptAndDirectoryErrors(t *testing.T) {
 	repo := frozenEditRepo(t)
 	w := workerFixture(t, repo)
@@ -173,18 +212,18 @@ func TestWorkerFailureBoundaries(t *testing.T) {
 		t.Fatal(got)
 	}
 	for _, tc := range []struct {
-		reason string
-		reply  runner.TurnResult
-		err    error
+		reason, phase string
+		reply         runner.TurnResult
+		err           error
 	}{
-		{"TURN_INTERRUPTED", runner.TurnResult{}, os.ErrClosed},
-		{"REJECT", runner.TurnResult{}, vocab.NewError("preflight", "REJECT", "")},
-		{"POOL_BINDING_MISMATCH", runner.TurnResult{OK: true, WorkerState: workerString("need_context")}, nil},
-		{"INVALID_WORKER_RECEIPT", runner.TurnResult{OK: true, WorkerState: workerString("blocked"), Edits: []batchedits.BatchEdit{{Op: "delete", Path: "a"}}}, nil},
+		{"TURN_INTERRUPTED", "turn", runner.TurnResult{}, os.ErrClosed},
+		{"REJECT", "preflight", runner.TurnResult{}, vocab.NewError("preflight", "REJECT", "")},
+		{"POOL_BINDING_MISMATCH", "lease", runner.TurnResult{OK: true, WorkerState: workerString("need_context")}, nil},
+		{"INVALID_WORKER_RECEIPT", "worker", runner.TurnResult{OK: true, WorkerState: workerString("blocked"), Edits: []batchedits.BatchEdit{{Op: "delete", Path: "a"}}}, nil},
 	} {
 		w = workerFixture(t, repo)
 		w.rounds.workerTurn = func(runner.TurnRequest) (runner.TurnResult, error) { return tc.reply, tc.err }
-		if got := w.dispatch(); got.OK || got.Reason != tc.reason {
+		if got := w.dispatch(); got.OK || got.Reason != tc.reason || got.Phase != tc.phase {
 			t.Fatalf("expected %s got %+v", tc.reason, got)
 		}
 	}
