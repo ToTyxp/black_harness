@@ -1,0 +1,10 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "entry":"boxes.worktree_occ._verify.verify",
+ "cases":[
+   {"command":"git ls-files","ok":true,"exit":0,"tail":"base.txt\n","reason":"","paths":["base.txt"]},
+   {"command":"git diff --exit-code","ok":true,"exit":0,"tail":"","reason":"","paths":[]},
+   {"command":"git update-index --assume-unchanged base.txt","ok":false,"exit":1,"tail":"\nGate changed the tracked checkout or index.","reason":"VERIFY_CHECKOUT_CHANGED","paths":[]},
+   {"command":"git diff --quiet HEAD -- base.txt","ok":true,"exit":0,"tail":"","reason":"","paths":[]}
+ ]
+}
