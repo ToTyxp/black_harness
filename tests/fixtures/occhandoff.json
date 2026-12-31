@@ -1,0 +1,482 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "mode": "failed",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ACTIVE",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "reservation": {
+              "attempt_id": "A"
+            },
+            "rounds": []
+          }
+        }
+      },
+      "eligible": 1,
+      "state": "ESCALATED",
+      "released": true
+    },
+    {
+      "mode": "missing",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "reservation": {
+              "attempt_id": "A"
+            },
+            "rounds": []
+          }
+        }
+      },
+      "error": "LEASE_MISMATCH",
+      "state": null,
+      "released": null
+    },
+    {
+      "mode": "aborted",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ABORTED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "reservation": {
+              "attempt_id": "A"
+            },
+            "rounds": []
+          }
+        }
+      },
+      "eligible": 0,
+      "state": "ABORTED",
+      "released": null
+    },
+    {
+      "mode": "submitted",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "SUBMITTED",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "reservation": {
+              "attempt_id": "A"
+            },
+            "rounds": []
+          }
+        }
+      },
+      "error": "LEASE_MISMATCH",
+      "state": "SUBMITTED",
+      "released": null
+    },
+    {
+      "mode": "claimed",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ACTIVE",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "reservation": {
+              "attempt_id": "A"
+            },
+            "rounds": [],
+            "claimed": true
+          }
+        }
+      },
+      "error": "LEASE_MISMATCH",
+      "state": "ACTIVE",
+      "released": null
+    },
+    {
+      "mode": "reserved",
+      "run": {
+        "request": {
+          "request_id": "R",
+          "receipt": {
+            "ok": true,
+            "request_id": "R",
+            "run_id": "run",
+            "tickets": [
+              {
+                "lease_id": "L",
+                "request_id": "R",
+                "branch": "topic",
+                "instance_id": "I",
+                "run_id": "run",
+                "slice_id": "one",
+                "generation": 1,
+                "state": "ACTIVE",
+                "attempt_id": "A",
+                "binding": {
+                  "request_id": "R",
+                  "lease_id": "L",
+                  "generation": 1,
+                  "instance_id": "I",
+                  "run_id": "run",
+                  "slice_id": "one",
+                  "attempt_id": "A",
+                  "pool_instance_id": null,
+                  "thread_id": null,
+                  "turn_id": null
+                }
+              }
+            ]
+          }
+        },
+        "planned_slices": [
+          "one"
+        ],
+        "run_id": "run",
+        "instance_id": "I",
+        "target_ref": "refs/heads/topic",
+        "slices": {
+          "one": {
+            "lease": {
+              "lease_id": "L",
+              "request_id": "R",
+              "branch": "topic",
+              "instance_id": "I",
+              "run_id": "run",
+              "slice_id": "one",
+              "generation": 1,
+              "state": "ACTIVE",
+              "write_scope": [
+                "src/**"
+              ],
+              "read_pins": [],
+              "job_pid": 0,
+              "attempt_id": "A",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            },
+            "slice_id": "one",
+            "generation": 1,
+            "spec": {
+              "scope": {
+                "allowed": [
+                  "src/**"
+                ]
+              }
+            },
+            "rounds": []
+          }
+        }
+      },
+      "error": "LEASE_MISMATCH",
+      "state": "ACTIVE",
+      "released": null
+    }
+  ]
+}
