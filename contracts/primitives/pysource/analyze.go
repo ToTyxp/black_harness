@@ -537,17 +537,8 @@ func expression(stmt []token) *SyntaxError {
 	if needsOperand(last.text) || last.text == ":" || last.text == "." {
 		return invalid(last.line, "expected expression")
 	}
-	conditions := 0
 	for i := 1; i < len(stmt); i++ {
 		t, prev := stmt[i], stmt[i-1]
-		if t.depth == 0 {
-			switch t.text {
-			case "if":
-				conditions++
-			case "else":
-				conditions--
-			}
-		}
 		if badPair(prev.text, t.text) || stmt[0].text != "from" && brokenAttribute(prev.text, t.text) {
 			return invalid(t.line, "expected expression")
 		}
@@ -558,8 +549,8 @@ func expression(stmt []token) *SyntaxError {
 			return invalid(t.line, "invalid assignment")
 		}
 	}
-	if conditions != 0 {
-		return invalid(last.line, "incomplete conditional expression")
+	if err := conditionalError(stmt); err != nil {
+		return err
 	}
 	return nestedElements(stmt)
 }

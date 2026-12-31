@@ -3883,6 +3883,228 @@
       "valid": true,
       "cc": 3,
       "function": "render"
+    },
+    {
+      "path": "nestedexpression13.py",
+      "source": "def build():\n    return outer((x,y) if enabled else None, *others)\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression17.py",
+      "source": "def build():\n    return [x for x in xs if valid(x) and ready]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression18.py",
+      "source": "def build():\n    return [x if ok(x) else 0 for x in xs if accept(x)]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression19.py",
+      "source": "def build():\n    return [x if ok(x)]\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression25.py",
+      "source": "def build():\n    return (x if valid else)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression26.py",
+      "source": "def build():\n    return outer(x if enabled else y, inner(a,b))\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression27.py",
+      "source": "def build():\n    return outer(inner(value if enabled), fallback)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression28.py",
+      "source": "def build():\n    return outer(x if ready else y if backup else 0)\n",
+      "valid": true,
+      "cc": 3,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression29.py",
+      "source": "def build():\n    return outer( if enabled else x)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression30.py",
+      "source": "def build():\n    return dict((x,x*x) for x in xs if x)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression34.py",
+      "source": "def build():\n    return [(x if a else y) for x in xs if x if valid(x)]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression33.py",
+      "source": "def build():\n    return {'x': x if use else y, 'y': z if cond}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression112.py",
+      "source": "def build():\n    return outer(x else y if cond)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression113.py",
+      "source": "def build():\n    return outer(x if else y)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression114.py",
+      "source": "def build():\n    return outer(x if cond else if cond2 else z)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression115.py",
+      "source": "def build():\n    return outer(x if c if d else y else z)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression116.py",
+      "source": "def build():\n    return outer(x if\n    cond\n )\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression117.py",
+      "source": "def build():\n    return [x if\n    pred(x)\n   ]\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression118.py",
+      "source": "def build():\n    return outer(\n x\n if cond,\n y)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression119.py",
+      "source": "def build():\n    return outer(x if good else\n inner(a if b else c))\n",
+      "valid": true,
+      "cc": 3,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression120.py",
+      "source": "def build():\n    return outer(x if flag else lambda y: y if cond else 1)\n",
+      "valid": true,
+      "cc": 3,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression121.py",
+      "source": "def build():\n    return [x for x in items if (a if b else c)]\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression122.py",
+      "source": "def build():\n    return outer( x if cond else\n )\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression123.py",
+      "source": "def build():\n    return outer(\n x else\n y if c)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression200.py",
+      "source": "def build():\n    return outer(k=\n x if c\n )\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression201.py",
+      "source": "def build():\n    return {'x':\n x if c\n }\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression202.py",
+      "source": "def build():\n    return outer(x if a else\n    y if b\n )\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression203.py",
+      "source": "def build():\n    return outer(\n x\n else y if cond\n )\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression204.py",
+      "source": "def build():\n    return outer(x if\n else y\n )\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

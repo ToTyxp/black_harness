@@ -60,3 +60,54 @@ func TestArgumentOrderLine(t *testing.T) {
 		}
 	}
 }
+func TestConditionalBoundaryInsideComprehensions(t *testing.T) {
+	for _, item := range []struct {
+		expr string
+		cc   int
+	}{
+		{"[x if ok(x) else 0 for x in xs if accept(x)]", 2},
+		{"[(x if a else y) for x in xs if x if valid(x)]", 2},
+		{"outer(x if ready else y if backup else 0)", 3},
+		{"[x if ok(x)]", 0},
+		{"outer(inner(value if enabled), fallback)", 0},
+	} {
+		cc, fn := pysource.PeakFunctionCC("def build():\n    return " + item.expr + "\n")
+		if cc != item.cc || (fn == "build") != (item.cc > 0) {
+			t.Errorf("%s: got %s cc=%d, want cc=%d", item.expr, fn, cc, item.cc)
+		}
+	}
+}
+
+func TestConditionalPartsAndLines(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		line   int
+	}{
+		{"outer(x else y if cond)", 2}, {"outer(x if else y)", 2},
+		{"outer(x if cond else if cond2 else z)", 2}, {"outer(x if c if d else y else z)", 2},
+		{"outer(\n x\n if cond,\n y)", 3}, {"[x if\n    pred(x)\n  ]", 2},
+	} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"nested.py": []byte("def build():\n    return " + tc.source + "\n")})
+		if syntax, ok := err.(*pysource.SyntaxError); !ok || syntax.Line != tc.line {
+			t.Fatalf("want line %d for %q, got %v", tc.line, tc.source, err)
+		}
+	}
+}
+
+func TestNestedConditionalDiagnosticAnchor(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		line int
+	}{
+		{"outer(k=\n x if c\n )", 3},
+		{"{'x':\n x if c\n }", 3},
+		{"outer(x if a else\n    y if b\n )", 3},
+		{"outer(\n x\n else y if cond\n )", 4},
+		{"outer(x if\n else y\n )", 3},
+	} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"nested.py": []byte("def build():\n    return " + tc.expr + "\n")})
+		if syntax, ok := err.(*pysource.SyntaxError); !ok || syntax.Line != tc.line {
+			t.Fatalf("want line %d for %q, got %v", tc.line, tc.expr, err)
+		}
+	}
+}

@@ -75,8 +75,49 @@ func (g *elementGroup) check(part []token, boundary token) *SyntaxError {
 	if needsOperand(last.text) {
 		return invalid(boundary.line, "missing operand before element boundary")
 	}
+	if err := conditionalError(part); err != nil {
+		return err
+	}
 	if g.call {
 		return g.argument(part)
+	}
+	return nil
+}
+
+// At the same nesting level a conditional starts with an expression, then
+// alternates if/else. After a comprehension's for, subsequent if clauses
+// filter the iterable; conditions inside parentheses have their own group.
+func conditionalError(part []token) *SyntaxError {
+	awaitingElse := false
+	start := 0
+	for i, t := range part {
+		if t.depth != part[0].depth {
+			continue
+		}
+		if t.text == "for" {
+			break
+		}
+		switch t.text {
+		case "=", ":", ":=", "return", "yield":
+			if !awaitingElse {
+				start = i + 1
+			}
+		case "if":
+			if awaitingElse || i == start || needsOperand(part[i-1].text) {
+				return invalid(t.line, "unexpected if in conditional expression")
+			}
+			awaitingElse = true
+		case "else":
+			if !awaitingElse || needsOperand(part[i-1].text) {
+				return invalid(t.line, "unexpected else in conditional expression")
+			}
+			awaitingElse = false
+			start = i + 1
+		}
+	}
+	// A missing else is diagnosed at the start of the true branch.
+	if awaitingElse {
+		return invalid(part[start].line, "incomplete conditional expression")
 	}
 	return nil
 }
