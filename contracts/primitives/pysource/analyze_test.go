@@ -61,6 +61,7 @@ func TestPythonStructuralFeatures(t *testing.T) {
 		"\uFEFF\fpass", "s = 'quoted\\'text'", "s='a\\\nb'", "from abc import *", "a = 1; b=a+2;",
 		"try: pass\nexcept A: pass\nexcept B: pass\nfinally: pass",
 		"def f(a, /, *, b: int) -> int: return a == b",
+		"class BatchEdit:\n    old: str | None = None\n",
 		"class C:\n    @property\n    def name(self): return self._name",
 	} {
 		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"x.py": []byte(source)}); err != nil {

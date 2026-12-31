@@ -221,6 +221,14 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 	if kind == "for" && (atDepth(args, 0, "in") <= 0 || args[len(args)-1].text == "in") {
 		return s, invalid(line, "expected target and iterable")
 	}
+	if kind == "if" || kind == "elif" || kind == "while" {
+		if atDepth(args, 0, "=") >= 0 {
+			return s, invalid(line, "assignment in condition")
+		}
+		if err := expression(args); err != nil {
+			return s, err
+		}
+	}
 	if kind == "for" || kind == "while" {
 		s.loop = true
 	}
@@ -389,21 +397,76 @@ func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 	case "=", ":", "async", "if", "def", "class", "else", "for", "while":
 		return invalid(first.line, "invalid statement")
 	}
-	switch last.text {
-	case "=", "+=", "-=", "/=", "*=", "+", "-", "/", "*", "**", "//", "and", "or", "not", "if", "else", "in", "is", "==", "!=", ":", ":=", "import", "from", "as", "assert", "@", "->":
-		if last.text == "*" && first.text == "from" {
-			return nil
-		}
+	if (first.text == "pass" || first.text == "break" || first.text == "continue") && len(stmt) > 1 {
+		return invalid(first.line, "unexpected operand")
+	}
+	if last.text == "*" && first.text == "from" {
+		return nil
+	}
+	return expression(stmt)
+}
+
+func needsOperand(text string) bool {
+	switch text {
+	case "=", "+=", "-=", "/=", "*=", "+", "-", "/", "*", "**", "//", "and", "or", "not", "if", "else", "in", "is", "==", "!=", ":=", "import", "from", "as", "assert", "@", "->", "%", "^", "&", "|", "~", ">", "<", ">=", "<=", "<<", ">>":
+		return true
+	}
+	return false
+}
+
+func number(text string) bool {
+	return text[0] >= '0' && text[0] <= '9'
+}
+
+func expression(stmt []token) *SyntaxError {
+	last := stmt[len(stmt)-1]
+	if needsOperand(last.text) || last.text == ":" {
 		return invalid(last.line, "expected expression")
 	}
+	conditions := 0
 	for i := 1; i < len(stmt); i++ {
 		t, prev := stmt[i], stmt[i-1]
+		if t.depth == 0 {
+			switch t.text {
+			case "if":
+				conditions++
+			case "else":
+				conditions--
+			}
+		}
+		if badPair(prev.text, t.text) {
+			return invalid(t.line, "expected expression")
+		}
 		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
 			return invalid(t.line, "unexpected identifier")
 		}
-		if t.text == "=" && (prev.text == "=" || prev.text == "(" || prev.text == ",") {
+		if t.text == "=" && invalidTarget(i, prev.text) {
 			return invalid(t.line, "invalid assignment")
 		}
 	}
+	if conditions != 0 {
+		return invalid(last.line, "incomplete conditional expression")
+	}
 	return nil
+}
+
+// A literal at the start cannot be an assignment target. After a colon it
+// can be part of the annotation, e.g. a field declared as str | None.
+func invalidTarget(index int, prev string) bool {
+	return prev == "=" || prev == "(" || prev == "," ||
+		index == 1 && (number(prev) || prev == "'" || prev == "False" || prev == "True" || prev == "None")
+}
+
+func badPair(prev, next string) bool {
+	switch next {
+	case ")", "]", "}":
+		return needsOperand(prev)
+	case ",", "if":
+		return prev == "," || prev == "(" || prev == "[" || prev == "{"
+	case "and", "or":
+		return needsOperand(prev)
+	case "*", "**":
+		return prev == "+" || prev == "-" || prev == "/" || prev == "*"
+	}
+	return number(prev) && number(next)
 }

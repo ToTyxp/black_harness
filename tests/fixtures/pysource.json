@@ -535,6 +535,217 @@
       "valid": true,
       "cc": 2,
       "function": "f"
+    },
+    {
+      "path": "src/extra13.py",
+      "source": "if x = 1: pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra14.py",
+      "source": "if a and: pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra15.py",
+      "source": "if x and or y: pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra16.py",
+      "source": "if a := 1: pass",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra17.py",
+      "source": "if a == b: pass",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra19.py",
+      "source": "if(x): print(x)",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra20.py",
+      "source": "print(x,,y)",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra21.py",
+      "source": "print(,)",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra22.py",
+      "source": "value = ()",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra23.py",
+      "source": "value = (x,)",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra24.py",
+      "source": "value = (x +)",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra25.py",
+      "source": "x = y = 1",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra26.py",
+      "source": "x = 1 + * 2",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra27.py",
+      "source": "x = 1 2",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra28.py",
+      "source": "x = 1 if y",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra29.py",
+      "source": "x = 1 if c else 2 if d else 3",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra30.py",
+      "source": "x = + * 2",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra31.py",
+      "source": "x = 1  + 2",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra32.py",
+      "source": "1 = 2",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra33.py",
+      "source": "x=3;;",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra34.py",
+      "source": "x = [if True]",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra35.py",
+      "source": "x = [e for e in xs if e]",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra36.py",
+      "source": "return return",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra37.py",
+      "source": "pass 1",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra51.py",
+      "source": "type A[T] = list[T]",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra52.py",
+      "source": "s = 'a' 'b'",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra62.py",
+      "source": "x = a.b.c",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra63.py",
+      "source": "name = [x for x in range(10) if x % 2]",
+      "valid": true,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
