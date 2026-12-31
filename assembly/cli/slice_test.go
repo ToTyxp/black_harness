@@ -98,7 +98,7 @@ func TestSliceRunContract(t *testing.T) {
 			t.Errorf("parse %v -> %v %v", pair, got, err)
 		}
 	}
-	for _, raw := range []string{" ", "r", "R1", "+1", "-1", "r 1", "1_2", "１２", strings.Repeat("1", decimalDigitLimit+1)} {
+	for _, raw := range []string{" ", "r", "R1", "+1", "-1", "r 1", "1_2", "１２", strings.Repeat("1", vocab.MaxIntegerDigits+1)} {
 		_, err := ParseExpectRound(raw)
 		assertSliceError(t, err, "cli", "INVALID_EXPECT_ROUND")
 	}
@@ -213,21 +213,21 @@ func roundJSONValue(t *testing.T, n *json.Number) any {
 
 func TestExpectRoundDecimalBoundary(t *testing.T) {
 	const large = "9223372036854775808"
-	full := strings.Repeat("9", decimalDigitLimit)
+	full := strings.Repeat("9", vocab.MaxIntegerDigits)
 	for _, tc := range []struct{ raw, want string }{
 		{large, large}, {"r000" + large, large}, {"18446744073709551616", "18446744073709551616"},
-		{"r" + full, full}, {strings.Repeat("0", decimalDigitLimit), "0"},
-		{"\x1cr" + strings.Repeat("0", decimalDigitLimit-1) + "1\x1f", "1"},
+		{"r" + full, full}, {strings.Repeat("0", vocab.MaxIntegerDigits), "0"},
+		{"\x1cr" + strings.Repeat("0", vocab.MaxIntegerDigits-1) + "1\x1f", "1"},
 	} {
 		n, err := ParseExpectRound(tc.raw)
 		if err != nil || n == nil || n.String() != tc.want {
 			t.Fatalf("expect %q got %v (%v)", tc.want, n, err)
 		}
 	}
-	over := "r" + strings.Repeat("0", decimalDigitLimit) + "1"
+	over := "r" + strings.Repeat("0", vocab.MaxIntegerDigits) + "1"
 	_, err := ParseExpectRound(over)
 	assertSliceError(t, err, "cli", "INVALID_EXPECT_ROUND")
-	want := fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", decimalDigitLimit, decimalDigitLimit+1)
+	want := fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", vocab.MaxIntegerDigits, vocab.MaxIntegerDigits+1)
 	if err.Error() != want {
 		t.Fatalf("digit limit: %v", err)
 	}

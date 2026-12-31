@@ -42,8 +42,8 @@ func ParseExpectRound(raw any) (*json.Number, error) {
 	text, _ := raw.(string)
 	digits := strings.TrimPrefix(strings.TrimFunc(text, cliWhitespace), "r")
 	if decimalRound(digits) {
-		if len(digits) > decimalDigitLimit {
-			return nil, sliceArgumentError("INVALID_EXPECT_ROUND", fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", decimalDigitLimit, len(digits)))
+		if len(digits) > vocab.MaxIntegerDigits {
+			return nil, sliceArgumentError("INVALID_EXPECT_ROUND", fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", vocab.MaxIntegerDigits, len(digits)))
 		}
 		digits = strings.TrimLeft(digits, "0")
 		if digits == "" {

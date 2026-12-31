@@ -6,6 +6,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"bbx-go/vocab"
 )
 
 func TestWireFormat(t *testing.T) {
@@ -62,7 +64,7 @@ func TestUnencodableValues(t *testing.T) {
 		invalidScalar, map[string]any{invalidScalar: 1}, map[string]any{"a": []any{invalidScalar}},
 		math.NaN(), math.Inf(1), math.Inf(-1), map[int]string{1: "1"}, map[any]int{true: 1, "true": 2},
 		map[any]int{nil: 1}, map[any]int{key("same"): 1, "same": 2},
-		Object{{"a", true}, {"a", nil}}, json.Number("NaN"), json.Number("true"), json.Number("1e999"), json.Number(strings.Repeat("1", maxIntegerDigits+1)),
+		Object{{"a", true}, {"a", nil}}, json.Number("NaN"), json.Number("true"), json.Number("1e999"), json.Number(strings.Repeat("1", vocab.MaxIntegerDigits+1)),
 		struct{}{}, cycle,
 	} {
 		for _, ascii := range []bool{true, false} {

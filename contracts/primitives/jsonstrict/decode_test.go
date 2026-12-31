@@ -50,7 +50,7 @@ func TestInvalidDocuments(t *testing.T) {
 		`"\ud800"`, `"\udfff"`, `{"a":["before\ud800after"]}`, `[{"\udc00":1}]`, `{"a":{"\ud800":null}}`,
 		`"\ud800\u0041"`, `"\ud800\u0x00"`, `{"\u123G":0}`, `"\`,
 		strings.Repeat("[", maxDepth+1) + "1" + strings.Repeat("]", maxDepth+1),
-		strings.Repeat("1", maxIntegerDigits+1),
+		strings.Repeat("1", vocab.MaxIntegerDigits+1),
 	} {
 		var failure *StrictJSONError
 		if _, err := Decode([]byte(raw)); !errors.As(err, &failure) || failure.Error() == "" {

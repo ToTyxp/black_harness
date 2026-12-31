@@ -12,9 +12,6 @@ import (
 	"bbx-go/vocab"
 )
 
-// The baseline limits decimal conversion before removing leading zeros.
-const decimalDigitLimit = 4300
-
 // OptionalText preserves explicit empty values. The parser owns argument types.
 func OptionalText(args grammar.Namespace, name string) *string {
 	value, ok := args.Values[name].(string)
@@ -55,7 +52,7 @@ func PositiveLimit(raw any, flag string) (*int, error) {
 	}
 	s := decimal(raw)
 	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 || len(strings.TrimPrefix(s, "+")) > decimalDigitLimit {
+	if err != nil || n <= 0 || len(strings.TrimPrefix(s, "+")) > vocab.MaxIntegerDigits {
 		e := vocab.NewError("cli", "INVALID_ARGUMENTS", flag+" requires a positive integer")
 		e.ExitCode = 2
 		return nil, e

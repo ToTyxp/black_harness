@@ -13,11 +13,8 @@ import (
 	"bbx-go/vocab"
 )
 
-// Interpreter defaults on the frozen reference.
-const (
-	maxDepth         = 1000
-	maxIntegerDigits = 4300
-)
+// Recursion limit on the frozen reference.
+const maxDepth = 1000
 
 type StrictJSONError struct {
 	Message   string
@@ -209,14 +206,32 @@ func number(raw string) (any, error) {
 		}
 		return v, nil
 	}
-	digits := len(strings.TrimPrefix(raw, "-"))
-	if digits > maxIntegerDigits {
-		return nil, invalid(fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", maxIntegerDigits, digits))
+	n, err := vocab.ParseInteger(raw)
+	if err != nil {
+		return nil, invalid(err.Error())
 	}
-	if v, err := strconv.Atoi(raw); err == nil {
-		return v, nil
+	return WireInteger(n), nil
+}
+
+// IntegerValue accepts only the integer representations used by Decode.
+func IntegerValue(v any) (vocab.Integer, bool) {
+	switch value := v.(type) {
+	case int:
+		return vocab.IntegerOf(value), true
+	case json.Number:
+		n, err := vocab.ParseInteger(value.String())
+		return n, err == nil
+	default:
+		return vocab.Integer{}, false
 	}
-	return json.Number(raw), nil
+}
+
+// WireInteger preserves Decode's map values without a float conversion.
+func WireInteger(x vocab.Integer) any {
+	if n, ok := x.Int(); ok {
+		return n
+	}
+	return json.Number(x.String())
 }
 
 // ParseFloat can bound a very long exponent before applying the mantissa's

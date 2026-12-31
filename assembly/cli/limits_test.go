@@ -14,7 +14,7 @@ import (
 )
 
 func TestLimitContract(t *testing.T) {
-	digits := strings.Repeat("0", decimalDigitLimit-1) + "1"
+	digits := strings.Repeat("0", vocab.MaxIntegerDigits-1) + "1"
 	if n, err := PositiveLimit("+"+digits, "--max-attempts"); err != nil || *n != 1 {
 		t.Fatal(n, err)
 	}
