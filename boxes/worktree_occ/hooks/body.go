@@ -13,7 +13,7 @@ import (
 const F3Format = "Format: f3-pure-git"
 const identifierPattern = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 const headerPattern = "^(?:feat|fix|refactor|test|docs|chore)\\(([^)]+)\\): (.+)$"
-const trailerPattern = "(?i)^BBX-(?:Run|Slice|Round)[[:space:]\\p{Z}\\x{85}]*:"
+const trailerPattern = "(?i)^BBX-(?:Run|Slice|Round)[[:space:]\\p{Z}\\x{85}\\x{1f}]*:"
 
 func Trailers() []string { return []string{"BBX-Run", "BBX-Slice", "BBX-Round"} }
 
@@ -27,6 +27,9 @@ func validIdentity(identity [3]string) bool {
 	return true
 }
 
+func cardWhitespace(r rune) bool  { return unicode.IsSpace(r) || r == 0x1f }
+func trimCard(line string) string { return strings.TrimFunc(line, cardWhitespace) }
+
 func cardLines(message string) []string {
 	clean := strings.NewReplacer("\r\n", "\n", "\r", "\n", "\v", "\n", "\f", "\n", "\x1c", "\n", "\x1d", "\n", "\x1e", "\n", "\u0085", "\n", "\u2028", "\n", "\u2029", "\n").Replace(message)
 	var lines []string
@@ -35,7 +38,7 @@ func cardLines(message string) []string {
 			lines = append(lines, line)
 		}
 	}
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+	for len(lines) > 0 && trimCard(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
@@ -50,13 +53,13 @@ func validHeader(lines []string, slice string) bool {
 		return false
 	}
 	first, _ := utf8.DecodeRuneInString(m[2])
-	return !unicode.IsSpace(first) && first != 0x1f
+	return !cardWhitespace(first)
 }
 
 func validateBody(lines []string, legacy bool) error {
 	var body []string
 	for _, line := range lines {
-		if strings.TrimSpace(line) != "" {
+		if trimCard(line) != "" {
 			body = append(body, line)
 		}
 	}
@@ -79,7 +82,7 @@ func validateBody(lines []string, legacy bool) error {
 		values[i] = v
 	}
 	for _, v := range values {
-		if !strings.HasPrefix(v, " ") || strings.TrimSpace(v) == "" {
+		if !strings.HasPrefix(v, " ") || trimCard(v) == "" {
 			return errors.New("Each commit body field requires a value")
 		}
 	}
@@ -102,13 +105,13 @@ func BodyLines(message string, identity [3]string, stamp, legacy bool) ([]string
 	trailer := regexp.MustCompile(trailerPattern)
 	var actual []string
 	for _, line := range lines {
-		if trailer.MatchString(strings.TrimSpace(line)) {
+		if trailer.MatchString(trimCard(line)) {
 			actual = append(actual, line)
 		}
 	}
 	end := len(lines)
 	if len(actual) > 0 {
-		if !slices.Equal(actual, expected) || !slices.Equal(lines[end-3:], expected) || strings.TrimSpace(lines[end-4]) != "" {
+		if !slices.Equal(actual, expected) || !slices.Equal(lines[end-3:], expected) || trimCard(lines[end-4]) != "" {
 			return nil, errors.New("BBX trailers must match the current round and be the final trailer block")
 		}
 		end -= 4

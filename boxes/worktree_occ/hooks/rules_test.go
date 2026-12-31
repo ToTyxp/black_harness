@@ -171,3 +171,18 @@ func TestHookLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestCardUnitSeparator(t *testing.T) {
+	ids := [3]string{"r", "ui", "r1"}
+	message := "feat(ui): valid\nIntent: x\nApproach: work\nVerify: check\n" + F3Format
+	if _, err := BodyLines(strings.Replace(message, "Intent: x", "Intent: \x1f", 1), ids, true, false); err == nil || err.Error() != "Each commit body field requires a value" {
+		t.Fatalf("unit separator value: %v", err)
+	}
+	lines, err := BodyLines(message+"\n\x1f", ids, true, false)
+	if err != nil || len(lines) != 9 || lines[5] != "" {
+		t.Fatalf("trailing whitespace %q: %v", lines, err)
+	}
+	if _, err := BodyLines(message+"\n\x1fBBX-Run\x1f: r", ids, true, false); err == nil || !strings.Contains(err.Error(), "must match") {
+		t.Fatalf("misplaced trailer: %v", err)
+	}
+}
