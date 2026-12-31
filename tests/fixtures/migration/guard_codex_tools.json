@@ -1,0 +1,8 @@
+{
+  "package":"boxes/security_guard",
+  "suite":"security-guard",
+  "source":["boxes/security_guard/codex_guard.py"],
+  "fixture":"tests/fixtures/guard_codex_tools.json",
+  "contract":"TestGuardCodexToolsContract",
+  "integration":"tests/integration/guard_codex_tools_test.go"
+}

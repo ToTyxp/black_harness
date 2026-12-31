@@ -1,0 +1,346 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.inspect_codex_tool",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Update File: ok.txt\n*** Move to: moved.txt\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Add File: a\n+test\n*** Delete File: .git/config\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Patch touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\r\n*** Update File: ok.txt\r\n*** Move to: .task-tmp/item\r\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Patch touches a protected path.",
+        "identity": null,
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Move to: .bbx-worktrees-demo/run/wt-one/entry\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/).",
+        "identity": null,
+        "rule": "guard:host.slice_write"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Bad: file\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Unrecognized Codex patch target.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Update File:    \n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Unrecognized Codex patch target.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** Update File: file\n*** End of File\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Begin Patch\n*** End Patch"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Missing patch targets.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "*** Update File: a"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Unrecognized Codex patch.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "apply_patch",
+        "args": {
+          "command": "  "
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Invalid Codex command.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "mcp__other__list",
+        "args": {},
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "mcp__bbx__wrong",
+        "args": {},
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Malformed BBX MCP invocation.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "mcp__bbx__bbx_lead",
+        "args": {},
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Unknown BBX MCP tool.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "mcp__bbx__bbx_status",
+        "args": {
+          "repo": "/example"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_consult",
+        "args": {
+          "prompt_text": "Inspect public documentation"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "BBX dispatch and delivery require the Codex root session.",
+        "identity": null,
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_branch",
+        "args": {
+          "repo": "/example",
+          "branch": "feat/topic",
+          "goal": "Documentation",
+          "gate": "check",
+          "coordinator": "codex"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "BBX dispatch and delivery require the Codex root session.",
+        "identity": null,
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_status",
+        "args": {
+          "repo": "/example",
+          "probe": true,
+          "branch": "feat/topic"
+        },
+        "cwd": "/example",
+        "workspace": "/example",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Cannot verify Codex tool arguments or active BBX branch.",
+        "identity": null,
+        "rule": "guard:host.invalid_request"
+      }
+    }
+  ]
+}
