@@ -1,5 +1,6 @@
 ---
 trigger: model_decision
+kind: philosophy
 description: 仅当进入 /grill-me、/plan，或用户提出创建新功能、新增子命令或黑盒、给面板加交互时按需读取；日常修缺陷、单盒内部重构与文档维护免检不读取。
 ---
 
