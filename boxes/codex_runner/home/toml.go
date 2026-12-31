@@ -1,6 +1,7 @@
 package home
 
 import (
+	"bytes"
 	"math"
 	"regexp"
 	"strconv"
@@ -94,7 +95,7 @@ func (r *reader) quoted() (string, bool) {
 			continue
 		}
 		c := r.raw[0]
-		if c == 0x7f || c < 0x20 && c != '\t' && !(multi && c == '\n') {
+		if !multi && c == '\n' {
 			return "", false
 		}
 		if quote == "\"" && c == '\\' {
@@ -295,7 +296,7 @@ func (r *reader) section(root *table) *table {
 
 // Invalid documents contribute no inherited settings, matching tomllib errors.
 func parseTOML(data []byte) *table {
-	if !utf8.Valid(data) {
+	if !utf8.Valid(data) || bytes.IndexFunc(data, forbiddenControl) >= 0 {
 		return nil
 	}
 	r := reader{strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data))}
@@ -346,4 +347,9 @@ func calendarValue(s string) any {
 		return calendar{kind, dt.Format(format)}
 	}
 	return nil
+}
+
+// Reject invalid controls throughout the document, including comments.
+func forbiddenControl(r rune) bool {
+	return r == 0x7f || r < 0x20 && r != '\t' && r != '\r' && r != '\n'
 }

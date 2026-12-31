@@ -23,6 +23,9 @@
     {"name":"parent-after-child","input":"profile=\"x\"\n[profiles.x.child]\nkind='inner'\n[profiles]\nx.model='m'\n","model":"m","effort":null,"rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"m\"\n[profiles.x.child]\nkind = \"inner\"\n"},
     {"name":"sibling-after-explicit","input":"profile='b'\n[profiles.a]\nmodel='first'\n[profiles]\nb.model='second'\n","model":"second","effort":null,"rendered":"profile = \"b\"\n[profiles.a]\nmodel = \"first\"\n[profiles.b]\nmodel = \"second\"\n"},
     {"name":"repeated-section","input":"model=\"first\"\n[profiles.x]\na=1\n[profiles.x]\nb=2\n","model":null,"effort":null,"rendered":""},
-    {"name":"project-duplicate","input":"model=\"first\"\nprojects.\"/Users/demo/repo\".trust_level=\"trusted\"\n[projects.\"/Users/demo/repo\"]\nflag=true\n","model":null,"effort":null,"rendered":""}
+    {"name":"project-duplicate","input":"model=\"first\"\nprojects.\"/Users/demo/repo\".trust_level=\"trusted\"\n[projects.\"/Users/demo/repo\"]\nflag=true\n","model":null,"effort":null,"rendered":""},
+    {"name":"nul-in-comment","input":"model=\"chosen\"\n#\u0000x\n","model":null,"effort":null,"rendered":""},
+    {"name":"tab-in-comment","input":"model=\"chosen\"\n#hello\tworld\n","model":"chosen","effort":null,"rendered":"model = \"chosen\"\n"},
+    {"name":"del-in-comment","input":"model=\"chosen\" #\n","model":null,"effort":null,"rendered":""}
   ]
 }
