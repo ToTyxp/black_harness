@@ -1,0 +1,4 @@
+{
+  "package":"assembly/cli","suite":"cli-and-protocol","source":["assembly/bbx_cli.py"],
+  "fixture":"tests/fixtures/cliturn.json","contract":"TestCLITurnContract","integration":"tests/integration/cliturn_test.go"
+}

@@ -1,0 +1,9 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"contracts.ports.runner_contract.TurnResult and tests/assembly/test_v10_assembly_smoke.py",
+  "cases":[
+    {"ok":true,"exit":0,"text":"完整正文\n","steps":3,"reason":"","unknown":false,"release":true},
+    {"ok":false,"exit":130,"text":"","reason":"turn_cancelled","unknown":true,"release":false},
+    {"ok":false,"exit":130,"text":"","reason":"turn_cancelled","unknown":false,"release":true}
+  ]
+}
