@@ -1,0 +1,116 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": null,
+      "body": "",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": 17,
+      "body": "",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": "",
+      "body": "",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": "\u001c{}",
+      "body": "{}",
+      "exit": null,
+      "value": {},
+      "ret": null
+    },
+    {
+      "raw": "{\"ok\":false}",
+      "body": "{\"ok\":false}",
+      "exit": null,
+      "value": {
+        "ok": false
+      },
+      "ret": null
+    },
+    {
+      "raw": "Command exited with code 3.\nCommand output:\n",
+      "body": "",
+      "exit": 3,
+      "value": null,
+      "ret": 3
+    },
+    {
+      "raw": "Command exited with code -19.\r\nCommand output:\r\nprogress\r\n{\"ok\":true}\n",
+      "body": "progress\r\n{\"ok\":true}",
+      "exit": -19,
+      "value": {
+        "ok": true
+      },
+      "ret": -19
+    },
+    {
+      "raw": "Command exited with code \u0662.\nCommand output:\n{\"ok\":true}",
+      "body": "{\"ok\":true}",
+      "exit": 2,
+      "value": {
+        "ok": true
+      },
+      "ret": 2
+    },
+    {
+      "raw": "progress\n{\"ok\":true}",
+      "body": "progress\n{\"ok\":true}",
+      "exit": null,
+      "value": {
+        "ok": true
+      },
+      "ret": null
+    },
+    {
+      "raw": "{\"ok\":true}\nbad",
+      "body": "{\"ok\":true}\nbad",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": "{\"ok\":false,\"ok\":true}",
+      "body": "{\"ok\":false,\"ok\":true}",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": "[]",
+      "body": "[]",
+      "exit": null,
+      "value": null,
+      "ret": null
+    },
+    {
+      "raw": "{\n\"x\": 3\n}",
+      "body": "{\n\"x\": 3\n}",
+      "exit": null,
+      "value": {
+        "x": 3
+      },
+      "ret": null
+    },
+    {
+      "raw": "Command exited with code 0.\nCommand output:\n{\"ok\":false,\"exit_code\":4}",
+      "body": "{\"ok\":false,\"exit_code\":4}",
+      "exit": 0,
+      "value": {
+        "ok": false,
+        "exit_code": 4
+      },
+      "ret": 0
+    }
+  ]
+}
