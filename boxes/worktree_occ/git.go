@@ -35,7 +35,7 @@ type WorktreeEntry struct {
 
 func GitEnv(extra map[string]string) map[string]string {
 	base := make(map[string]string)
-	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"} {
+	for _, key := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"} {
 		if value, present := os.LookupEnv(key); present {
 			base[key] = value
 		}

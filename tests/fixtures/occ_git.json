@@ -1,5 +1,12 @@
 {
   "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "timezones": [
+    {"input":"UTC", "offset":"+0000"},
+    {"input":"Asia/Kathmandu", "offset":"+0545"},
+    {"input":"America/Phoenix", "offset":"-0700"},
+    {"input":"", "offset":"+0000"},
+    {"input":"UTC", "override":"Asia/Kathmandu", "offset":"+0545"}
+  ],
   "cases": [
     {
       "repo": "fixture",

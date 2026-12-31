@@ -50,12 +50,15 @@ func gitTestCommit(t *testing.T, repo, file, data string) string {
 	return gitTestLine(t, repo, "rev-parse", "HEAD")
 }
 
+type gitZoneCase struct{ Input, Override, Offset string }
+
 func TestOCCGitContract(t *testing.T) {
 	t.Setenv("GIT_DIR", "outside")
 	t.Setenv("UNRELATED", "private")
 	var fixture struct {
-		Baseline string
-		Cases    []struct {
+		Baseline  string
+		Timezones []gitZoneCase
+		Cases     []struct {
 			Repo, Run, Slice, Staged, Imported string
 			Args, Cmd                          []string
 			Env                                map[string]string
@@ -68,7 +71,7 @@ func TestOCCGitContract(t *testing.T) {
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Baseline != "34b70c13aa33e8052f001f2d97695b91aea87f88" || len(fixture.Cases) == 0 {
+	if fixture.Baseline != "34b70c13aa33e8052f001f2d97695b91aea87f88" || len(fixture.Cases) == 0 || len(fixture.Timezones) == 0 {
 		t.Fatal("missing Python Git contract")
 	}
 	for _, tc := range fixture.Cases {
@@ -86,6 +89,7 @@ func TestOCCGitContract(t *testing.T) {
 		}
 	}
 	repo := gitTestRepo(t)
+	t.Run("Timezones", func(t *testing.T) { checkCommitTimezones(t, repo, fixture.Timezones) })
 	if _, err := Head(repo); err == nil {
 		t.Fatal("expected unborn HEAD")
 	}
@@ -161,4 +165,43 @@ func TestOCCGitFailures(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	_, err = RunGit(repo, GitOptions{Unchecked: true}, "status")
 	requireGitError(t, err, "GIT_FAILED")
+}
+
+func checkCommitTimezones(t *testing.T, repo string, cases []gitZoneCase) {
+	t.Helper()
+	tree := gitTestLine(t, repo, "write-tree")
+	for _, tc := range cases {
+		t.Setenv("TZ", tc.Input)
+		want := tc.Input
+		var opts GitOptions
+		if tc.Override != "" {
+			opts.Env = map[string]string{"TZ": tc.Override}
+			want = tc.Override
+		}
+		if got, present := GitEnv(opts.Env)["TZ"]; !present || got != want {
+			t.Errorf("TZ=%q, override %q: got %q (present=%t)", tc.Input, tc.Override, got, present)
+		}
+		result, err := RunGit(repo, opts, "commit-tree", tree, "-m", "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := gitTestLine(t, repo, "cat-file", "commit", strings.TrimSpace(string(result.Stdout)))
+		offsets := map[string]string{}
+		for line := range strings.SplitSeq(text, "\n") {
+			actor, _, _ := strings.Cut(line, " ")
+			if actor == "author" || actor == "committer" {
+				fields := strings.Fields(line)
+				offsets[actor] = fields[len(fields)-1]
+			}
+		}
+		if offsets["author"] != tc.Offset || offsets["committer"] != tc.Offset {
+			t.Errorf("TZ=%q, override %q: got %v want %s", tc.Input, tc.Override, offsets, tc.Offset)
+		}
+	}
+	if err := os.Unsetenv("TZ"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := GitEnv(nil)["TZ"]; ok {
+		t.Fatal("injected a timezone when none was set")
+	}
 }
