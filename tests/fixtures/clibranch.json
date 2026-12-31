@@ -1,0 +1,119 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "options": {
+        "branch": "feature",
+        "plan": null,
+        "gate": "go test ./...",
+        "goal": "  ship  ",
+        "frozen_model": null,
+        "max_effort": null,
+        "max_attempts": null,
+        "max_parallel": null,
+        "deadline_ts": null,
+        "protect": null,
+        "agy_session": null,
+        "base": null,
+        "reset": false,
+        "coordinator": null
+      },
+      "receipt": {
+        "ok": true,
+        "branch": "feature",
+        "child_wt": null,
+        "target_ref": "refs/heads/feature",
+        "instance_id": "inst_1",
+        "contract_version": 3,
+        "contract": {
+          "protect": [],
+          "plan": null,
+          "goal": "ship",
+          "gate": "go test ./...",
+          "agy_session_dir": null,
+          "base_ref": "refs/heads/main",
+          "frozen_model": null,
+          "max_effort": null,
+          "max_attempts": null,
+          "max_parallel": null,
+          "deadline_ts": null,
+          "delegation_id": null,
+          "delegation_depth": 0,
+          "allowed_scope": []
+        },
+        "reviews": [],
+        "merged_verified_sha": null,
+        "merged_children": [],
+        "coordinator": "agy",
+        "gate_verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "gate_verified_contract_version": 3
+      },
+      "exit": 0,
+      "configure": {
+        "reset": false,
+        "base_specified": false,
+        "coordinator": null
+      }
+    },
+    {
+      "options": {
+        "branch": "feature",
+        "plan": null,
+        "gate": "go test ./...",
+        "goal": "\u001c\u76ee\u6807\u001f",
+        "frozen_model": " fixed ",
+        "max_effort": "high",
+        "max_attempts": "3",
+        "max_parallel": "2",
+        "deadline_ts": "123.25",
+        "protect": [
+          "src/**",
+          "docs/"
+        ],
+        "agy_session": null,
+        "base": "proposal",
+        "reset": true,
+        "coordinator": "codex"
+      },
+      "receipt": {
+        "ok": true,
+        "branch": "feature",
+        "child_wt": "tree",
+        "target_ref": "refs/heads/feature",
+        "instance_id": "inst_1",
+        "contract_version": 3,
+        "contract": {
+          "protect": [
+            "src/**",
+            "docs/"
+          ],
+          "plan": null,
+          "goal": "\u76ee\u6807",
+          "gate": "go test ./...",
+          "agy_session_dir": null,
+          "base_ref": "proposal",
+          "frozen_model": "fixed",
+          "max_effort": "high",
+          "max_attempts": 3,
+          "max_parallel": 2,
+          "deadline_ts": 123.25,
+          "delegation_id": null,
+          "delegation_depth": 0,
+          "allowed_scope": []
+        },
+        "reviews": [],
+        "merged_verified_sha": null,
+        "merged_children": [],
+        "coordinator": "codex",
+        "gate_verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "gate_verified_contract_version": 3
+      },
+      "exit": 0,
+      "configure": {
+        "reset": true,
+        "base_specified": true,
+        "coordinator": "codex"
+      }
+    }
+  ]
+}
