@@ -26,12 +26,12 @@ func CheckPythonSyntaxBatch(files map[string][]byte) error {
 // PeakFunctionCC counts decisions in each named function separately. As in
 // the source advisory, parse failures leave line counts to the caller.
 func PeakFunctionCC(source string) (int, string) {
-	fns, err := analyze(source, false)
+	p, err := analyze(source, false)
 	if err != nil {
 		return 0, ""
 	}
 	var peak function
-	for _, fn := range fns {
+	for _, fn := range p.functions {
 		if fn.cc > peak.cc {
 			peak = *fn
 		}
@@ -53,18 +53,20 @@ type analyzer struct {
 	lines     []statement
 	compile   bool
 	functions []*function
+	symbols   []declaration
+	endLine   int
 }
 
-func analyze(source string, compile bool) ([]*function, *SyntaxError) {
+func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
 	lines, err := scan(source)
 	if err != nil {
 		return nil, err
 	}
 	p := analyzer{lines: lines, compile: compile}
-	if err = p.block(scope{}, 0); err != nil {
+	if err = p.block(scope{}, 0, 0); err != nil {
 		return nil, err
 	}
-	return p.functions, nil
+	return &p, nil
 }
 
 func atDepth(tokens []token, depth int, text string) int {
@@ -76,13 +78,15 @@ func atDepth(tokens []token, depth int, text string) int {
 	return -1
 }
 
-func (p *analyzer) block(s scope, indent int) *SyntaxError {
+func (p *analyzer) block(s scope, indent, depth int) *SyntaxError {
 	previous := ""
 	last := 0
+	level := depth
 	for len(p.lines) > 0 && p.lines[0].indent >= indent {
 		stmt := p.lines[0]
 		p.lines = p.lines[1:]
 		tokens := stmt.tokens
+		p.endLine = tokens[len(tokens)-1].line
 		line := tokens[0].line
 		if stmt.indent != indent {
 			return invalid(line, "unexpected indent")
@@ -91,6 +95,7 @@ func (p *analyzer) block(s scope, indent int) *SyntaxError {
 		if !follows(previous, kind) {
 			return invalid(line, "unexpected clause")
 		}
+		level = declarationLevel(depth, level, previous, kind)
 		previous, last = kind, line
 		if kind == "" || kind == "@" {
 			if err := p.simple(s, tokens); err != nil {
@@ -105,6 +110,10 @@ func (p *analyzer) block(s scope, indent int) *SyntaxError {
 		if err != nil {
 			return err
 		}
+		index := len(p.symbols)
+		if kind == "def" || kind == "class" {
+			p.symbols = append(p.symbols, describe(tokens, level, p.endLine))
+		}
 		if colon+1 < len(tokens) {
 			if err := p.simple(child, tokens[colon+1:]); err != nil {
 				return err
@@ -118,8 +127,11 @@ func (p *analyzer) block(s scope, indent int) *SyntaxError {
 		if next.indent <= indent {
 			return invalid(next.tokens[0].line, "expected an indented block")
 		}
-		if err := p.block(child, next.indent); err != nil {
+		if err := p.block(child, next.indent, level+1); err != nil {
 			return err
+		}
+		if kind == "def" || kind == "class" {
+			p.symbols[index].EndLine = p.endLine
 		}
 	}
 	if !follows(previous, "") {

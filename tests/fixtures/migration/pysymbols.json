@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/pysource",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_context_pack.py"],
+  "fixture": "tests/fixtures/pysymbols.json",
+  "contract": "TestPythonSymbolsContract",
+  "integration": "tests/integration/pysymbols_test.go"
+}

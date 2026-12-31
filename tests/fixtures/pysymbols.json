@@ -1,0 +1,14 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_context.py:45,79,127,135",
+  "cases": [
+    {
+      "source": "def add(a, b):\n    return a + b\n",
+      "symbols": [{"name": "add", "start_line": 1, "end_line": 2}]
+    },
+    {
+      "source": "# header\fwith\u2028separators\r\ndef example():\r    return 1\n",
+      "symbols": [{"name": "example", "start_line": 2, "end_line": 3}]
+    }
+  ]
+}

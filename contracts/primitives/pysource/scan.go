@@ -133,6 +133,7 @@ func scan(source string) ([]statement, *SyntaxError) {
 				return nil, err
 			}
 			line, i = end, start+n
+			t.line = end
 			t.text = "'"
 		case nameStart(c) || unicode.IsDigit(c):
 			for i < len(chars) && namePart(chars[i]) {
