@@ -1,0 +1,11 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "path": "dir/a",
+      "body": "hi",
+      "tree": "1b1d07f46c8cc3562c4b1a1c0eae56dec8340086",
+      "error": null
+    }
+  ]
+}

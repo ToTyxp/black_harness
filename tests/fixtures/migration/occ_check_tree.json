@@ -1,0 +1,8 @@
+{
+  "package":"boxes/worktree_occ",
+  "suite":"occ-core",
+  "source":["boxes/worktree_occ/_candidate_tree.py"],
+  "fixture":"tests/fixtures/occ_check_tree.json",
+  "contract":"TestOCCCandidateTreeContract",
+  "integration":"tests/integration/occ_check_tree_test.go"
+}
