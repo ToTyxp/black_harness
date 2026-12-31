@@ -1,0 +1,580 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "initial",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [
+          {
+            "frame_type": "approval",
+            "approval_id": 1,
+            "result": {
+              "decision": "decline"
+            },
+            "accepted": false,
+            "rule": "guard:rpc.no_handler"
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 1,
+          "frame_type": "approval",
+          "method": "item/fileChange/requestApproval",
+          "params": {}
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "approval",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [
+          {
+            "frame_type": "approval",
+            "approval_id": 1,
+            "result": {
+              "permissions": {},
+              "scope": "turn"
+            },
+            "accepted": false,
+            "rule": "guard:rpc.no_handler"
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 1,
+          "frame_type": "approval",
+          "method": "item/permissions/requestApproval",
+          "params": {}
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "permissions",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [
+          {
+            "frame_type": "reserve_attempt",
+            "approval_id": 2,
+            "result": {
+              "attempt_id": "next"
+            }
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": "next",
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 2,
+          "frame_type": "reserve_attempt",
+          "reserve_attempt": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "reserve",
+      "pending": null,
+      "reserve": true
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [
+          {
+            "frame_type": "reserve_attempt",
+            "approval_id": 2,
+            "result": {
+              "attempt_id": null
+            }
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 2,
+          "frame_type": "reserve_attempt",
+          "reserve_attempt": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "denied",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [
+            "a"
+          ],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "frame_type": "started_attempt",
+          "started_attempt_id": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "started",
+      "pending": "a",
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        },
+        "sent": [],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [
+            "a"
+          ],
+          "binding": {
+            "pool_instance_id": "pool",
+            "thread_id": "thread",
+            "turn_id": "turn",
+            "lease_id": "lease",
+            "generation": 1
+          }
+        }
+      },
+      "lease": true,
+      "messages": [
+        {
+          "frame_type": "started_attempt",
+          "pool_binding": {
+            "generation": 1,
+            "lease_id": "lease",
+            "pool_instance_id": "pool",
+            "thread_id": "thread",
+            "turn_id": "turn"
+          },
+          "started_attempt_id": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "leased",
+      "pending": "a",
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "error": "Mismatched lease in start confirmation",
+      "lease": true,
+      "messages": [
+        {
+          "frame_type": "started_attempt",
+          "pool_binding": {
+            "generation": 2,
+            "lease_id": "lease",
+            "pool_instance_id": "pool",
+            "thread_id": "thread",
+            "turn_id": "turn"
+          },
+          "started_attempt_id": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "mismatch",
+      "pending": "a",
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "error": "Invalid pool binding",
+      "lease": true,
+      "messages": [
+        {
+          "frame_type": "started_attempt",
+          "pool_binding": {
+            "generation": 1,
+            "lease_id": "lease",
+            "pool_instance_id": "pool",
+            "thread_id": "thread",
+            "turn_id": " "
+          },
+          "started_attempt_id": "a"
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "blank",
+      "pending": "a",
+      "reserve": false
+    },
+    {
+      "cancel": true,
+      "expected": {
+        "reply": {
+          "final": "",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 0
+          },
+          "status": 130,
+          "reason": "turn_cancelled"
+        },
+        "sent": [
+          {
+            "action": "cancel"
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "canceled",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": true,
+      "expected": {
+        "reply": {
+          "final": "",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 0
+          },
+          "status": 130,
+          "reason": "turn_cancelled"
+        },
+        "sent": [
+          {
+            "action": "cancel"
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 2,
+          "frame_type": "reserve_attempt",
+          "reserve_attempt": "a"
+        },
+        {
+          "approval_id": 1,
+          "frame_type": "approval",
+          "method": "item/fileChange/requestApproval",
+          "params": {}
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "queued",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": true,
+      "expected": {
+        "reply": {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 130,
+          "reason": "turn_cancelled"
+        },
+        "sent": [
+          {
+            "action": "cancel"
+          }
+        ],
+        "starts": {
+          "dispatched": true,
+          "pending": null,
+          "confirmed": [],
+          "binding": null
+        }
+      },
+      "lease": false,
+      "messages": [
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 1
+        }
+      ],
+      "name": "racing_failure",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "error": "Invalid turn frame type",
+      "lease": false,
+      "messages": [
+        {
+          "final": "done",
+          "frame_type": "other",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "bad_kind",
+      "pending": null,
+      "reserve": false
+    },
+    {
+      "cancel": false,
+      "error": "Invalid approval request from pool",
+      "lease": false,
+      "messages": [
+        {
+          "approval_id": 1,
+          "frame_type": "approval",
+          "method": "unsupported",
+          "params": {}
+        },
+        {
+          "final": "done",
+          "frame_type": "result",
+          "metrics": {
+            "idle_for_sec": 0.1,
+            "partial_output_bytes": 4
+          },
+          "status": 0
+        }
+      ],
+      "name": "bad_method",
+      "pending": null,
+      "reserve": false
+    }
+  ],
+  "source": "boxes.codex_runner._client_session.ClientSession.receive with fixed frames"
+}

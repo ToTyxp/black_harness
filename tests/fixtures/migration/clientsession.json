@@ -1,0 +1,8 @@
+{
+  "package": "boxes/codex_runner/client",
+  "suite": "codex-runner",
+  "source": ["boxes/codex_runner/_client_session.py"],
+  "fixture": "tests/fixtures/clientsession.json",
+  "contract": "TestClientSession",
+  "integration": "tests/integration/clientsession_test.go"
+}
