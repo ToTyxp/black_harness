@@ -246,9 +246,9 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 			t.line = end
 			t.text = "'"
 		case asciiDigit(c) || c == '.' && i < len(chars) && asciiDigit(chars[i]):
-			n, ok := numericLiteral(chars[start:])
-			if !ok {
-				return nil, invalid(line, "invalid numeric literal")
+			n, reason := numericLiteral(chars[start:])
+			if reason != "" {
+				return nil, invalid(line, reason)
 			}
 			i = start + n
 			t.text = "0"

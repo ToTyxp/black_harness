@@ -1,6 +1,10 @@
 package pysource
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
 
 func asciiDigit(r rune) bool { return r >= '0' && r <= '9' }
 
@@ -17,25 +21,46 @@ func digits(s []rune, start int, allowed string) int {
 	return i
 }
 
-func numericLiteral(s []rune) (int, bool) {
+func numericSuffix(s []rune, n int, kind string) (int, string) {
+	if n == len(s) || !namePart(s[n]) {
+		return n, ""
+	}
+	// A non-ASCII identifier starts a separate token, not a numeric suffix.
+	if s[n] >= utf8.RuneSelf {
+		return n, "invalid syntax"
+	}
+	return n, "invalid " + kind + " literal"
+}
+
+func basedInteger(s []rune, kind, allowed string) (int, string) {
+	start := 2
+	if start < len(s) && s[start] == '_' {
+		start++
+	}
+	n := digits(s, start, allowed)
+	offending := n
+	if n > start && n < len(s) && s[n] == '_' {
+		offending++
+	}
+	if offending < len(s) && asciiDigit(s[offending]) {
+		return n, fmt.Sprintf("invalid digit '%c' in %s literal", s[offending], kind)
+	}
+	if n == start {
+		return n, "invalid " + kind + " literal"
+	}
+	return numericSuffix(s, n, kind)
+}
+
+func numericLiteral(s []rune) (int, string) {
 	const decimal = "0123456789"
 	if s[0] == '0' && len(s) > 1 {
-		allowed := ""
 		switch s[1] {
 		case 'X', 'x':
-			allowed = "0123456789abcdefABCDEF"
+			return basedInteger(s, "hexadecimal", "0123456789abcdefABCDEF")
 		case 'O', 'o':
-			allowed = "01234567"
+			return basedInteger(s, "octal", "01234567")
 		case 'B', 'b':
-			allowed = "01"
-		}
-		if allowed != "" {
-			start := 2
-			if start < len(s) && s[start] == '_' {
-				start++
-			}
-			n := digits(s, start, allowed)
-			return n, n > start && (n == len(s) || !namePart(s[n]))
+			return basedInteger(s, "binary", "01")
 		}
 	}
 	integer := digits(s, 0, decimal)
@@ -43,7 +68,7 @@ func numericLiteral(s []rune) (int, bool) {
 	if n < len(s) && s[n] == '.' {
 		n = digits(s, n+1, decimal)
 		if n+1 < len(s) && s[n] == '.' && asciiDigit(s[n+1]) {
-			return 0, false
+			return 0, "invalid syntax"
 		}
 	}
 	if n < len(s) && (s[n] == 'e' || s[n] == 'E') {
@@ -52,16 +77,16 @@ func numericLiteral(s []rune) (int, bool) {
 			n++
 		}
 		if n == len(s) || !asciiDigit(s[n]) {
-			return 0, false
+			return 0, "invalid decimal literal"
 		}
 		n = digits(s, n, decimal)
 	}
 	if n < len(s) && (s[n] == 'j' || s[n] == 'J') {
-		n++
+		return numericSuffix(s, n+1, "imaginary")
 	}
 	// Only decimal integers consisting entirely of zeros may start with 0.
-	if n == integer && n > 1 && s[0] == '0' && strings.Trim(string(s[:n]), "0_") != "" {
-		return 0, false
+	if n == integer && n > 1 && s[0] == '0' && (n == len(s) || s[n] != '_') && strings.Trim(string(s[:n]), "0_") != "" {
+		return 0, "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers"
 	}
-	return n, n == len(s) || !namePart(s[n])
+	return numericSuffix(s, n, "decimal")
 }
