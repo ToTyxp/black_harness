@@ -301,6 +301,127 @@
       "valid": true,
       "cc": 2,
       "function": "f"
+    },
+    {
+      "path": "src/extra0.py",
+      "source": "def f(x y): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra1.py",
+      "source": "def f(x=): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra2.py",
+      "source": "def f(x:): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra3.py",
+      "source": "def f(a=0,b): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra4.py",
+      "source": "def f(*): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra5.py",
+      "source": "def f(**): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra6.py",
+      "source": "def f(/,x): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra7.py",
+      "source": "def f(a,/,/,b): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra8.py",
+      "source": "def f(**kw, next): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra9.py",
+      "source": "def f[T](a:T)-\u003eT: return a",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra10.py",
+      "source": "def f(a: list[int] | None = None, /, *, b: str, **kw): pass",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra11.py",
+      "source": "def f(a=lambda x,y: x+y): return a",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra12.py",
+      "source": "def f(x=lambda a,b=1: a+b, y=3): pass",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra50.py",
+      "source": "class C[T]:\n    def m(self, arg: T) -\u003e T: return arg",
+      "valid": true,
+      "cc": 1,
+      "function": "m"
+    },
+    {
+      "path": "src/extra64.py",
+      "source": "def f(*,x=1): return x",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra65.py",
+      "source": "def f(x=0, /, y=1, *, z=1): return x or y or z",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
     }
   ],
   "oracle": [

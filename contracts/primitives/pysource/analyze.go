@@ -245,33 +245,92 @@ func identifier(s string) bool {
 }
 
 func (p *analyzer) signature(line int, args []token) *SyntaxError {
-	if len(args) < 3 || !identifier(args[0].text) || args[1].text != "(" {
+	open := atDepth(args, 0, "(")
+	if open < 1 || !identifier(args[0].text) || !validTypeParams(args[1:open]) {
 		return invalid(line, "expected function name and parameter list")
 	}
 	close := atDepth(args, 0, ")")
-	seen := map[string]bool{}
-	for i := 2; i < close; {
-		param := args[i]
-		if param.text == "," {
-			return invalid(param.line, "empty parameter")
-		}
-		if param.text == "*" || param.text == "**" {
-			i++
-			param = args[i]
-		}
-		if param.text != "," && param.text != ")" && param.text != "/" {
-			if !identifier(param.text) || (p.compile && seen[param.text]) {
-				return invalid(param.line, "invalid or duplicate argument '"+param.text+"' in function definition")
-			}
-			seen[param.text] = true
-		}
-		for i < close && (args[i].depth != 1 || args[i].text != ",") {
-			i++
-		}
-		i++
-	}
 	if close+1 < len(args) && (args[close+1].text != "->" || close+2 == len(args)) {
 		return invalid(line, "expected return annotation")
+	}
+	return p.parameters(args[open+1 : close])
+}
+
+func validTypeParams(prefix []token) bool {
+	return len(prefix) == 0 || len(prefix) >= 3 && prefix[0].text == "[" && prefix[len(prefix)-1].text == "]"
+}
+
+// A lambda in a default value may have its own comma-delimited parameters.
+func parameterEnd(args []token) int {
+	lambdas := 0
+	for i, t := range args {
+		if t.depth != 1 {
+			continue
+		}
+		switch t.text {
+		case "lambda":
+			lambdas++
+		case ":":
+			if lambdas > 0 {
+				lambdas--
+			}
+		case ",":
+			if lambdas == 0 {
+				return i
+			}
+		}
+	}
+	return len(args)
+}
+
+func (p *analyzer) parameters(args []token) *SyntaxError {
+	seen := map[string]bool{}
+	var slash, star, kwargs, defaulted bool
+	for len(args) > 0 {
+		end := parameterEnd(args)
+		line := args[0].line
+		if end == 0 || kwargs {
+			return invalid(line, "invalid parameter list")
+		}
+		part := args[:end]
+		args = args[min(end+1, len(args)):]
+		marker := part[0].text
+		switch marker {
+		case "/":
+			if len(seen) == 0 || slash || star || len(part) != 1 {
+				return invalid(line, "invalid positional-only separator")
+			}
+			slash = true
+			continue
+		case "*":
+			if star || len(part) == 1 && (len(args) == 0 || !identifier(args[0].text)) {
+				return invalid(line, "invalid keyword-only separator")
+			}
+			star = true
+			if len(part) == 1 {
+				continue
+			}
+			part = part[1:]
+		case "**":
+			if len(part) == 1 {
+				return invalid(line, "expected keyword parameter name")
+			}
+			kwargs = true
+			part = part[1:]
+		}
+		name := part[0].text
+		if !identifier(name) || p.compile && seen[name] {
+			return invalid(line, "invalid or duplicate argument '"+name+"' in function definition")
+		}
+		seen[name] = true
+		equal := atDepth(part, 1, "=")
+		if len(part) > 1 && (part[1].text != ":" && equal != 1 || len(part) == 2 || equal == 2 || equal == len(part)-1) {
+			return invalid(line, "invalid parameter annotation or default")
+		}
+		if (marker == "*" || marker == "**") && equal >= 0 || !star && !kwargs && defaulted && equal < 0 {
+			return invalid(line, "misplaced parameter default")
+		}
+		defaulted = equal >= 0
 	}
 	return nil
 }

@@ -75,3 +75,11 @@ except Exception:
 		t.Fatalf("got %+v, want %+v", symbols, want)
 	}
 }
+
+func TestGenericDefinitionOutline(t *testing.T) {
+	got, ok := pysource.PythonSymbols("def f[T](x: T) -> T:\n    return x\n")
+	want := []pysource.PythonSymbol{{Name: "f", StartLine: 1, EndLine: 2}}
+	if !ok || !slices.Equal(got, want) {
+		t.Fatalf("generic declaration: got %+v, want %+v", got, want)
+	}
+}
