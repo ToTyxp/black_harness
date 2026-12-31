@@ -1,0 +1,9 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {"attempt":{"turn":{"session_id":"new"},"session_id":"old"},"want":"new"},
+    {"attempt":{"turn":{"session_id":null},"session_id":"old"},"want":"old"},
+    {"attempt":{"turn":{},"session_id":null},"want":null},
+    {"attempt":{"session_id":"fallback"},"want":"fallback"}
+  ]
+}
