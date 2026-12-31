@@ -26,11 +26,23 @@ const (
 // tools, network client or service launcher. It deliberately withholds evidence
 // for the "uncertain" turn, so the daemon must retain the slot until reaping.
 const appPeerSource = `package main
-import("encoding/json";"fmt";"os";"strings")
+import("encoding/json";"fmt";"os";"strings";"path/filepath";"time")
 type m=map[string]any
 func main(){
  if strings.Join(os.Args[1:]," ")!="--no-daemon app-server --stdio"{os.Exit(2)}
  in,out:=json.NewDecoder(os.Stdin),json.NewEncoder(os.Stdout)
+ exe,_:=os.Executable()
+ dir:=filepath.Dir(exe)
+ configPath:=filepath.Join(dir,"peer-config.json")
+ var script struct{Poll time.Duration;Replies []struct{Mode,Text,Require,Forbid string}}
+ var methods *os.File
+ if raw,err:=os.ReadFile(configPath);err==nil{
+  if json.Unmarshal(raw,&script)!=nil||script.Poll<=0||len(script.Replies)==0{os.Exit(3)}
+  methods,err=os.Create(filepath.Join(dir,"calls"));if err!=nil{os.Exit(4)}
+  defer methods.Close()
+  // An interrupted test releases its peer even before a pool is published.
+  go func(){for{if _,err:=os.Stat(configPath);err!=nil{os.Exit(0)};time.Sleep(script.Poll)}}()
+ }else if !os.IsNotExist(err){os.Exit(5)}
  serial:=0
  var sid,tid,mode,state string
  for{
@@ -39,6 +51,7 @@ func main(){
   params,_:=req["params"].(m)
   reply:=func(body m){out.Encode(m{"id":req["id"],"result":body})}
   event:=func(method string,turn m){out.Encode(m{"method":method,"params":m{"threadId":sid,"turnId":tid,"turn":turn}})}
+  if methods!=nil{fmt.Fprintln(methods,req["method"])}
   switch req["method"]{
   case "initialize":reply(m{})
   case "initialized":
@@ -48,20 +61,34 @@ func main(){
    sid=fmt.Sprintf("s%d",serial)
    if resume,ok:=params["threadId"].(string);ok{sid=resume}
    config:=params["config"].(m)
+   access:=config["permissions"].(m)[config["default_permissions"].(string)].(m)["filesystem"].(m)
+   var writable []string
+   for path,mode:=range access{if mode=="write"{writable=append(writable,path)}}
+   sandbox:=m{"type":"readOnly","networkAccess":false}
+   if len(writable)>0{sandbox=m{"type":"workspaceWrite","networkAccess":false,"writableRoots":writable,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}}
    reply(m{"thread":m{"id":sid},"cwd":params["cwd"],"approvalPolicy":"on-request","approvalsReviewer":"user",
-    "activePermissionProfile":config["default_permissions"],"sandbox":m{"type":"readOnly","networkAccess":false},
+    "activePermissionProfile":config["default_permissions"],"sandbox":sandbox,
     "model":"fixed","serviceTier":params["serviceTier"]})
   case "turn/start":
    mode=params["input"].([]any)[0].(m)["text"].(string)
+   answer:="固定回复"
+   failure:="fixed failure"
+   if methods!=nil{
+    if len(script.Replies)==0{mode="failed";failure="unexpected extra turn"}else{
+     sample:=script.Replies[0];script.Replies=script.Replies[1:]
+     if !strings.Contains(mode,sample.Require)||(sample.Forbid!=""&&strings.Contains(mode,sample.Forbid)){
+      mode="failed";failure="unexpected prompt"
+     }else{mode,answer=sample.Mode,sample.Text}
+    }
+   }
    tid=fmt.Sprintf("t%d",serial)
    state="inProgress"
    reply(m{"turnId":tid,"turn":m{"id":tid,"status":state}})
    event("turn/started",m{"id":tid,"status":state})
    if mode=="wait"||mode=="uncertain"{continue}
    state="completed"
-   answer:="固定回复"
-   if mode=="fail"{state="failed";answer="partial"}
-   event("turn/completed",m{"id":tid,"status":state,"error":"fixed failure",
+   if mode=="fail"{state="failed";answer="partial"}else if mode=="failed"{state="failed"}
+   event("turn/completed",m{"id":tid,"status":state,"error":failure,
     "items":[]any{m{"type":"agentMessage","text":answer,"id":"reply"}}})
   case "thread/turns/list":
    reply(m{"data":[]any{m{"id":tid,"status":state}}})
@@ -480,4 +507,45 @@ func TestBBXExecAndConsult(t *testing.T) {
 	if status := p.control(t, "status"); status["pool_instance_id"] != instance || status["active_turns"] != float64(0) {
 		t.Fatal("stopped turn did not release its slot", status)
 	}
+}
+
+// A configured peer consumes exactly one fixture per turn/start. Prompt checks
+// are made before returning any supplied response, including context requests.
+type peerReply struct{ Mode, Text, Require, Forbid string }
+
+func (p *poolRun) setPeerReplies(t *testing.T, replies ...peerReply) {
+	t.Helper()
+	for _, r := range replies {
+		switch r.Mode {
+		case "completed", "failed", "wait", "uncertain":
+		default:
+			t.Fatal("invalid fixture mode", r.Mode)
+		}
+	}
+	path := filepath.Join(p.root, "peer-config.json")
+	data, err := json.Marshal(struct {
+		Poll    time.Duration
+		Replies []peerReply
+	}{poolTestPoll, replies})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			// Unblock the fixture even if launch or turn registration failed.
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+			end := time.Now().Add(poolTestLimit)
+			for p.loadState() && time.Now().Before(end) {
+				time.Sleep(poolTestPoll)
+			}
+			if p.loadState() {
+				t.Error("test daemon did not remove its state")
+			}
+		}
+	})
 }
