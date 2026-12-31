@@ -120,12 +120,16 @@ func TestDocsAndOwnership(t *testing.T) {
 	}
 	write(t, root, "tests/system/nested/unclaimed_test.go", "package tests")
 	expectError(t, root, "no test owner")
+	if err := os.Remove(filepath.Join(root, "tests/system/nested/unclaimed_test.go")); err != nil {
+		t.Fatal(err)
+	}
 	write(t, root, "boxes/security_guard/entry.go", "package guard")
 	expectError(t, root, "待迁移")
 }
 
 func TestWalkFailure(t *testing.T) {
-	if err := checkOwnership("tests", nil, fs.ErrPermission); !errors.Is(err, fs.ErrPermission) {
+	var tree migrationTree
+	if err := tree.checkOwnership("tests", nil, fs.ErrPermission); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("got %v, want permission error", err)
 	}
 }

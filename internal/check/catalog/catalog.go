@@ -90,7 +90,14 @@ func Check(root string) error {
 	if err := checkDoc(root, "docs/architecture.md", "assembly", "boxes", "contracts", "vocab"); err != nil {
 		return err
 	}
-	return fs.WalkDir(os.DirFS(root), ".", checkOwnership)
+	tree := migrationTree{
+		packages: make(map[string]bool),
+		fixtures: make(map[string]bool),
+	}
+	if err := fs.WalkDir(os.DirFS(root), ".", tree.checkOwnership); err != nil {
+		return err
+	}
+	return tree.checkRegistrations(root)
 }
 
 func validate(group string, entries []scenario, expected map[string]string) error {
@@ -143,24 +150,25 @@ func checkDoc(root, path string, markers ...string) error {
 	return nil
 }
 
-func checkOwnership(path string, entry fs.DirEntry, err error) error {
+func (tree *migrationTree) checkOwnership(path string, entry fs.DirEntry, err error) error {
 	if err != nil {
 		return err
 	}
 	if path == ".git" && entry.IsDir() {
 		return fs.SkipDir
 	}
-	if entry.IsDir() || !strings.HasSuffix(path, ".go") {
+	if entry.IsDir() {
 		return nil
 	}
-	// No product suite has a Go implementation in step 0. The first change
-	// introducing one must register its evidence and activate the matching gate.
-	top, _, _ := strings.Cut(path, "/")
-	switch top {
-	case "assembly", "boxes", "contracts", "vocab":
-		return fmt.Errorf("%s: 待迁移 — activate the corresponding %s checks and tests", path, manifest)
-	}
-	if strings.HasSuffix(path, "_test.go") && !hasTestOwner(path) {
+	dir := filepath.ToSlash(filepath.Dir(path))
+	switch {
+	case strings.HasPrefix(path, migrationDir+"/"):
+		tree.records = append(tree.records, path)
+	case dir == fixtureDir && strings.HasSuffix(path, ".json"):
+		tree.fixtures[path] = false
+	case strings.HasSuffix(path, ".go") && productPath(path):
+		tree.packages[dir] = false
+	case strings.HasSuffix(path, "_test.go") && !hasTestOwner(path):
 		return fmt.Errorf("%s: no test owner in %s", path, manifest)
 	}
 	return nil
