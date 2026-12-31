@@ -164,14 +164,8 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 	}
 	source = strings.TrimPrefix(source, "\uFEFF")
 	source = sourceNewlines(source)
-	if !utf8.ValidString(source) {
-		for row := range strings.Lines(source) {
-			if !utf8.ValidString(row) {
-				break
-			}
-			line++
-		}
-		return nil, invalid(line, "invalid UTF-8 source")
+	if err := sourceUTF8Error(source, line); err != nil {
+		return nil, err
 	}
 	chars := []rune(source)
 	var lines []statement
@@ -212,8 +206,11 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 			line++
 			continue
 		case '\\':
-			if i+1 >= len(chars) || chars[i] != '\n' {
-				return nil, invalid(line, "invalid line continuation")
+			if i == len(chars) || chars[i] == '\n' && i+1 == len(chars) {
+				return nil, invalid(line, "unexpected EOF while parsing")
+			}
+			if chars[i] != '\n' {
+				return nil, invalid(line, "unexpected character after line continuation character")
 			}
 			i++
 			line++
@@ -266,14 +263,14 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 			t.name = unicodecanon.NFKC(t.text)
 		case strings.ContainsRune("([{", c):
 			if n := len(current.tokens); n > 0 && current.tokens[n-1].text == "def" {
-				return nil, invalid(line, "expected function name")
+				return nil, invalid(line, "invalid syntax")
 			}
 			t.text = string(c)
 			stack = append(stack, t)
 		case strings.ContainsRune(")]}", c):
 			open := "([{"[strings.IndexRune(")]}", c)]
 			if len(stack) == 0 || stack[len(stack)-1].text != string(open) {
-				return nil, invalid(line, "mismatched closing delimiter")
+				return nil, delimiterError(stack, c, line)
 			}
 			stack = stack[:len(stack)-1]
 			t.depth = len(stack)
@@ -289,7 +286,7 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 			}
 			t.text = string(chars[start:i])
 		default:
-			return nil, invalid(line, "invalid character")
+			return nil, characterError(c, line)
 		}
 		current.tokens = append(current.tokens, t)
 	}
