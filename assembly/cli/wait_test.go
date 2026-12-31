@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -168,5 +169,37 @@ func TestLeaseDiagnosticPriority(t *testing.T) {
 	p, code, err := leaseReceipt(rt, a, map[string]any{"ok": false}, time.Now())
 	if err != nil || code != 1 || p["preflight_event_id"] != nil {
 		t.Fatalf("diagnostic failure masked verdict %v %d %v", p, code, err)
+	}
+}
+
+// Captured from assembly.bbx_cli.main at 34b70c13 using a recording WaitAny.
+// Neither accepted nor rejected cases start a real wait.
+func TestWaitUnicodeDecimal(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		seconds float64
+	}{
+		{"２", 2}, {" ٢.٥ ", 2.5}, {"१_०", 10}, {"𝟙.𝟚e+２", 120}, {"０", 0}, {"-０", math.Copysign(0, -1)},
+	} {
+		port := new(waitPort)
+		args := dispatchArgs(t, []string{"wait", ".", "--branch=feat/test", "--timeout-sec=" + tc.raw})
+		_, code, err := HandleWait(dispatchRuntime(port), args)
+		got := port.got.TimeoutSec
+		if err != nil || code != 0 || got == nil {
+			t.Errorf("timeout %q failed before dispatch, exit %d, error %v", tc.raw, code, err)
+			continue
+		}
+		if math.Float64bits(*got) != math.Float64bits(tc.seconds) {
+			t.Errorf("timeout %q got %v, want %v", tc.raw, *got, tc.seconds)
+		}
+	}
+	for _, raw := range []string{"０Ｘ１", "０x１p０", "1__０", "１２_", "１２．５", "²", "−１", "-１", "١e٩٩٩"} {
+		port := new(waitPort)
+		args := dispatchArgs(t, []string{"wait", ".", "--branch=feat/test", "--timeout-sec=" + raw})
+		_, _, err := HandleWait(dispatchRuntime(port), args)
+		var failure *vocab.BbxError
+		if !errors.As(err, &failure) || failure.Code != "INVALID_ARGUMENTS" || failure.ExitCode != 2 || failure.Phase != "cli" || port.got.TimeoutSec != nil {
+			t.Errorf("invalid timeout %q: err %v port %+v", raw, err, port.got)
+		}
 	}
 }

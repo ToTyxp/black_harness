@@ -20,7 +20,7 @@ const materializationSec = 30
 func waitTimeout(raw *string) (float64, error) {
 	timeout := float64(worktree.DefaultWaitTimeoutSec)
 	if raw != nil {
-		value := strings.TrimSpace(*raw)
+		value := decimal(*raw)
 		parsed, err := strconv.ParseFloat(value, 64)
 		timeout = parsed
 		if err != nil || strings.ContainsAny(value, "xX") {
