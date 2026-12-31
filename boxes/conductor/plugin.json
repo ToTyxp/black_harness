@@ -1,0 +1,9 @@
+{
+  "name": "bbx-conductor",
+  "displayName": "BBX Conductor",
+  "version": "10.0.0",
+  "description": "规划、隔离派工、代码审查与主干交付的编排规则。",
+  "suggestedPrompts": [
+    "/bbx-plan-max 对当前计划做一次只读核验"
+  ]
+}

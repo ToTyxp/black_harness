@@ -1,0 +1,31 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "tree": "d2bf3ccead71e6aaaea875489434a89809a5ab95",
+  "source": "boxes/conductor",
+  "retired": {
+    "path": "rules/REPO_HYGIENE.md",
+    "line": 18,
+    "text": "| `docs/rollback.md` | Git，回滚规范 | 登记 `STABLE_RELEASES` 换代、磁盘兼容与双向脏态验收。 |"
+  },
+  "runtime": "~/.gemini/config/plugins/bbx-runtime/bin/bbx",
+  "cases": [
+    {"cli": "branch", "mcp": "bbx_branch"},
+    {"cli": "delegate", "mcp": "bbx_delegate"},
+    {"cli": "submit", "mcp": "bbx_submit"},
+    {"cli": "wait", "mcp": "bbx_wait"},
+    {"cli": "abort", "mcp": "bbx_abort"},
+    {"cli": "review", "mcp": "bbx_review"},
+    {"cli": "consult", "mcp": "bbx_consult"},
+    {"cli": "exec", "mcp": "bbx_exec"},
+    {"cli": "merge-main", "mcp": "bbx_merge_main"},
+    {"cli": "merge-branch", "mcp": "bbx_merge_branch"},
+    {"cli": "status", "mcp": "bbx_status"},
+    {"cli": "run", "mcp": "bbx_run"},
+    {"cli": "land-batch", "mcp": "bbx_land_batch"},
+    {"cli": "update-spec", "mcp": "bbx_update_spec"},
+    {"cli": "reverify", "mcp": "bbx_reverify"},
+    {"cli": "lead"},
+    {"cli": "recast"},
+    {"cli": "gc"}
+  ]
+}
