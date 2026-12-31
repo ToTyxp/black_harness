@@ -136,7 +136,7 @@ function inspectRead(name, args, seg, hasStdin = false) {
     pat.consumed = true;
   }
   if (badOperand) return false;
-  if (!operands.length && ((recursive && (!hasStdin || files)) || name === 'ls')) {
+  if (!operands.length && ((name === 'grep' && recursive) || (name === 'rg' && (!hasStdin || files)) || name === 'ls')) {
     (recursive ? seg.recursiveReadOps : seg.readOps).push('.');
   }
   for (const word of operands) {
@@ -262,6 +262,10 @@ function collectEvidence(words, seg, { includeFirst = false } = {}) {
     }
     const attached = /^-[A-Za-z]((?:\/|\.\.?\/|~\/).+)$|^-[A-Za-z]+((?:\.\.?\/|~\/).+)$/.exec(v);
     if (attached) paths.add(attached[1] ?? attached[2]);
+    const relAttached = /^-[A-Za-z]([A-Za-z0-9._@-]+\/.+)$/.exec(v);
+    if (relAttached) paths.add(relAttached[1]);
+    const relAttached2 = /^-[A-Za-z]{2}([A-Za-z0-9._@-]+\/.+)$/.exec(v);
+    if (relAttached2) paths.add(relAttached2[1]);
     const eq = v.indexOf('=');
     if (eq > 0 && /^[\w./~@+-]+$/.test(v.slice(eq + 1))) paths.add(v.slice(eq + 1));
     const scan = v.replace(nonFileUrl, ' ');
@@ -278,7 +282,9 @@ export function inspectShellSegments(line) {
     const hasPipeIn = prevPipe;
     prevPipe = cmd.separator === '|';
     const seg = {
-      separator: cmd.separator, readOps: [], recursiveReadOps: [], globDirs: [], gitDirs: [],
+      separator: cmd.separator, openParens: cmd.openParens, closeParens: cmd.closeParens,
+      pipeIsolated: cmd.separator === '|' || (hasPipeIn && !cmd.openParens),
+      readOps: [], recursiveReadOps: [], globDirs: [], gitDirs: [],
       shellOps: { readOps: [], writeOps: [] },
     };
     const words = [], all = [];
@@ -292,12 +298,12 @@ export function inspectShellSegments(line) {
       if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) {
         valid = false;
         word.badRedirect = true;
-        if (!/^\d*<<</.test(token.redirect) && !/^\d*<<-?$/.test(token.redirect)) {
-          if (pathWord(word)) {
-            seg.shellOps[token.redirect.includes('>') ? 'writeOps' : 'readOps'].push(pathValue(word));
-            word.badRedirectHandled = true;
-          }
-        } else {
+        if (/^\d*<<-?$/.test(token.redirect)) {
+          word.badRedirectHandled = true;
+        } else if (/^\d*<<<$/.test(token.redirect)) {
+          word.isHereString = true;
+        } else if (pathWord(word)) {
+          seg.shellOps[token.redirect.includes('>') ? 'writeOps' : 'readOps'].push(pathValue(word));
           word.badRedirectHandled = true;
         }
         continue;
@@ -319,7 +325,9 @@ export function inspectShellSegments(line) {
     if (!valid || !recognized) {
       unverified = true;
       for (const word of all) {
-        if (word.badRedirect && !word.badRedirectHandled) collectEvidence([word], seg, { includeFirst: true });
+        if (word.badRedirect && !word.badRedirectHandled) {
+          collectEvidence([word], seg, { includeFirst: !word.isHereString });
+        }
       }
       if (!recognized) {
         const evidenceWords = all.filter(word => !word.consumed && !word.badRedirect);
@@ -393,9 +401,19 @@ export async function evaluateShellCalls({
     let entryCwds = new Set([initialCwd]);
     let pendingTrueCwds = new Set();
     let pendingFalseCwds = new Set();
+    const cwdStack = [];
     for (const seg of call.segments ?? []) {
-      const segTrueCwds = new Set();
-      const segFalseCwds = new Set();
+      for (let k = 0; k < (seg.openParens ?? 0); k++) {
+        cwdStack.push({
+          entryCwds: new Set(entryCwds),
+          pendingTrueCwds: new Set(pendingTrueCwds),
+          pendingFalseCwds: new Set(pendingFalseCwds),
+        });
+        pendingTrueCwds = new Set();
+        pendingFalseCwds = new Set();
+      }
+      let segTrueCwds = new Set();
+      let segFalseCwds = new Set();
       for (const cwd of entryCwds) {
         // Redirections are opened by the shell before cd or any git -C takes effect.
         for (const path of seg.shellOps.readOps) await check(path, cwd, 'read');
@@ -407,10 +425,30 @@ export async function evaluateShellCalls({
         for (const path of seg.globDirs) await check(path, base, 'glob');
 
         segFalseCwds.add(cwd);
-        const next = seg.cdTarget === undefined ? cwd : await advance(seg.cdTarget, cwd, {
-          physical: seg.cdPhysical, requireExisting: seg.separator !== '&&',
-        });
-        if (next !== null) segTrueCwds.add(next);
+        if (seg.cdTarget === undefined) {
+          segTrueCwds.add(cwd);
+        } else {
+          const next = await advance(seg.cdTarget, cwd, {
+            physical: seg.cdPhysical, requireExisting: seg.separator !== '&&' && !seg.pipeIsolated,
+          });
+          if (seg.pipeIsolated) segTrueCwds.add(cwd);
+          else if (next !== null) segTrueCwds.add(next);
+        }
+      }
+      for (let k = 0; k < (seg.closeParens ?? 0); k++) {
+        if (!cwdStack.length) {
+          unverified = true;
+          segTrueCwds = new Set([null]);
+          segFalseCwds = new Set([null]);
+          pendingTrueCwds = new Set();
+          pendingFalseCwds = new Set();
+        } else {
+          const outer = cwdStack.pop();
+          segTrueCwds = new Set(outer.entryCwds);
+          segFalseCwds = new Set(outer.entryCwds);
+          pendingTrueCwds = new Set(outer.pendingTrueCwds);
+          pendingFalseCwds = new Set(outer.pendingFalseCwds);
+        }
       }
       if (seg.separator === '&&') {
         entryCwds = new Set([...pendingTrueCwds, ...segTrueCwds]);
@@ -428,6 +466,7 @@ export async function evaluateShellCalls({
       // Keep checking absolute operands even when no successful cwd is known.
       if (!entryCwds.size) entryCwds.add(null);
     }
+    if (cwdStack.length) unverified = true;
   }
   return { unverified, conflict };
 }
