@@ -1681,6 +1681,35 @@
       "line": 2,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "review15.py",
+      "source": "@x = 1\ndef f(): pass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review16.py",
+      "source": "@item if flag else other\ndef f(): pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review17.py",
+      "source": "@deco\ndef f(): return 1\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review64.py",
+      "source": "@deco(key=1)\ndef f(): pass\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
     }
   ],
   "oracle": [

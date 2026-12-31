@@ -151,6 +151,9 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			previous = kind
 		}
 		if kind == "@" {
+			if atDepth(tokens, 0, "=") >= 0 && tokens[1].text != "lambda" {
+				return invalid(line, "assignment in decorator expression")
+			}
 			// A nested FunctionDef owns its decorators. A ClassDef is
 			// traversed by the enclosing function's complexity walk.
 			decorator := s
