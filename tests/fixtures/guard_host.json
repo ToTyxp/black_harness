@@ -1,0 +1,651 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "CommandLine": "echo ok"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "command": "git push"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "force_ask",
+        "reason": "Operation requires host confirmation (git push).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "command": "bbx gc . --apply && true"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "force_ask",
+        "reason": "Operation requires host confirmation (bbx gc --apply).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "command_line": "bbx update-spec . run job --patch '{}'"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "ask",
+        "reason": "BBX operation requires host confirmation (bbx update-spec).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "CommandLine": "echo ok > .git/config"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Command touches a protected path.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "CommandLine": ""
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Shell command is missing or malformed.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "CommandLine": false
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Tool paths or arguments cannot be verified.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "Path": "file"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "Path": "file"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "untrusted",
+          "lock": null,
+          "reason": "Session identity is missing."
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "edit_file",
+        "args": {
+          "Path": "src/name"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "unknown",
+        "args": {},
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_status",
+        "args": {
+          "repo": "/project"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_status",
+        "args": {
+          "repo": "/project"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "BBX MCP operations require the coordinator.",
+        "identity": {
+          "kind": "untrusted",
+          "lock": null,
+          "reason": "Session identity is missing."
+        },
+        "rule": "guard:host.untrusted"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_submit",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "request_id": "task-1",
+          "allow": [
+            "src/**"
+          ],
+          "verify_cmd": "true"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_submit",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "request_id": "task-1",
+          "allow": [
+            "src/**"
+          ],
+          "verify_cmd": "git push"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "BBX verification command is disallowed.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.protected_path"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_submit",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "request_id": "task-1",
+          "allow": [
+            "src/**"
+          ],
+          "verify_cmd": "true"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Host subagent cannot execute this BBX command.",
+        "identity": {
+          "kind": "subagent",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.bbx_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_consult",
+        "args": {
+          "repo": "/project",
+          "prompt_text": "Review docs"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": true
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "subagent",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_merge_main",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "force_ask",
+        "reason": "BBX operation requires host confirmation (bbx merge-main).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_update_spec",
+        "args": {
+          "repo": "/project",
+          "run_id": "job",
+          "slice_id": "s1",
+          "patch": {
+            "intent": "check"
+          }
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "ask",
+        "reason": "BBX operation requires host confirmation (bbx update-spec).",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.confirm_command"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_branch",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "goal": "Write docs",
+          "gate": "true"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "bbx_status",
+        "args": {
+          "repo": "/project",
+          "branch": "feat/a",
+          "probe": true
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Tool paths or arguments cannot be verified.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "invoke_subagent",
+        "args": {
+          "TypeName": "bbx-squad-lead",
+          "Prompt": "Missing lock"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Launching bbx-squad-lead requires a valid [SUBAGENT_LOCK role=squad_lead ...] header.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.subagent_role_denied"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "call_mcp_tool",
+        "args": {
+          "ServerName": "bbx",
+          "ToolName": "unknown"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "Inspect the project",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Unknown or malformed BBX MCP tool.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "run_command",
+        "args": {
+          "command": "echo ok"
+        },
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project]",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "deny",
+        "reason": "Tool paths or arguments cannot be verified.",
+        "identity": {
+          "kind": "locked",
+          "lock": {
+            "role": "squad_lead",
+            "repo": "/project",
+            "branch": "feat/a",
+            "protect": [],
+            "delegation_id": "",
+            "generation": 0,
+            "parent_branch": ""
+          },
+          "reason": ""
+        },
+        "rule": "guard:host.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "tool_name": "send_message",
+        "args": {},
+        "cwd": "/example",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "[SUBAGENT_LOCK role=squad_lead branch=feat/a repo=/project]",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "expected": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "locked",
+          "lock": {
+            "role": "squad_lead",
+            "repo": "/project",
+            "branch": "feat/a",
+            "protect": [],
+            "delegation_id": "",
+            "generation": 0,
+            "parent_branch": ""
+          },
+          "reason": ""
+        },
+        "rule": ""
+      }
+    }
+  ]
+}
