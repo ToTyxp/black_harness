@@ -1,0 +1,77 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "branch",
+      "mcp": true
+    },
+    {
+      "command": "delegate",
+      "mcp": true
+    },
+    {
+      "command": "lead",
+      "mcp": false
+    },
+    {
+      "command": "submit",
+      "mcp": true
+    },
+    {
+      "command": "wait",
+      "mcp": true
+    },
+    {
+      "command": "abort",
+      "mcp": true
+    },
+    {
+      "command": "review",
+      "mcp": true
+    },
+    {
+      "command": "exec",
+      "mcp": true
+    },
+    {
+      "command": "consult",
+      "mcp": true
+    },
+    {
+      "command": "merge-main",
+      "mcp": true
+    },
+    {
+      "command": "merge-branch",
+      "mcp": true
+    },
+    {
+      "command": "status",
+      "mcp": true
+    },
+    {
+      "command": "run",
+      "mcp": true
+    },
+    {
+      "command": "reverify",
+      "mcp": true
+    },
+    {
+      "command": "update-spec",
+      "mcp": true
+    },
+    {
+      "command": "recast",
+      "mcp": false
+    },
+    {
+      "command": "land-batch",
+      "mcp": true
+    },
+    {
+      "command": "gc",
+      "mcp": false
+    }
+  ]
+}
