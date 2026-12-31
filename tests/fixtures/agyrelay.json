@@ -1,0 +1,11 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "AgyRelay.dispatch",
+  "precondition": "empty configuration, coordinator codex, target refs/heads/feat/a, tier flash",
+  "side_effects": [],
+  "cases": [
+    {"gate":"","exit":1,"payload":{"ok":false,"phase":"lead","code":"CODEX_BRANCH_REQUIRED","error":"refs/heads/feat/a"}},
+    {"gate":"check","protect":["x,y"],"exit":1,"payload":{"ok":false,"phase":"lead","code":"INVALID_LOCK_FIELD","error":"A comma in a protection pattern is ambiguous."}},
+    {"gate":"check","protect":["x\ny"],"exit":1,"payload":{"ok":false,"phase":"lead","code":"INVALID_LOCK_FIELD","error":"Line breaks are not valid in a branch lock."}}
+  ]
+}

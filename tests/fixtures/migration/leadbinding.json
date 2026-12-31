@@ -1,0 +1,8 @@
+{
+  "package": "assembly/lead",
+  "suite": "conductor-and-observer",
+  "source": ["assembly/container.py"],
+  "fixture": "tests/fixtures/leadbinding.json",
+  "contract": "TestLeadBindingContract",
+  "integration": "tests/integration/leadbinding_test.go"
+}

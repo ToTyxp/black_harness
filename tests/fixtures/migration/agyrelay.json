@@ -1,0 +1,8 @@
+{
+  "package": "boxes/agy_relay",
+  "suite": "conductor-and-observer",
+  "source": ["boxes/agy_relay/__init__.py"],
+  "fixture": "tests/fixtures/agyrelay.json",
+  "contract": "TestAgyRelayContract",
+  "integration": "tests/integration/agyrelay_test.go"
+}

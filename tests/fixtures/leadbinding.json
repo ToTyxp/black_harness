@@ -1,0 +1,11 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "assembly.container relay binding to AgyRelay(config_dir).gc",
+  "precondition": "one cold binding under config/leads, no sidecar, cases run in order",
+  "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "cases": [
+    {"apply":false,"bindings":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"exists":true},
+    {"apply":true,"bindings":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"exists":false},
+    {"apply":false,"bindings":[],"exists":false}
+  ]
+}
