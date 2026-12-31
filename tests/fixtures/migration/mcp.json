@@ -1,0 +1,8 @@
+{
+  "package": "contracts/cli/mcp",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/cli/_cli_mcp.py", "contracts/cli/cli_contract.py"],
+  "fixture": "tests/fixtures/mcp.json",
+  "contract": "TestMCPContract",
+  "integration": "tests/integration/mcp_test.go"
+}

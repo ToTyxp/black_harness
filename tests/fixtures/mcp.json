@@ -1,0 +1,2560 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "deadline_ts": 1797211200.5,
+        "gate": "go test ./...",
+        "goal": "完成",
+        "max_attempts": 2,
+        "repo": "/repo",
+        "reset": true
+      },
+      "name": "branch",
+      "operation": "argv",
+      "result": [
+        [
+          "branch",
+          "--branch=feat/t",
+          "--goal=完成",
+          "--gate=go test ./...",
+          "--max-attempts=2",
+          "--deadline-ts=1797211200.5",
+          "--reset",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "action": "open",
+        "allow": [
+          "x"
+        ],
+        "branch": "feat/t",
+        "deputy_id": "a",
+        "gate": "go test",
+        "goal": "ship",
+        "repo": "/repo"
+      },
+      "name": "delegate",
+      "operation": "argv",
+      "result": [
+        [
+          "delegate",
+          "--action=open",
+          "--branch=feat/t",
+          "--deputy-id=a",
+          "--allow=[\"x\"]",
+          "--goal=ship",
+          "--gate=go test",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "req",
+        "slices": [
+          {
+            "context_refs": [
+              "a:1-2"
+            ],
+            "edits": [
+              {
+                "new": "行",
+                "op": "create",
+                "path": "a"
+              }
+            ],
+            "effort": "medium",
+            "read_pins": [
+              "README.md"
+            ],
+            "scope": {
+              "allowed": [
+                "src/**"
+              ]
+            },
+            "slice_id": "s"
+          }
+        ]
+      },
+      "name": "submit",
+      "operation": "argv",
+      "result": [
+        [
+          "submit",
+          "--branch=feat/t",
+          "--request-id=req",
+          "--slices=[{\"context_refs\": [\"a:1-2\"], \"edits\": [{\"new\": \"行\", \"op\": \"create\", \"path\": \"a\"}], \"effort\": \"medium\", \"read_pins\": [\"README.md\"], \"scope\": {\"allowed\": [\"src/**\"]}, \"slice_id\": \"s\"}]",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "lease_ids": [
+          "l1"
+        ],
+        "repo": "/repo",
+        "timeout_sec": 30.5
+      },
+      "name": "wait",
+      "operation": "argv",
+      "result": [
+        [
+          "wait",
+          "--branch=feat/t",
+          "--lease-ids=[\"l1\"]",
+          "--timeout-sec=30.5",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "lease_id": "l1",
+        "reason": "stop",
+        "repo": "/repo"
+      },
+      "name": "abort",
+      "operation": "argv",
+      "result": [
+        [
+          "abort",
+          "--branch=feat/t",
+          "--lease-id=l1",
+          "--reason=stop",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "multi_agent": false,
+        "repo": "/repo"
+      },
+      "name": "review",
+      "operation": "argv",
+      "result": [
+        [
+          "review",
+          "--branch=feat/t",
+          "--no-multi-agent",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "multi_agent": true,
+        "prompt_text": "--line1\nline2",
+        "repo": "/repo with spaces",
+        "toolSummary": "metadata"
+      },
+      "name": "exec",
+      "operation": "argv",
+      "result": [
+        [
+          "exec",
+          "--prompt-text=--line1\nline2",
+          "--multi-agent",
+          "--",
+          "/repo with spaces"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "prompt_text": "问"
+      },
+      "name": "consult",
+      "operation": "argv",
+      "result": [
+        [
+          "consult",
+          "--prompt-text=-",
+          "--",
+          "."
+        ],
+        "问"
+      ],
+      "threshold": 2
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "cleanup": true,
+        "repo": "/repo",
+        "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "name": "merge-main",
+      "operation": "argv",
+      "result": [
+        [
+          "merge-main",
+          "--cleanup",
+          "--",
+          "/repo",
+          "feat/t",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t--child",
+        "repo": "/repo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "name": "merge-branch",
+      "operation": "argv",
+      "result": [
+        [
+          "merge-branch",
+          "--",
+          "/repo",
+          "feat/t--child",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "history": true,
+        "repo": "/repo"
+      },
+      "name": "status",
+      "operation": "argv",
+      "result": [
+        [
+          "status",
+          "--branch=feat/t",
+          "--history",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "findings": [],
+        "max_attempts": 2,
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "name": "run",
+      "operation": "argv",
+      "result": [
+        [
+          "run",
+          "--max-attempts=2",
+          "--",
+          "/repo",
+          "r",
+          "s"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "repo": "/repo",
+        "run_id": "r"
+      },
+      "name": "land-batch",
+      "operation": "argv",
+      "result": [
+        [
+          "land-batch",
+          "--",
+          "/repo",
+          "r"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "patch": {
+          "context_refs": [
+            "a:1-1"
+          ],
+          "intent": "修复",
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": []
+          }
+        },
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "name": "update-spec",
+      "operation": "argv",
+      "result": [
+        [
+          "update-spec",
+          "--patch=-",
+          "--",
+          "/repo",
+          "r",
+          "s"
+        ],
+        "{\"context_refs\": [\"a:1-1\"], \"intent\": \"修复\", \"scope\": {\"allowed\": [\"src/**\"], \"protected\": []}}"
+      ]
+    },
+    {
+      "arguments": {
+        "note": "recheck",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "name": "reverify",
+      "operation": "argv",
+      "result": [
+        [
+          "reverify",
+          "--note=recheck",
+          "--",
+          "/repo",
+          "r",
+          "s"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "gate": "go test",
+        "repo": "/repo"
+      },
+      "error": "branch requires --plan or --goal",
+      "name": "branch",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "action": "open",
+        "branch": "feat/t--dep-a",
+        "repo": "/repo"
+      },
+      "error": "delegate open requires nonempty --deputy-id",
+      "name": "delegate",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices requires slice_id and scope",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "timeout_sec": true
+      },
+      "error": "--timeout-sec requires a string value",
+      "name": "wait",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo"
+      },
+      "error": "abort requires --lease-id",
+      "name": "abort",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "prior_review": "relative",
+        "repo": "/repo"
+      },
+      "error": "--prior-review requires an absolute host path",
+      "name": "review",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "prompt": "relative",
+        "repo": "/repo"
+      },
+      "error": "--prompt requires an absolute host path",
+      "name": "exec",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "model": "other",
+        "out": "/out",
+        "prompt_text": "q"
+      },
+      "error": "Unknown consult MCP arguments: model, out",
+      "name": "consult",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo"
+      },
+      "error": "merge-main requires verified_sha",
+      "name": "merge-main",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "",
+        "repo": "/repo"
+      },
+      "error": "branch requires a nonempty string",
+      "name": "merge-branch",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "repo": "/repo",
+        "slice_id": "s"
+      },
+      "error": "status slice_id requires run_id",
+      "name": "status",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "max_attempts": 1.2,
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "error": "--max-attempts requires a string value",
+      "name": "run",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "repo": "relative",
+        "run_id": "r"
+      },
+      "error": "repo requires an absolute host path",
+      "name": "land-batch",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "patch": {
+          "read_pins": [
+            "a"
+          ]
+        },
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "error": "--patch contains unknown fields: read_pins",
+      "name": "update-spec",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "auto_stage": 1,
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "error": "--auto-stage requires a boolean",
+      "name": "reverify",
+      "operation": "argv"
+    },
+    {
+      "arguments": {},
+      "error": "Unknown BBX MCP subcommand: gc",
+      "name": "gc",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "scope": {
+              "allowed": [],
+              "other": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices has invalid scope",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                1
+              ]
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices has invalid scope",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "scope": {},
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices has invalid scope",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "scope": null,
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices has invalid scope",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "intent": true,
+            "scope": {
+              "allowed": [
+                "file"
+              ]
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices.intent requires a valid string",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "scope": {
+              "allowed": [
+                "file"
+              ]
+            },
+            "slice_id": "a",
+            "verify_cmd": "go test"
+          }
+        ]
+      },
+      "name": "submit",
+      "operation": "argv",
+      "result": [
+        [
+          "submit",
+          "--branch=feat/t",
+          "--request-id=r",
+          "--slices=[{\"scope\": {\"allowed\": [\"file\"]}, \"slice_id\": \"a\", \"verify_cmd\": \"go test\"}]",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "timeout_sec": "12.50"
+      },
+      "name": "wait",
+      "operation": "argv",
+      "result": [
+        [
+          "wait",
+          "--branch=feat/t",
+          "--timeout-sec=12.50",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "prompt": "/q",
+        "prompt_text": "notes"
+      },
+      "error": "consult requires exactly one of --prompt, --prompt-text",
+      "name": "consult",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "instructions": "/i",
+        "out": "/output",
+        "prompt": "/input",
+        "repo": "/repo",
+        "schema": "/s"
+      },
+      "name": "exec",
+      "operation": "argv",
+      "result": [
+        [
+          "exec",
+          "--prompt=/input",
+          "--instructions=/i",
+          "--schema=/s",
+          "--out=/output",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "repo": "/repo",
+        "run_id": "--run",
+        "slice_id": "-slice"
+      },
+      "name": "status",
+      "operation": "argv",
+      "result": [
+        [
+          "status",
+          "--",
+          "/repo",
+          "--run",
+          "-slice"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "effort": "impossible",
+            "scope": {
+              "allowed": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices.effort requires a valid string",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "read_pins": "a",
+            "scope": {
+              "allowed": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices.read_pins requires a list of nonempty strings",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "read_pins": [
+              " "
+            ],
+            "scope": {
+              "allowed": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices.read_pins requires a list of nonempty strings",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "allow": [
+          " "
+        ],
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r"
+      },
+      "error": "--allow requires a list of nonempty strings",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": "[]"
+      },
+      "error": "--slices requires a JSON array of objects",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "extra": 1,
+            "other": "",
+            "scope": {
+              "allowed": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices contains unknown fields: extra, other",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "request_id": "r",
+        "slices": [
+          {
+            "context_refs": [
+              "a:2-1"
+            ],
+            "scope": {
+              "allowed": []
+            },
+            "slice_id": "a"
+          }
+        ]
+      },
+      "error": "--slices[0].context_refs: --context-refs: Expected a positive inclusive line range",
+      "name": "submit",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "patch": {
+          "scope": {
+            "allowed": []
+          }
+        },
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "error": "--patch scope requires both allowed and protected arrays of strings",
+      "name": "update-spec",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "findings": [
+          {
+            "code": "failed"
+          }
+        ],
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "name": "run",
+      "operation": "argv",
+      "result": [
+        [
+          "run",
+          "--findings=[{\"code\": \"failed\"}]",
+          "--",
+          "/repo",
+          "r",
+          "s"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "toolSummary": false
+      },
+      "error": "toolSummary requires a string",
+      "name": "status",
+      "operation": "argv"
+    },
+    {
+      "arguments": {
+        "history": false,
+        "stats": true
+      },
+      "name": "status",
+      "operation": "argv",
+      "result": [
+        [
+          "status",
+          "--stats"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "branch": "feat/t",
+        "repo": "/repo",
+        "timeout_sec": 30
+      },
+      "name": "wait",
+      "operation": "argv",
+      "result": [
+        [
+          "wait",
+          "--branch=feat/t",
+          "--timeout-sec=30",
+          "--",
+          "/repo"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "prompt_text": "-",
+        "repo": "/repo"
+      },
+      "name": "exec",
+      "operation": "argv",
+      "result": [
+        [
+          "exec",
+          "--prompt-text=-",
+          "--",
+          "/repo"
+        ],
+        "-"
+      ]
+    },
+    {
+      "arguments": {
+        "prompt_text": "问"
+      },
+      "name": "consult",
+      "operation": "argv",
+      "result": [
+        [
+          "consult",
+          "--prompt-text=问",
+          "--",
+          "."
+        ],
+        null
+      ],
+      "threshold": 3
+    },
+    {
+      "arguments": {},
+      "name": "status",
+      "operation": "argv",
+      "result": [
+        [
+          "status"
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "multi_agent": false,
+        "prompt": "/q"
+      },
+      "name": "consult",
+      "operation": "argv",
+      "result": [
+        [
+          "consult",
+          "--prompt=/q",
+          "--",
+          "."
+        ],
+        null
+      ]
+    },
+    {
+      "arguments": {
+        "prompt_text": "question"
+      },
+      "name": "consult",
+      "operation": "bind",
+      "result": {
+        "prompt_text": "question",
+        "repo": "/workspace/sub/.."
+      },
+      "workspace": "/workspace/sub/.."
+    },
+    {
+      "arguments": {
+        "prompt_text": "question",
+        "repo": "."
+      },
+      "name": "consult",
+      "operation": "bind",
+      "result": {
+        "prompt_text": "question",
+        "repo": "/workspace"
+      },
+      "workspace": "/workspace"
+    },
+    {
+      "arguments": {
+        "prompt_text": "question",
+        "repo": "/alt"
+      },
+      "name": "consult",
+      "operation": "bind",
+      "result": {
+        "prompt_text": "question",
+        "repo": "/alt"
+      },
+      "workspace": "relative"
+    },
+    {
+      "arguments": {
+        "prompt_text": "question"
+      },
+      "error": "workspace requires an absolute host path",
+      "name": "consult",
+      "operation": "bind",
+      "workspace": "relative"
+    },
+    {
+      "arguments": {},
+      "name": "status",
+      "operation": "bind",
+      "result": {},
+      "workspace": "relative"
+    },
+    {
+      "arguments": {
+        "repo": "/repo",
+        "toolSummary": "m"
+      },
+      "name": "bbx_merge_main",
+      "operation": "normalize",
+      "result": [
+        "merge-main",
+        {
+          "repo": "/repo"
+        }
+      ]
+    },
+    {
+      "arguments": {
+        "repo": "/repo"
+      },
+      "name": "bbx-runtime_bbx_bbx_merge_main",
+      "operation": "normalize",
+      "result": [
+        "merge-main",
+        {
+          "repo": "/repo"
+        }
+      ]
+    },
+    {
+      "arguments": {},
+      "name": "other_bbx_status",
+      "operation": "normalize",
+      "result": null
+    },
+    {
+      "arguments": {},
+      "name": "bbx-runtime_bbx_bbx_gc",
+      "operation": "normalize",
+      "result": null
+    },
+    {
+      "arguments": {
+        "ServerName": "bbx",
+        "ToolName": "bbx_status"
+      },
+      "name": "call_mcp_tool",
+      "operation": "normalize",
+      "result": [
+        "status",
+        {}
+      ]
+    },
+    {
+      "arguments": {
+        "arguments": "{\"repo\":\"/repo\",\"toolSummary\":\"ok\"}",
+        "serverName": "custom_bbx",
+        "toolName": "bbx_status"
+      },
+      "name": "call_mcp_tool",
+      "operation": "normalize",
+      "result": [
+        "status",
+        {
+          "repo": "/repo"
+        }
+      ]
+    },
+    {
+      "arguments": {
+        "ServerName": "other",
+        "ToolName": "bbx_status"
+      },
+      "name": "call_mcp_tool",
+      "operation": "normalize",
+      "result": null
+    },
+    {
+      "arguments": {
+        "ServerName": "bbx",
+        "ToolName": 1
+      },
+      "name": "call_mcp_tool",
+      "operation": "normalize",
+      "result": null
+    },
+    {
+      "arguments": {
+        "Arguments": "{\"repo\":\"/r\",\"repo\":\"/r2\"}",
+        "ServerName": "bbx",
+        "ToolName": "bbx_status"
+      },
+      "error": "BBX MCP arguments must be a valid JSON object (DUPLICATE_KEY)",
+      "name": "call_mcp_tool",
+      "operation": "normalize"
+    },
+    {
+      "arguments": {
+        "Arguments": "{",
+        "ServerName": "bbx",
+        "ToolName": "bbx_status"
+      },
+      "error": "BBX MCP arguments must be a valid JSON object (INVALID_JSON)",
+      "name": "call_mcp_tool",
+      "operation": "normalize"
+    },
+    {
+      "arguments": {
+        "Arguments": [],
+        "ServerName": "bbx",
+        "ToolName": "bbx_status"
+      },
+      "error": "BBX MCP arguments must be a JSON object",
+      "name": "call_mcp_tool",
+      "operation": "normalize"
+    },
+    {
+      "arguments": {
+        "toolSummary": false
+      },
+      "error": "toolSummary requires a string",
+      "name": "bbx_status",
+      "operation": "normalize"
+    },
+    {
+      "arguments": {
+        "instructions": "/i",
+        "out": "/o",
+        "prompt": "/p",
+        "repo": "/repo",
+        "schema": "/s"
+      },
+      "name": "exec",
+      "operation": "paths",
+      "result": [
+        [
+          "/repo",
+          false
+        ],
+        [
+          "/p",
+          false
+        ],
+        [
+          "/i",
+          false
+        ],
+        [
+          "/s",
+          false
+        ],
+        [
+          "/o",
+          true
+        ],
+        [
+          "/o.partial",
+          true
+        ]
+      ]
+    },
+    {
+      "arguments": {
+        "out": " "
+      },
+      "name": "exec",
+      "operation": "paths",
+      "result": [
+        [
+          " ",
+          true
+        ]
+      ]
+    },
+    {
+      "arguments": {
+        "slices": [
+          null,
+          {
+            "plan": "outer",
+            "prior_review": "",
+            "spec": {
+              "plan": "inner",
+              "prior_review": "review"
+            }
+          }
+        ],
+        "slices_file": "/slices.json"
+      },
+      "name": "submit",
+      "operation": "paths",
+      "result": [
+        [
+          "/slices.json",
+          false
+        ],
+        [
+          "outer",
+          false
+        ],
+        [
+          "",
+          false
+        ],
+        [
+          "inner",
+          false
+        ],
+        [
+          "review",
+          false
+        ]
+      ]
+    },
+    {
+      "arguments": {
+        "patch": {
+          "plan": " ",
+          "prior_review": "review"
+        }
+      },
+      "name": "update-spec",
+      "operation": "paths",
+      "result": [
+        [
+          " ",
+          false
+        ],
+        [
+          "review",
+          false
+        ]
+      ]
+    },
+    {
+      "arguments": {},
+      "name": "consult",
+      "operation": "paths",
+      "result": [
+        [
+          ".",
+          false
+        ]
+      ]
+    },
+    {
+      "arguments": {},
+      "name": "missing",
+      "operation": "paths",
+      "result": []
+    },
+    {
+      "arguments": {
+        "slices": [
+          {
+            "verify_cmd": " "
+          },
+          {
+            "spec": {
+              "verify_cmd": "test two"
+            },
+            "verify_cmd": "test"
+          }
+        ],
+        "verify_cmd": "go test"
+      },
+      "name": "submit",
+      "operation": "verify",
+      "result": [
+        "go test",
+        "test",
+        "test two"
+      ]
+    },
+    {
+      "arguments": {
+        "patch": {
+          "verify_cmd": "go test ./..."
+        }
+      },
+      "name": "update-spec",
+      "operation": "verify",
+      "result": [
+        "go test ./..."
+      ]
+    },
+    {
+      "arguments": {
+        "gate": "go test"
+      },
+      "name": "review",
+      "operation": "verify",
+      "result": [
+        "go test"
+      ]
+    },
+    {
+      "arguments": {},
+      "name": "status",
+      "operation": "verify",
+      "result": []
+    }
+  ],
+  "schema": [
+    {
+      "name": "bbx_branch",
+      "description": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host main repository path."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Plan trunk (feat/\u003cplan\u003e) or child branch (feat/\u003cplan\u003e--\u003csub*\u003e)."
+          },
+          "coordinator": {
+            "type": "string",
+            "enum": [
+              "agy",
+              "codex"
+            ],
+            "description": "Set codex for Codex orchestration. Omit to retain the instance or inherit the parent."
+          },
+          "base": {
+            "type": "string",
+            "description": "Use main or a feat/* parent branch. Omit to use main for a new branch or retain the frozen base on update."
+          },
+          "plan": {
+            "type": "string",
+            "description": "Absolute host file path to the primary-source plan markdown outside worktrees (auto-infers agy_session when under ~/.gemini/antigravity/brain/\u003ccid\u003e/)."
+          },
+          "goal": {
+            "type": "string",
+            "description": "Omit by default when plan is set. Short branch objective and acceptance criteria for unplanned routine tasks."
+          },
+          "gate": {
+            "type": "string",
+            "description": "Deterministic branch verification gate command executed inside CoW review sandboxes (e.g. 'make check')."
+          },
+          "protect": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Protected repository-relative globs locked for the branch lifecycle."
+          },
+          "agy_session": {
+            "type": "string",
+            "description": "Omit by default when plan points inside ~/.gemini/antigravity/brain/\u003ccid\u003e/ (inferred automatically). Pass coordinator AGY conversation ID only when plan is omitted."
+          },
+          "frozen_model": {
+            "type": "string",
+            "description": "Optional model ceiling frozen for worker execution on this branch."
+          },
+          "max_effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "description": "Optional worker reasoning effort ceiling frozen for this branch."
+          },
+          "max_attempts": {
+            "type": [
+              "string",
+              "integer"
+            ],
+            "description": "Optional per-slice attempt ceiling frozen for this branch."
+          },
+          "max_parallel": {
+            "type": [
+              "string",
+              "integer"
+            ],
+            "description": "Optional parallel worker slot ceiling frozen for this branch."
+          },
+          "deadline_ts": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "Optional Unix epoch deadline timestamp frozen for this branch."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "Omit by default (false). Set true only to force-rotate a fresh branch instance_id and clear prior review history."
+          }
+        },
+        "required": [
+          "repo",
+          "branch",
+          "gate"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "required": [
+                  "plan"
+                ]
+              },
+              {
+                "required": [
+                  "goal"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "bbx_delegate",
+      "description": "Open, shrink, escalate, take over or abort a single-level deputy delegation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "open",
+              "shrink",
+              "escalate",
+              "takeover",
+              "abort"
+            ]
+          },
+          "branch": {
+            "type": "string",
+            "description": "Ordinary parent feat/\u003cslug\u003e without --dep- for open, delegated child feat/\u003cslug\u003e--dep-\u003cid\u003e for all other actions."
+          },
+          "deputy_id": {
+            "type": "string",
+            "description": "Short deputy slug required for open."
+          },
+          "allow": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Nonempty write scope for open or a strict subset of the current scope for shrink.",
+            "minItems": 1
+          },
+          "read_pins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Paths to pin at the parent HEAD on open."
+          },
+          "protect": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional protected globs unioned with the parent protections on open."
+          },
+          "goal": {
+            "type": "string",
+            "description": "Focused child objective required for open."
+          },
+          "gate": {
+            "type": "string",
+            "description": "Deterministic child verification command required for open."
+          },
+          "max_attempts": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "max_parallel": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "deadline_ts": {
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "max_effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "draft_sha": {
+            "type": "string",
+            "description": "Exact frozen draft SHA required for takeover."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional explanation for escalation or abort."
+          }
+        },
+        "required": [
+          "repo",
+          "action",
+          "branch"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "properties": {
+                  "repo": {},
+                  "action": {
+                    "enum": [
+                      "open"
+                    ]
+                  },
+                  "branch": {
+                    "not": {
+                      "pattern": "--[dD][eE][pP]-"
+                    }
+                  },
+                  "deputy_id": {},
+                  "allow": {},
+                  "goal": {},
+                  "gate": {},
+                  "read_pins": {},
+                  "protect": {},
+                  "max_attempts": {},
+                  "max_parallel": {},
+                  "deadline_ts": {},
+                  "max_effort": {}
+                },
+                "additionalProperties": false,
+                "required": [
+                  "action",
+                  "deputy_id",
+                  "allow",
+                  "goal",
+                  "gate"
+                ]
+              },
+              {
+                "properties": {
+                  "repo": {},
+                  "action": {
+                    "enum": [
+                      "shrink"
+                    ]
+                  },
+                  "branch": {},
+                  "allow": {}
+                },
+                "additionalProperties": false,
+                "required": [
+                  "action",
+                  "allow"
+                ]
+              },
+              {
+                "properties": {
+                  "repo": {},
+                  "action": {
+                    "enum": [
+                      "escalate"
+                    ]
+                  },
+                  "branch": {},
+                  "reason": {}
+                },
+                "additionalProperties": false,
+                "required": [
+                  "action"
+                ]
+              },
+              {
+                "properties": {
+                  "repo": {},
+                  "action": {
+                    "enum": [
+                      "takeover"
+                    ]
+                  },
+                  "branch": {},
+                  "draft_sha": {}
+                },
+                "additionalProperties": false,
+                "required": [
+                  "action",
+                  "draft_sha"
+                ]
+              },
+              {
+                "properties": {
+                  "repo": {},
+                  "action": {
+                    "enum": [
+                      "abort"
+                    ]
+                  },
+                  "branch": {},
+                  "reason": {}
+                },
+                "additionalProperties": false,
+                "required": [
+                  "action"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "bbx_submit",
+      "description": "Register an idempotent async slice job (write scope X and optional R-pin read set), launch its detached job host, and immediately return tickets.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Delivery branch name (feat/\u003cslug\u003e)."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "Unique idempotency key per dispatch request; same-parameter retries return the persisted ticket."
+          },
+          "intent": {
+            "type": "string",
+            "description": "Omit by default when the branch snapshot already has plan or goal (or on single-slice repairs). Pass \u003c=300 chars only to note a multi-wave step boundary, or as the task objective on standalone unplanned calls. Never restate plan prose, file lists, or lint rules."
+          },
+          "slices": {
+            "type": "array",
+            "description": "Omit for single-slice runs. Each slice holds an exclusive write lease (X) on its path patterns. Parallel slices require disjoint write scopes, including new files. For edits to different sections of the same file, use bbx_wait to absorb one edit before submitting the next. Slices inherit branch snapshot plan/goal, blocking prior_review, protect, and top-level verify_cmd.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "slice_id",
+                "scope"
+              ],
+              "properties": {
+                "slice_id": {
+                  "type": "string"
+                },
+                "intent": {
+                  "type": "string",
+                  "description": "Omit by default when a single slice covers the task. Pass \u003c=300 chars only to assign this slice's specific module boundary."
+                },
+                "scope": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "allowed"
+                  ],
+                  "properties": {
+                    "allowed": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "protected": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "context_refs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Repository-relative paths, globs or path:start-end (inclusive, one-based lines in the base tree). Never pass host brain/ or absolute paths."
+                },
+                "edits": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "op",
+                      "path"
+                    ],
+                    "properties": {
+                      "op": {
+                        "type": "string",
+                        "enum": [
+                          "create",
+                          "replace",
+                          "edit",
+                          "delete",
+                          "rename"
+                        ]
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "old": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "For edit, use unique nonempty base text or a one-based inclusive start_line..end_line range."
+                      },
+                      "new": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Full text for create (missing file) or replace (existing file), or edit replacement."
+                      },
+                      "from_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Source path for rename only."
+                      },
+                      "start_line": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1
+                      },
+                      "end_line": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1
+                      }
+                    }
+                  },
+                  "description": "Apply directly without a worker turn. Omit to request worker edits."
+                },
+                "verify_cmd": {
+                  "type": "string",
+                  "description": "Omit to inherit top-level verify_cmd. Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, its trees and blobs. The detached HEAD and index are pinned to the candidate. No parent history, host refs, .git/info/exclude or untracked .env files are copied. Use focused offline unit tests, contract tests, or syntax checks. Changes to tracked files, HEAD or the index fail verification."
+                },
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                },
+                "read_pins": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Optional repository-relative file paths pinned by Git blob OID until wait absorption."
+                }
+              }
+            }
+          },
+          "verify_cmd": {
+            "type": "string",
+            "description": "Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, its trees and blobs. The detached HEAD and index are pinned to the candidate. No parent history, host refs, .git/info/exclude or untracked .env files are copied. Use focused offline unit tests, contract tests, or syntax checks. Changes to tracked files, HEAD or the index fail verification."
+          },
+          "allow": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "read_pins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional repository-relative file paths whose Git blob OIDs are verified unchanged before wait absorption."
+          },
+          "protect": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Omit when initialized via bbx_branch (unioned automatically with the locked branch snapshot protect globs)."
+          },
+          "context_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repository-relative paths, globs or path:start-end (inclusive, one-based lines in the base tree). Never pass host brain/ or absolute paths."
+          },
+          "plan": {
+            "type": "string",
+            "description": "Omit when initialized via bbx_branch (inherited automatically from the branch snapshot)."
+          },
+          "prior_review": {
+            "type": "string",
+            "description": "Omit by default (the latest blocking ISSUES_FOUND review report from the branch snapshot is attached automatically on repair runs)."
+          },
+          "agy_session": {
+            "type": "string",
+            "description": "Omit by default (inherited from the branch snapshot or inferred from plan)."
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "max_attempts": {
+            "type": [
+              "string",
+              "integer"
+            ],
+            "description": "Optional positive integer attempt limit per slice (bounded by branch budget ceiling)."
+          },
+          "run_id": {
+            "type": "string",
+            "description": "Omit to generate a run ID. Reuse an existing ID with the same slice manifest to retry submission."
+          }
+        },
+        "required": [
+          "repo",
+          "branch",
+          "request_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_wait",
+      "description": "Wait with bounded timeout for any active lease on a branch, verify candidate and R-pin, run verify_cmd lock-free, and CAS-absorb into child_wt.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Delivery branch name (feat/\u003cslug\u003e)."
+          },
+          "lease_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional subset of lease IDs to wait on; omit to wait on any open lease for the branch."
+          },
+          "timeout_sec": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "Bounded wait timeout in seconds (default 540s to stay below MCP call timeout)."
+          }
+        },
+        "required": [
+          "repo",
+          "branch"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_abort",
+      "description": "Explicitly cancel an in-flight lease after pool-side stop confirmation, or verify external binding to release an UNKNOWN sealed lease.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Delivery branch name (feat/\u003cslug\u003e)."
+          },
+          "lease_id": {
+            "type": "string",
+            "description": "Target lease ID to interrupt or unseal after pool-side stop / external binding verification."
+          },
+          "reason": {
+            "type": "string",
+            "default": "",
+            "description": "Concise operator reason recorded in lease audit history."
+          }
+        },
+        "required": [
+          "repo",
+          "branch",
+          "lease_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_review",
+      "description": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host main repository path."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Delivery branch name (feat/\u003cslug\u003e)."
+          },
+          "focus": {
+            "type": "string",
+            "description": "Omit by default. Pass \u003c=300 chars only for handoff thin-wiring notes or unspoken watchpoints (required only on standalone calls without a branch snapshot or plan). Never restate plan prose, file lists, or lint rules."
+          },
+          "multi_agent": {
+            "type": "boolean",
+            "description": "Omit for automatic selection by review scope and size. Set true to enable or false to disable."
+          },
+          "gate": {
+            "type": "string",
+            "description": "Omit when initialized via bbx_branch (inherited from the branch snapshot). Deterministic branch verification gate command."
+          },
+          "plan": {
+            "type": "string",
+            "description": "Omit when initialized via bbx_branch (inherited from the branch snapshot)."
+          },
+          "prior_review": {
+            "type": "string",
+            "description": "Omit by default (latest review report from the branch snapshot is attached automatically on re-review)."
+          },
+          "protect": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Omit when initialized via bbx_branch (inherited from the branch snapshot)."
+          },
+          "out": {
+            "type": "string",
+            "description": "Omit by default (runtime writes an immutable archive report in scratch/ or temp outside worktrees and records it in the branch snapshot; pass an explicit path outside child_wt only to export an extra copy)."
+          },
+          "agy_session": {
+            "type": "string",
+            "description": "Omit by default (inherited from the branch snapshot or inferred from plan)."
+          },
+          "effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "default": "high"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "branch"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_exec",
+      "description": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository or registered child worktree path."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Absolute host file path outside branch and slice worktrees."
+          },
+          "prompt_text": {
+            "type": "string",
+            "description": "Exploration question or ad-hoc CoW diagnostic prompt. Use bbx_review for branch convergence reviews."
+          },
+          "instructions": {
+            "type": "string",
+            "description": "Trusted absolute host file path outside branch and slice worktrees."
+          },
+          "schema": {
+            "type": "string",
+            "description": "Trusted absolute host JSON Schema path outside branch and slice worktrees."
+          },
+          "out": {
+            "type": "string",
+            "description": "Absolute host output path; parent directories are created automatically."
+          },
+          "sandbox": {
+            "type": "string",
+            "enum": [
+              "readonly",
+              "cow"
+            ],
+            "default": "readonly"
+          },
+          "effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "agy_session": {
+            "type": "string",
+            "description": "Coordinator AGY conversation ID granting zero-copy read-only access to ~/.gemini/antigravity/brain/\u003ccid\u003e/."
+          },
+          "multi_agent": {
+            "type": "boolean",
+            "description": "Omit by default (false). Set true only for broad multi-module exploration."
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "required": [
+                  "prompt"
+                ]
+              },
+              {
+                "required": [
+                  "prompt_text"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "bbx_consult",
+      "description": "Ask a read-only repository question as an unlocked host subagent. The out path holds the full answer.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path. Omit or pass '.' to use the host workspace.",
+            "default": "."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Absolute host path to the question file. Supply this or prompt_text."
+          },
+          "prompt_text": {
+            "type": "string",
+            "description": "Inline question to investigate in the repository. Supply this or prompt."
+          },
+          "effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "description": "Reasoning effort for the read-only investigation."
+          },
+          "multi_agent": {
+            "type": "boolean",
+            "description": "Enable parallel exploration for broad questions. Defaults to false."
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "required": [
+                  "prompt"
+                ]
+              },
+              {
+                "required": [
+                  "prompt_text"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "bbx_merge_main",
+      "description": "Merge a verified Plan trunk into main after AGY force_ask or Codex desktop confirmation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "verified_sha": {
+            "type": "string"
+          },
+          "cleanup": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "branch",
+          "verified_sha"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_merge_branch",
+      "description": "Merge a verified child branch into the feat/* parent frozen in its snapshot without force_ask. The coordinator may merge child branches. A squad lead may merge only ACTIVE delegated children directly under their own branch.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "verified_sha": {
+            "type": "string"
+          },
+          "cleanup": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "branch",
+          "verified_sha"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_status",
+      "description": "Inspect a repository, run, slice, or worker pool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "slice_id": {
+            "type": "string"
+          },
+          "pool": {
+            "type": "boolean"
+          },
+          "probe": {
+            "type": "boolean"
+          },
+          "stats": {
+            "type": "boolean"
+          },
+          "branch": {
+            "type": "string",
+            "description": "Filter active branches by delivery branch name. Requires repo and excludes run_id, probe and stats."
+          },
+          "history": {
+            "type": "boolean",
+            "description": "Set \"history\" to true to include run and merge history, earlier slice rounds or extended stats. Defaults to false. Requires repo or stats."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_run",
+      "description": "Run or continue a slice.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "slice_id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "auto_stage": {
+            "type": "boolean"
+          },
+          "continue": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": "string",
+            "default": ""
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "code",
+                "summary",
+                "action"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "expect_round": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "max_attempts": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "fresh_session": {
+            "type": "boolean"
+          },
+          "rebase_target": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "run_id",
+          "slice_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_land_batch",
+      "description": "Land verified slices on the batch delivery branch.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "handoff": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "run_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_update_spec",
+      "description": "Apply a patch to a slice specification.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "slice_id": {
+            "type": "string"
+          },
+          "patch": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "intent": {
+                "type": "string",
+                "description": "Omit by default when a single slice covers the task. Pass \u003c=300 chars only to assign this slice's specific module boundary."
+              },
+              "scope": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "allowed",
+                  "protected"
+                ],
+                "properties": {
+                  "allowed": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "protected": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "context_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Repository-relative paths, globs or path:start-end (inclusive, one-based lines in the base tree). Never pass host brain/ or absolute paths."
+              },
+              "edits": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "op",
+                    "path"
+                  ],
+                  "properties": {
+                    "op": {
+                      "type": "string",
+                      "enum": [
+                        "create",
+                        "replace",
+                        "edit",
+                        "delete",
+                        "rename"
+                      ]
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "old": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "For edit, use unique nonempty base text or a one-based inclusive start_line..end_line range."
+                    },
+                    "new": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Full text for create (missing file) or replace (existing file), or edit replacement."
+                    },
+                    "from_path": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Source path for rename only."
+                    },
+                    "start_line": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    },
+                    "end_line": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1
+                    }
+                  }
+                },
+                "description": "Include the full scope (allowed and protected) in the same patch. Changed edits require a new run."
+              },
+              "verify_cmd": {
+                "type": "string",
+                "description": "Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, its trees and blobs. The detached HEAD and index are pinned to the candidate. No parent history, host refs, .git/info/exclude or untracked .env files are copied. Use focused offline unit tests, contract tests, or syntax checks. Changes to tracked files, HEAD or the index fail verification."
+              },
+              "effort": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "repo",
+          "run_id",
+          "slice_id",
+          "patch"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bbx_reverify",
+      "description": "Verify a slice again.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Absolute host repository path."
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "slice_id": {
+            "type": "string"
+          },
+          "auto_stage": {
+            "type": "boolean"
+          },
+          "expect_round": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "default": ""
+          }
+        },
+        "required": [
+          "repo",
+          "run_id",
+          "slice_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "timeouts": [
+    6530,
+    6560,
+    9.0,
+    14,
+    0.1,
+    [
+      971,
+      1001
+    ],
+    [
+      3670,
+      3700
+    ],
+    [
+      937,
+      967
+    ]
+  ]
+}
