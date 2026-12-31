@@ -7,9 +7,27 @@ import (
 	"bbx-go/vocab"
 )
 
+func gcRecorded(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return v != ""
+	case int:
+		return v != 0
+	case float64:
+		return v != 0
+	case bool:
+		return v
+	case map[string]any:
+		return len(v) != 0
+	case []any:
+		return len(v) != 0
+	}
+	return false
+}
+
 func gcStopped(state string, last map[string]any) bool {
 	_, owned := last["owner_pid"]
-	return state == "ABORTED" && !owned && last["ended_at"] != nil && last["ended_at"] != "" && last["ended_at"] != 0
+	return state == "ABORTED" && !owned && gcRecorded(last["ended_at"])
 }
 
 func gcStable(item map[string]any) (bool, error) {
@@ -19,7 +37,7 @@ func gcStable(item map[string]any) (bool, error) {
 	stopped := gcStopped(state, last)
 	released := (state == "ABORTED" || state == "ESCALATED" || state == "ABSORBED") && (len(last) == 0 || stopped)
 	rebase, err := PendingRebase(item)
-	return (item["ready"] == true || released) && (last["state"] != "started" || stopped) && item["pending_stage"] == nil && len(rebase) == 0 && item["pending_recast"] == nil, err
+	return (item["ready"] == true || released) && (last["state"] != "started" || stopped) && !gcRecorded(item["pending_stage"]) && len(rebase) == 0 && !gcRecorded(item["pending_recast"]), err
 }
 
 func gcDisposed(run, merge map[string]any, sid string) bool {

@@ -25,6 +25,21 @@ func TestGCBatchContract(t *testing.T) {
 	}
 }
 
+func TestGCStoppedEvidence(t *testing.T) {
+	for _, value := range []any{false, 0, 0.0, "", nil, []any{}, map[string]any{}} {
+		if gcStopped("ABORTED", map[string]any{"ended_at": value}) {
+			t.Errorf("accepted missing end evidence %v", value)
+		}
+	}
+	if !gcStopped("ABORTED", map[string]any{"ended_at": 1.25}) {
+		t.Fatal("lost timestamp")
+	}
+	item := map[string]any{"ready": true, "pending_stage": map[string]any{}, "pending_recast": map[string]any{}}
+	if ok, err := gcStable(item); !ok || err != nil {
+		t.Fatalf("empty pending record treated as active: %t, %v", ok, err)
+	}
+}
+
 func TestGCBatchOwnership(t *testing.T) {
 	run := gcRun("run", "inst", vocab.MainRef)
 	one := map[string]any{"slice_id": "one", "rounds": []any{}, "ready": true, "head_sha": "start", "staged_oid": "tip"}
