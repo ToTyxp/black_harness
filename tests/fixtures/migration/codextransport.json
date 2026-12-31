@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/transport",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/transport.py"
+  ],
+  "fixture": "tests/fixtures/codextransport.json",
+  "contract": "TestCodexTransportContract",
+  "integration": "tests/integration/codextransport_test.go"
+}
