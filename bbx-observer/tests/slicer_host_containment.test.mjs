@@ -333,6 +333,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cat README.md | rg local',
     'curl https://example.com',
     'curl --url=https://example.com/a/b',
+    "grep -n 'escape-link.txt' packages/*/*.mjs",
+    "rg local <<< 'local'",
+    'rg local <<EOF\nlocal\nEOF',
+    'cd vendor || cat subrepo/nested-secret.txt',
   ];
   // Traversal and chained directory changes are indeterminate for these commands.
   const ambiguousCommands = [
@@ -352,6 +356,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cat README.md 2>escape-link.txt',
     'rg local',
     `curl file://${join(foreign, 'secret.txt')}`,
+    'grep -f../foreign-repo/secret.txt README.md',
+    'rg -f../foreign-repo/secret.txt README.md',
+    "grep -n 'escape-link.txt' ../foreign-repo/secret.txt packages/*/*.mjs",
+    'cd vendor || cat ../foreign-repo/secret.txt',
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
