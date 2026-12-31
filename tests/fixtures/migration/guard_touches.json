@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/policy.py"
+  ],
+  "fixture": "tests/fixtures/guard_touches.json",
+  "contract": "TestProtectedPathsContract",
+  "integration": "tests/integration/guard_touches_test.go"
+}

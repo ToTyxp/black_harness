@@ -1,0 +1,138 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "/repo/a",
+      "read": false,
+      "write": false,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/repo/.git/HEAD",
+      "read": false,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/repo/auth.JSON",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/repo/nested/.netrc",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/ro/a",
+      "read": false,
+      "write": true,
+      "slice": false,
+      "readonly": true
+    },
+    {
+      "raw": "/ro/scratch/item",
+      "read": false,
+      "write": false,
+      "slice": false,
+      "readonly": true
+    },
+    {
+      "raw": "/ro/scratch",
+      "read": false,
+      "write": true,
+      "slice": false,
+      "readonly": true
+    },
+    {
+      "raw": "/repo/.system_generated",
+      "read": false,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/repo/.system_generated/logs/aa",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/home/.gemini-codex-runs/other",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/wt-x/a",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/private",
+      "read": false,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/private/data/f",
+      "read": true,
+      "write": true,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a",
+      "read": false,
+      "write": false,
+      "slice": true,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a/children",
+      "read": false,
+      "write": false,
+      "slice": true,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a/children/topic",
+      "read": false,
+      "write": false,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a/children/delegations",
+      "read": false,
+      "write": false,
+      "slice": true,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a/children/delegations/one",
+      "read": false,
+      "write": false,
+      "slice": false,
+      "readonly": false
+    },
+    {
+      "raw": "/.bbx-worktrees-a/wt-1",
+      "read": false,
+      "write": false,
+      "slice": true,
+      "readonly": false
+    }
+  ]
+}
