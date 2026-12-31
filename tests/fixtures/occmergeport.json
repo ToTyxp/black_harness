@@ -1,0 +1,26 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "target_ref": "refs/heads/feat/part",
+      "dest_ref": "refs/heads/feat/task",
+      "main_before": "$BASE",
+      "main_after": "$HEAD",
+      "verified_sha": "$HEAD",
+      "run_ids": [],
+      "slice_dispositions": {},
+      "merged_child": {
+        "child_ref": "refs/heads/feat/part",
+        "instance_id": "$CHILD",
+        "verified_sha": "$HEAD",
+        "parent_before": "$BASE",
+        "parent_after": "$HEAD",
+        "changed_files": [
+          "README.md"
+        ],
+        "merge_parents": []
+      },
+      "parent_instance_id": "$PARENT"
+    }
+  ]
+}
