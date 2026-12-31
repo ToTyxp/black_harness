@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/sandbox.py"
+  ],
+  "fixture": "tests/fixtures/guard_sandbox.json",
+  "contract": "TestTurnSandboxContract",
+  "integration": "tests/integration/guard_sandbox_test.go"
+}
