@@ -14,8 +14,8 @@ import (
 
 	"bbx-go/boxes/codex_runner/appserver"
 	"bbx-go/boxes/codex_runner/detach"
+	"bbx-go/boxes/codex_runner/modeltiers"
 	"bbx-go/boxes/codex_runner/protocol"
-	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/guard"
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/primitives/jsonstrict"
@@ -118,9 +118,7 @@ func New(app RPC, request Message, options TurnOptions) (*Turn, error) {
 	if !agreesWithPolicy(request, policy) {
 		return nil, errors.New("Inconsistent Codex sandbox policy")
 	}
-	if options.TierCandidates == nil {
-		options.TierCandidates = modelpolicy.Default().Roles["worker"].ServiceTierPreference
-	}
+	options.TierCandidates = modeltiers.ServiceTierPreference(options.TierCandidates)
 	t := &Turn{app: app, request: request, policy: policy, options: options, route: appserver.NewTurnRoute(),
 		identifiers: envelopeIDs(policy.Role, text(request["prompt"])), sid: text(request["session_id"]), settled: make(chan struct{}), started: []string{}}
 	if raw := request["budget"]; raw != nil {

@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"bbx-go/boxes/codex_runner/appserver"
+	"bbx-go/boxes/codex_runner/modeltiers"
+	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/primitives/jsonstrict"
 )
 
@@ -26,6 +28,31 @@ func frozen(t *testing.T, name string) Message {
 	return f.(Message)["cases"].([]any)[0].(Message)
 }
 func request(t *testing.T) Message { return frozen(t, "runnerturnstate")["request"].(Message) }
+
+func TestTurnTierPreference(t *testing.T) {
+	policy, err := modelpolicy.GetRolePolicy("worker")
+	must(t, err)
+	direct, err := New(nil, request(t), TurnOptions{})
+	must(t, err)
+	if !slices.Equal(direct.options.TierCandidates, policy.ServiceTierPreference) ||
+		direct.usage.RequestedTier == nil || *direct.usage.RequestedTier != modeltiers.PreferredTier() {
+		t.Fatalf("missing worker preference: %v", direct.options.TierCandidates)
+	}
+	model := "fixed"
+	filtered := modeltiers.ResolveServiceTierCandidates(nil, &model, map[string]modeltiers.Set{model: {}}, nil, nil)
+	empty, err := New(nil, request(t), TurnOptions{TierCandidates: filtered})
+	must(t, err)
+	if empty.options.TierCandidates == nil || len(empty.options.TierCandidates) != 0 || empty.usage.RequestedTier != nil {
+		t.Fatalf("repopulated an empty catalog result: %v", empty.options.TierCandidates)
+	}
+	explicit := []string{"fixture-tier"}
+	pinned, err := New(nil, request(t), TurnOptions{TierCandidates: explicit})
+	must(t, err)
+	if !slices.Equal(pinned.options.TierCandidates, explicit) || pinned.usage.RequestedTier == nil || *pinned.usage.RequestedTier != explicit[0] {
+		t.Fatalf("changed explicit candidate: %v", pinned.options.TierCandidates)
+	}
+}
+
 func TestTurnState(t *testing.T) {
 	f := frozen(t, "runnerturnstate")
 	app := appserver.NewAppServer("", "pool")

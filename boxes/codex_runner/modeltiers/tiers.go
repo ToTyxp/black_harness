@@ -11,11 +11,16 @@ import (
 
 type Set = map[string]struct{}
 
-func preference() []string {
+// ServiceTierPreference leaves an explicit list intact, including an empty
+// list produced by catalog filtering. Only nil requests the worker defaults.
+func ServiceTierPreference(preferred []string) []string {
+	if preferred != nil {
+		return preferred
+	}
 	return modelpolicy.Default().Roles["worker"].ServiceTierPreference
 }
 
-func PreferredTier() string { return preference()[0] }
+func PreferredTier() string { return ServiceTierPreference(nil)[0] }
 
 func clean(value any) string {
 	s, _ := value.(string)
@@ -53,9 +58,6 @@ func ResolveServiceTierCandidates(explicitTier, model *string, modelTiers, unsup
 	if explicitTier != nil {
 		return []string{*explicitTier}
 	}
-	if preferred == nil {
-		preferred = preference()
-	}
 	var key string
 	var supported Set
 	if model != nil && *model != "" {
@@ -63,7 +65,7 @@ func ResolveServiceTierCandidates(explicitTier, model *string, modelTiers, unsup
 		supported = modelTiers[key]
 	}
 	result := []string{}
-	for _, tier := range preferred {
+	for _, tier := range ServiceTierPreference(preferred) {
 		if _, blocked := unsupported[key][tier]; !blocked && (supported == nil || SupportsTier(supported, tier)) {
 			result = append(result, tier)
 		}
