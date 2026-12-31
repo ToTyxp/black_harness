@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "root": "dir/?",
+      "path": "dir/x/file",
+      "result": false
+    },
+    {
+      "root": "dir/?",
+      "path": "dir/?/file",
+      "result": true
+    },
+    {
+      "root": "Dir/\u00c9",
+      "path": "dir/E\u0301",
+      "result": false
+    },
+    {
+      "root": "Dir/\u00c9",
+      "path": "dir/E\u0301/x",
+      "result": true
+    },
+    {
+      "root": "file/*",
+      "path": "file/*/child",
+      "result": true
+    }
+  ]
+}
