@@ -1,0 +1,67 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "left": [
+        "src/**"
+      ],
+      "right": [
+        "docs/**"
+      ],
+      "digest": "9b746e834103bf6821626f6f3a34f098e7dd9269a73d5c649479d3422f78afdb",
+      "witness": null
+    },
+    {
+      "left": [
+        "src/lib/a"
+      ],
+      "right": [
+        "src/lib"
+      ],
+      "digest": "098bb837e4f7a15eb44ecce003001a6358a92495f58f38f6c943aa7d00a2cd2e",
+      "witness": "src/lib"
+    },
+    {
+      "left": [
+        "A/*.go"
+      ],
+      "right": [
+        "a/a.go"
+      ],
+      "digest": "2b5f3dd8c898fd6f33d8135eecf2941f07536fc9512615540b0ba238fd26f716",
+      "witness": "a/a.go"
+    },
+    {
+      "left": [
+        "src/*"
+      ],
+      "right": [
+        "src/a"
+      ],
+      "digest": "bcfd1fe95ef5ed371e24815bfd6826c637cd6bde8b899b729b2cd02516f0b6a4",
+      "witness": "src/a"
+    },
+    {
+      "left": [
+        "../bad"
+      ],
+      "right": [
+        "x"
+      ],
+      "digest": "553b36fe88c2420429b7b713b67121cd6b2bdd0ac65b88f2f3250eb8f61f292c",
+      "code": "INVALID_SCOPE",
+      "message": "Invalid repository-relative path '../bad'"
+    },
+    {
+      "left": [
+        "x"
+      ],
+      "right": [
+        "/root"
+      ],
+      "digest": "8afd127de5d267b8a4a11bfc0cb609dd8f0b177d102c882d302b44a2cf88922a",
+      "code": "INVALID_SCOPE",
+      "message": "Invalid repository-relative path '/root'"
+    }
+  ]
+}

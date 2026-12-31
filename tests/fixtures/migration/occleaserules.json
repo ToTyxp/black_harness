@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_lease_state.py"
+  ],
+  "fixture": "tests/fixtures/occleaserules.json",
+  "contract": "TestOCCLeaseRules",
+  "integration": "tests/integration/occleaserules_test.go"
+}
