@@ -1,0 +1,10 @@
+{
+  "package": "boxes/fact_ledger",
+  "suite": "conductor-and-observer",
+  "source": [
+    "boxes/fact_ledger/agy_meter.py"
+  ],
+  "fixture": "tests/fixtures/agymeter.json",
+  "contract": "TestAGYMeterContract",
+  "integration": "tests/integration/agymeter_test.go"
+}

@@ -1,0 +1,733 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "rows": [
+        {
+          "type": "USER_INPUT"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "TOOL_RESULT",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "session-A",
+      "corrupt": [],
+      "events": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "session-A",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-14T01:19:37Z",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:session-A:2026-12-14T01:19:37Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 1,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:38Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "session-B",
+      "corrupt": [],
+      "events": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "session-B",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-14T01:19:37Z",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:session-B:2026-12-14T01:19:37Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "session-B",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-14T01:19:37Z",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:session-B:2026-12-14T01:19:37Z:1",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "session-B",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-14T01:19:38Z",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:session-B:2026-12-14T01:19:38Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": false,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": 3,
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": -1,
+          "cache_read_tokens": true,
+          "output_tokens": 0,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "6261640aff0a5b5d0a7b22756e66696e6973686564223a",
+      "session": "A",
+      "corrupt": [
+        3
+      ],
+      "events": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "A",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-14T01:19:37Z",
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "output_tokens": 0,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:A:2026-12-14T01:19:37Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-10-13T18:00:11.91023+08:00",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private",
+          "reasoning_tokens": 4,
+          "response_duration_ms": 0
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-02-30",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "A",
+      "corrupt": [],
+      "events": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "A",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-10-13T18:00:11.91023+08:00",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": 4,
+            "response_duration_ms": 0
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:A:2026-10-13T18:00:11.91023+08:00:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "  ",
+      "corrupt": [],
+      "error": "Expected a non-empty session ID"
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-12-14T01:19:37Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "\u001c",
+      "corrupt": [],
+      "error": "Expected a non-empty session ID"
+    },
+    {
+      "rows": [
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-01-02T12:34:56+0800",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-W01-3",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-01-02T12",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-01-02T12:00:00+24:00",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026W010",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-W01",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-01-02T12:34:56+12:60",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-W00-2",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2026-W53-1",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2025-W53-1",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "20260210T0903",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2020-11-20_05",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2020-11-21\ud83d\ude4213:02:33,123Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        },
+        {
+          "type": "PLANNER_RESPONSE",
+          "step_index": 0,
+          "created_at": "2020-11-20T5:34:55Z",
+          "input_tokens": 101,
+          "cache_read_tokens": 73,
+          "output_tokens": 9,
+          "content": "private",
+          "thinking": "private"
+        }
+      ],
+      "tail": "",
+      "session": "ISO",
+      "corrupt": [],
+      "events": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-01-02T12:34:56+0800",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-01-02T12:34:56+0800:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-W01-3",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-W01-3:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-01-02T12",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-01-02T12:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-W01",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-W01:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-01-02T12:34:56+12:60",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-01-02T12:34:56+12:60:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-W53-1",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2026-W53-1:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "20260210T0903",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:20260210T0903:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2020-11-20_05",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2020-11-20_05:0",
+          "correlation_id": null,
+          "provider": "agy"
+        },
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "demo",
+          "repo": "",
+          "conversation_id": "ISO",
+          "transcript_path": "transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2020-11-21\ud83d\ude4213:02:33,123Z",
+            "input_tokens": 101,
+            "cached_input_tokens": 73,
+            "output_tokens": 9,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:ISO:2020-11-21\ud83d\ude4213:02:33,123Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    }
+  ]
+}
