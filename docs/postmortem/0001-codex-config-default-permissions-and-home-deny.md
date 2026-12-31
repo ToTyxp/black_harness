@@ -1,3 +1,7 @@
+---
+description: "排查 Codex 只读回合启动失败时，查阅默认权限配置缺失与拒绝规则误拦可执行文件符号链接的根因及回归测试。"
+kind: "postmortem"
+---
 # 0001 · P0 Codex 权限配置与可执行文件路径拒绝
 
 ## Executive summary

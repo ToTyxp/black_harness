@@ -1,3 +1,7 @@
+---
+description: "排查孤儿 Git 引用、断连后的沙箱占用或带未结作业的版本回滚时，查阅资源回收与双向回滚测试的覆盖范围。"
+kind: "postmortem"
+---
 # 0006 · 无主资源残留与脏态回滚验证缺口
 
 ## Executive summary

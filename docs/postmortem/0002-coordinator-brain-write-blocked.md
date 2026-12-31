@@ -1,3 +1,7 @@
+---
+description: "主控写入宿主 brain 计划工件被拒时，查阅工兵只读规则误用于主控的原因与分角色权限测试。"
+kind: "postmortem"
+---
 # 0002 · P1 主控写入宿主 brain 工件被安全守卫误拦
 
 ## Executive summary

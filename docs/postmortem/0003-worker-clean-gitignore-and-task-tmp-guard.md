@@ -1,3 +1,7 @@
+---
+description: "排查构建产物触发 CLONE_DIRTY 或切片元数据误删时，查阅工作树洁净判定、主控写入限制与复验恢复机制。"
+kind: "postmortem"
+---
 # 0003 · P1 构建产物触发 CLONE_DIRTY 与主控误删切片元数据
 
 ## Executive summary

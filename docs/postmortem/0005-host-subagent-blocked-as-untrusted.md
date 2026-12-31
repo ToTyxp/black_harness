@@ -1,3 +1,7 @@
+---
+description: "非 BBX 宿主子代理被 PreToolUse 误判为 untrusted 时，查阅无锁会话的身份识别、四态权限边界与发布前冒烟测试。"
+kind: "postmortem"
+---
 # 0005 · P1 全局 PreToolUse 钩子将非 BBX 宿主子代理误判为 untrusted
 
 ## Executive summary
