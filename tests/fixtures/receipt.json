@@ -1,0 +1,2571 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "branch/mcp/true",
+      "command": "branch",
+      "profile": "mcp",
+      "input": {
+        "branch": "feat/demo",
+        "contract": {
+          "deadline_ts": 0,
+          "frozen_model": "m",
+          "goal": "交付",
+          "private": true,
+          "protect": []
+        },
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"branch\":\"feat/demo\",\"instance_id\":\"i\",\"contract\":{\"goal\":\"交付\",\"frozen_model\":\"m\"},\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "branch/cli/true",
+      "command": "branch",
+      "profile": "cli",
+      "input": {
+        "branch": "feat/demo",
+        "contract": {
+          "deadline_ts": 0,
+          "frozen_model": "m",
+          "goal": "交付",
+          "private": true,
+          "protect": []
+        },
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"branch\":\"feat/demo\",\"contract\":{\"deadline_ts\":0,\"frozen_model\":\"m\",\"goal\":\"交付\",\"private\":true,\"protect\":[]},\"future_field\":\"private\",\"instance_id\":\"i\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "branch/mcp/false",
+      "command": "branch",
+      "profile": "mcp",
+      "input": {
+        "branch": "feat/demo",
+        "code": "FAILED",
+        "contract": {
+          "deadline_ts": 0,
+          "frozen_model": "m",
+          "goal": "交付",
+          "private": true,
+          "protect": []
+        },
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "branch",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"branch\":\"feat/demo\",\"instance_id\":\"i\",\"contract\":{\"goal\":\"交付\",\"frozen_model\":\"m\"},\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"branch\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "branch/cli/false",
+      "command": "branch",
+      "profile": "cli",
+      "input": {
+        "branch": "feat/demo",
+        "code": "FAILED",
+        "contract": {
+          "deadline_ts": 0,
+          "frozen_model": "m",
+          "goal": "交付",
+          "private": true,
+          "protect": []
+        },
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "branch",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"branch\":\"feat/demo\",\"code\":\"FAILED\",\"contract\":{\"deadline_ts\":0,\"frozen_model\":\"m\",\"goal\":\"交付\",\"private\":true,\"protect\":[]},\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"instance_id\":\"i\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"branch\",\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "delegate/mcp/true",
+      "command": "delegate",
+      "profile": "mcp",
+      "input": {
+        "delegation_id": "d",
+        "dirty_paths": [],
+        "future_field": "private",
+        "generation": 3,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "open_child_leases": [
+          {
+            "lease_id": "l",
+            "pool_instance_id": "p",
+            "state": "ACTIVE"
+          },
+          {
+            "binding": "private",
+            "pool_instance_id": "p",
+            "state": "UNKNOWN",
+            "thread_id": "t",
+            "turn_id": "u"
+          }
+        ],
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "state": "OPEN"
+      },
+      "frame": "{\"delegation_id\":\"d\",\"generation\":3,\"state\":\"OPEN\",\"open_child_leases\":[{\"lease_id\":\"l\",\"state\":\"ACTIVE\"},{\"pool_instance_id\":\"p\",\"thread_id\":\"t\",\"turn_id\":\"u\",\"state\":\"UNKNOWN\"}],\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "delegate/cli/true",
+      "command": "delegate",
+      "profile": "cli",
+      "input": {
+        "delegation_id": "d",
+        "dirty_paths": [],
+        "future_field": "private",
+        "generation": 3,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "open_child_leases": [
+          {
+            "lease_id": "l",
+            "pool_instance_id": "p",
+            "state": "ACTIVE"
+          },
+          {
+            "binding": "private",
+            "pool_instance_id": "p",
+            "state": "UNKNOWN",
+            "thread_id": "t",
+            "turn_id": "u"
+          }
+        ],
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "state": "OPEN"
+      },
+      "frame": "{\"delegation_id\":\"d\",\"dirty_paths\":[],\"future_field\":\"private\",\"generation\":3,\"metrics\":{\"input_tokens\":100},\"ok\":true,\"open_child_leases\":[{\"lease_id\":\"l\",\"pool_instance_id\":\"p\",\"state\":\"ACTIVE\"},{\"binding\":\"private\",\"pool_instance_id\":\"p\",\"state\":\"UNKNOWN\",\"thread_id\":\"t\",\"turn_id\":\"u\"}],\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"state\":\"OPEN\"}\n"
+    },
+    {
+      "name": "delegate/mcp/false",
+      "command": "delegate",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "delegation_id": "d",
+        "dirty_paths": [],
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "generation": 3,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "open_child_leases": [
+          {
+            "lease_id": "l",
+            "pool_instance_id": "p",
+            "state": "ACTIVE"
+          },
+          {
+            "binding": "private",
+            "pool_instance_id": "p",
+            "state": "UNKNOWN",
+            "thread_id": "t",
+            "turn_id": "u"
+          }
+        ],
+        "out_path": "archive",
+        "phase": "delegate",
+        "preflight_event_id": "event",
+        "state": "OPEN"
+      },
+      "frame": "{\"delegation_id\":\"d\",\"generation\":3,\"state\":\"OPEN\",\"open_child_leases\":[{\"lease_id\":\"l\",\"state\":\"ACTIVE\"},{\"pool_instance_id\":\"p\",\"thread_id\":\"t\",\"turn_id\":\"u\",\"state\":\"UNKNOWN\"}],\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"delegate\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "delegate/cli/false",
+      "command": "delegate",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "delegation_id": "d",
+        "dirty_paths": [],
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "generation": 3,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "open_child_leases": [
+          {
+            "lease_id": "l",
+            "pool_instance_id": "p",
+            "state": "ACTIVE"
+          },
+          {
+            "binding": "private",
+            "pool_instance_id": "p",
+            "state": "UNKNOWN",
+            "thread_id": "t",
+            "turn_id": "u"
+          }
+        ],
+        "out_path": "archive",
+        "phase": "delegate",
+        "preflight_event_id": "event",
+        "state": "OPEN"
+      },
+      "frame": "{\"code\":\"FAILED\",\"delegation_id\":\"d\",\"dirty_paths\":[],\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"generation\":3,\"metrics\":{\"input_tokens\":100},\"ok\":false,\"open_child_leases\":[{\"lease_id\":\"l\",\"pool_instance_id\":\"p\",\"state\":\"ACTIVE\"},{\"binding\":\"private\",\"pool_instance_id\":\"p\",\"state\":\"UNKNOWN\",\"thread_id\":\"t\",\"turn_id\":\"u\"}],\"out_path\":\"archive\",\"phase\":\"delegate\",\"preflight_event_id\":\"event\",\"state\":\"OPEN\"}\n"
+    },
+    {
+      "name": "submit/mcp/true",
+      "command": "submit",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "binding": "private",
+            "branch": "dev",
+            "generation": 1,
+            "instance_id": "i",
+            "lease_id": "l",
+            "request_id": "q",
+            "run_id": "r",
+            "slice_id": "s",
+            "state": "ACTIVE"
+          }
+        ]
+      },
+      "frame": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"lease_id\":\"l\",\"slice_id\":\"s\",\"branch\":\"dev\",\"instance_id\":\"i\",\"state\":\"ACTIVE\"}],\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "submit/cli/true",
+      "command": "submit",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "binding": "private",
+            "branch": "dev",
+            "generation": 1,
+            "instance_id": "i",
+            "lease_id": "l",
+            "request_id": "q",
+            "run_id": "r",
+            "slice_id": "s",
+            "state": "ACTIVE"
+          }
+        ]
+      },
+      "frame": "{\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"replayed\":false,\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"binding\":\"private\",\"branch\":\"dev\",\"generation\":1,\"instance_id\":\"i\",\"lease_id\":\"l\",\"request_id\":\"q\",\"run_id\":\"r\",\"slice_id\":\"s\",\"state\":\"ACTIVE\"}]}\n"
+    },
+    {
+      "name": "submit/mcp/false",
+      "command": "submit",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "submit",
+        "preflight_event_id": "event",
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "binding": "private",
+            "branch": "dev",
+            "generation": 1,
+            "instance_id": "i",
+            "lease_id": "l",
+            "request_id": "q",
+            "run_id": "r",
+            "slice_id": "s",
+            "state": "ACTIVE"
+          }
+        ]
+      },
+      "frame": "{\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"request_id\":\"q\",\"run_id\":\"r\",\"generation\":1,\"lease_id\":\"l\",\"slice_id\":\"s\",\"branch\":\"dev\",\"instance_id\":\"i\",\"state\":\"ACTIVE\"}],\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"submit\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "submit/cli/false",
+      "command": "submit",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "submit",
+        "preflight_event_id": "event",
+        "replayed": false,
+        "request_id": "q",
+        "run_id": "r",
+        "tickets": [
+          {
+            "binding": "private",
+            "branch": "dev",
+            "generation": 1,
+            "instance_id": "i",
+            "lease_id": "l",
+            "request_id": "q",
+            "run_id": "r",
+            "slice_id": "s",
+            "state": "ACTIVE"
+          }
+        ]
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"submit\",\"preflight_event_id\":\"event\",\"replayed\":false,\"request_id\":\"q\",\"run_id\":\"r\",\"tickets\":[{\"binding\":\"private\",\"branch\":\"dev\",\"generation\":1,\"instance_id\":\"i\",\"lease_id\":\"l\",\"request_id\":\"q\",\"run_id\":\"r\",\"slice_id\":\"s\",\"state\":\"ACTIVE\"}]}\n"
+    },
+    {
+      "name": "wait/mcp/true",
+      "command": "wait",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "landed_oid": "abc",
+        "lease_id": "l",
+        "local_verify": {
+          "exit_code": 0,
+          "ok": false,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "pool_instance_id": "p",
+        "preflight_event_id": "event",
+        "state": "UNKNOWN",
+        "thread_id": "u",
+        "timed_out": false,
+        "turn_id": "t"
+      },
+      "frame": "{\"state\":\"UNKNOWN\",\"lease_id\":\"l\",\"landed_oid\":\"abc\",\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "wait/cli/true",
+      "command": "wait",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "landed_oid": "abc",
+        "lease_id": "l",
+        "local_verify": {
+          "exit_code": 0,
+          "ok": false,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "pool_instance_id": "p",
+        "preflight_event_id": "event",
+        "state": "UNKNOWN",
+        "thread_id": "u",
+        "timed_out": false,
+        "turn_id": "t"
+      },
+      "frame": "{\"future_field\":\"private\",\"landed_oid\":\"abc\",\"lease_id\":\"l\",\"local_verify\":{\"exit_code\":0,\"ok\":false,\"vacuous\":false},\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"pool_instance_id\":\"p\",\"preflight_event_id\":\"event\",\"state\":\"UNKNOWN\",\"thread_id\":\"u\",\"timed_out\":false,\"turn_id\":\"t\"}\n"
+    },
+    {
+      "name": "wait/mcp/false",
+      "command": "wait",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "landed_oid": "abc",
+        "lease_id": "l",
+        "local_verify": {
+          "exit_code": 0,
+          "ok": false,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "wait",
+        "pool_instance_id": "p",
+        "preflight_event_id": "event",
+        "state": "UNKNOWN",
+        "thread_id": "u",
+        "timed_out": false,
+        "turn_id": "t"
+      },
+      "frame": "{\"state\":\"UNKNOWN\",\"lease_id\":\"l\",\"landed_oid\":\"abc\",\"ok\":false,\"preflight_event_id\":\"event\",\"pool_instance_id\":\"p\",\"thread_id\":\"u\",\"turn_id\":\"t\",\"local_verify\":{\"ok\":false,\"exit_code\":0,\"vacuous\":false},\"phase\":\"wait\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "wait/cli/false",
+      "command": "wait",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "landed_oid": "abc",
+        "lease_id": "l",
+        "local_verify": {
+          "exit_code": 0,
+          "ok": false,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "wait",
+        "pool_instance_id": "p",
+        "preflight_event_id": "event",
+        "state": "UNKNOWN",
+        "thread_id": "u",
+        "timed_out": false,
+        "turn_id": "t"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"landed_oid\":\"abc\",\"lease_id\":\"l\",\"local_verify\":{\"exit_code\":0,\"ok\":false,\"vacuous\":false},\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"wait\",\"pool_instance_id\":\"p\",\"preflight_event_id\":\"event\",\"state\":\"UNKNOWN\",\"thread_id\":\"u\",\"timed_out\":false,\"turn_id\":\"t\"}\n"
+    },
+    {
+      "name": "abort/mcp/true",
+      "command": "abort",
+      "profile": "mcp",
+      "input": {
+        "candidate_oid": "o",
+        "detail": "结束",
+        "future_field": "private",
+        "generation": 2,
+        "lease_id": "l",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "state": "ABORTED",
+        "thread_id": "t"
+      },
+      "frame": "{\"detail\":\"结束\",\"state\":\"ABORTED\",\"lease_id\":\"l\",\"generation\":2,\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "abort/cli/true",
+      "command": "abort",
+      "profile": "cli",
+      "input": {
+        "candidate_oid": "o",
+        "detail": "结束",
+        "future_field": "private",
+        "generation": 2,
+        "lease_id": "l",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "state": "ABORTED",
+        "thread_id": "t"
+      },
+      "frame": "{\"candidate_oid\":\"o\",\"detail\":\"结束\",\"future_field\":\"private\",\"generation\":2,\"lease_id\":\"l\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"state\":\"ABORTED\",\"thread_id\":\"t\"}\n"
+    },
+    {
+      "name": "abort/mcp/false",
+      "command": "abort",
+      "profile": "mcp",
+      "input": {
+        "candidate_oid": "o",
+        "code": "FAILED",
+        "detail": "结束",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "generation": 2,
+        "lease_id": "l",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "abort",
+        "preflight_event_id": "event",
+        "state": "ABORTED",
+        "thread_id": "t"
+      },
+      "frame": "{\"detail\":\"结束\",\"state\":\"ABORTED\",\"lease_id\":\"l\",\"generation\":2,\"ok\":false,\"preflight_event_id\":\"event\",\"candidate_oid\":\"o\",\"phase\":\"abort\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "abort/cli/false",
+      "command": "abort",
+      "profile": "cli",
+      "input": {
+        "candidate_oid": "o",
+        "code": "FAILED",
+        "detail": "结束",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "generation": 2,
+        "lease_id": "l",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "abort",
+        "preflight_event_id": "event",
+        "state": "ABORTED",
+        "thread_id": "t"
+      },
+      "frame": "{\"candidate_oid\":\"o\",\"code\":\"FAILED\",\"detail\":\"结束\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"generation\":2,\"lease_id\":\"l\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"abort\",\"preflight_event_id\":\"event\",\"state\":\"ABORTED\",\"thread_id\":\"t\"}\n"
+    },
+    {
+      "name": "review/mcp/true",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "ref",
+              "match_count": 1,
+              "matched_paths": [
+                "a"
+              ]
+            }
+          ],
+          "status": "exact"
+        },
+        "future_field": "private",
+        "gate_result": {
+          "ok": false,
+          "reason": "FAILED",
+          "vacuous": false
+        },
+        "hotspot_advisories": [
+          "check scope"
+        ],
+        "intent_aligned": false,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "review.json",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "reason": "failed",
+        "reviewed_sha": "abc",
+        "verdict": "ISSUES_FOUND"
+      },
+      "frame": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":false,\"reviewed_sha\":\"abc\",\"out\":\"review.json\",\"hotspot_advisories\":[\"check scope\"],\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "review/cli/true",
+      "command": "review",
+      "profile": "cli",
+      "input": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "ref",
+              "match_count": 1,
+              "matched_paths": [
+                "a"
+              ]
+            }
+          ],
+          "status": "exact"
+        },
+        "future_field": "private",
+        "gate_result": {
+          "ok": false,
+          "reason": "FAILED",
+          "vacuous": false
+        },
+        "hotspot_advisories": [
+          "check scope"
+        ],
+        "intent_aligned": false,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "review.json",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "reason": "failed",
+        "reviewed_sha": "abc",
+        "verdict": "ISSUES_FOUND"
+      },
+      "frame": "{\"child_attribution\":{\"candidates\":[{\"child_ref\":\"ref\",\"match_count\":1,\"matched_paths\":[\"a\"]}],\"status\":\"exact\"},\"future_field\":\"private\",\"gate_result\":{\"ok\":false,\"reason\":\"FAILED\",\"vacuous\":false},\"hotspot_advisories\":[\"check scope\"],\"intent_aligned\":false,\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out\":\"review.json\",\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"reason\":\"failed\",\"reviewed_sha\":\"abc\",\"verdict\":\"ISSUES_FOUND\"}\n"
+    },
+    {
+      "name": "review/mcp/false",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "ref",
+              "match_count": 1,
+              "matched_paths": [
+                "a"
+              ]
+            }
+          ],
+          "status": "exact"
+        },
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "gate_result": {
+          "ok": false,
+          "reason": "FAILED",
+          "vacuous": false
+        },
+        "hotspot_advisories": [
+          "check scope"
+        ],
+        "intent_aligned": false,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "review.json",
+        "out_path": "archive",
+        "phase": "review",
+        "preflight_event_id": "event",
+        "reason": "failed",
+        "reviewed_sha": "abc",
+        "verdict": "ISSUES_FOUND"
+      },
+      "frame": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":false,\"reviewed_sha\":\"abc\",\"out\":\"review.json\",\"hotspot_advisories\":[\"check scope\"],\"ok\":false,\"preflight_event_id\":\"event\",\"reason\":\"failed\",\"gate_result\":{\"ok\":false,\"reason\":\"FAILED\",\"vacuous\":false},\"child_attribution\":{\"status\":\"exact\",\"candidates\":[{\"child_ref\":\"ref\",\"matched_paths\":[\"a\"],\"match_count\":1}]},\"phase\":\"review\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "review/cli/false",
+      "command": "review",
+      "profile": "cli",
+      "input": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "ref",
+              "match_count": 1,
+              "matched_paths": [
+                "a"
+              ]
+            }
+          ],
+          "status": "exact"
+        },
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "gate_result": {
+          "ok": false,
+          "reason": "FAILED",
+          "vacuous": false
+        },
+        "hotspot_advisories": [
+          "check scope"
+        ],
+        "intent_aligned": false,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "review.json",
+        "out_path": "archive",
+        "phase": "review",
+        "preflight_event_id": "event",
+        "reason": "failed",
+        "reviewed_sha": "abc",
+        "verdict": "ISSUES_FOUND"
+      },
+      "frame": "{\"child_attribution\":{\"candidates\":[{\"child_ref\":\"ref\",\"match_count\":1,\"matched_paths\":[\"a\"]}],\"status\":\"exact\"},\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"gate_result\":{\"ok\":false,\"reason\":\"FAILED\",\"vacuous\":false},\"hotspot_advisories\":[\"check scope\"],\"intent_aligned\":false,\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out\":\"review.json\",\"out_path\":\"archive\",\"phase\":\"review\",\"preflight_event_id\":\"event\",\"reason\":\"failed\",\"reviewed_sha\":\"abc\",\"verdict\":\"ISSUES_FOUND\"}\n"
+    },
+    {
+      "name": "exec/mcp/true",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "idle_for_sec": 60.5,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "answer.txt",
+        "out_path": "archive",
+        "partial_out": "answer.partial",
+        "partial_output_bytes": 23,
+        "preflight_event_id": "event",
+        "raw_text": "saved",
+        "session_id": "s",
+        "summary": "saved"
+      },
+      "frame": "{\"session_id\":\"s\",\"out\":\"answer.txt\",\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "exec/cli/true",
+      "command": "exec",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "idle_for_sec": 60.5,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "answer.txt",
+        "out_path": "archive",
+        "partial_out": "answer.partial",
+        "partial_output_bytes": 23,
+        "preflight_event_id": "event",
+        "raw_text": "saved",
+        "session_id": "s",
+        "summary": "saved"
+      },
+      "frame": "{\"future_field\":\"private\",\"idle_for_sec\":60.5,\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out\":\"answer.txt\",\"out_path\":\"archive\",\"partial_out\":\"answer.partial\",\"partial_output_bytes\":23,\"preflight_event_id\":\"event\",\"raw_text\":\"saved\",\"session_id\":\"s\",\"summary\":\"saved\"}\n"
+    },
+    {
+      "name": "exec/mcp/false",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "idle_for_sec": 60.5,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "answer.txt",
+        "out_path": "archive",
+        "partial_out": "answer.partial",
+        "partial_output_bytes": 23,
+        "phase": "exec",
+        "preflight_event_id": "event",
+        "raw_text": "saved",
+        "session_id": "s",
+        "summary": "saved"
+      },
+      "frame": "{\"session_id\":\"s\",\"out\":\"answer.txt\",\"raw_text\":\"saved\",\"ok\":false,\"preflight_event_id\":\"event\",\"partial_out\":\"answer.partial\",\"partial_output_bytes\":23,\"idle_for_sec\":60.5,\"phase\":\"exec\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "exec/cli/false",
+      "command": "exec",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "idle_for_sec": 60.5,
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "answer.txt",
+        "out_path": "archive",
+        "partial_out": "answer.partial",
+        "partial_output_bytes": 23,
+        "phase": "exec",
+        "preflight_event_id": "event",
+        "raw_text": "saved",
+        "session_id": "s",
+        "summary": "saved"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"idle_for_sec\":60.5,\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out\":\"answer.txt\",\"out_path\":\"archive\",\"partial_out\":\"answer.partial\",\"partial_output_bytes\":23,\"phase\":\"exec\",\"preflight_event_id\":\"event\",\"raw_text\":\"saved\",\"session_id\":\"s\",\"summary\":\"saved\"}\n"
+    },
+    {
+      "name": "consult/mcp/true",
+      "command": "consult",
+      "profile": "mcp",
+      "input": {
+        "detail": "异常",
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "consult.txt",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "raw_text": "答复\n<&>🎫",
+        "raw_text_truncated": false
+      },
+      "frame": "{\"out\":\"consult.txt\",\"raw_text\":\"答复\\n<&>🎫\",\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "consult/cli/true",
+      "command": "consult",
+      "profile": "cli",
+      "input": {
+        "detail": "异常",
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out": "consult.txt",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "raw_text": "答复\n<&>🎫",
+        "raw_text_truncated": false
+      },
+      "frame": "{\"detail\":\"异常\",\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out\":\"consult.txt\",\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"raw_text\":\"答复\\n<&>🎫\",\"raw_text_truncated\":false}\n"
+    },
+    {
+      "name": "consult/mcp/false",
+      "command": "consult",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "detail": "异常",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "consult.txt",
+        "out_path": "archive",
+        "phase": "consult",
+        "preflight_event_id": "event",
+        "raw_text": "答复\n<&>🎫",
+        "raw_text_truncated": false
+      },
+      "frame": "{\"out\":\"consult.txt\",\"raw_text\":\"答复\\n<&>🎫\",\"ok\":false,\"preflight_event_id\":\"event\",\"detail\":\"异常\",\"phase\":\"consult\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "consult/cli/false",
+      "command": "consult",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "detail": "异常",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out": "consult.txt",
+        "out_path": "archive",
+        "phase": "consult",
+        "preflight_event_id": "event",
+        "raw_text": "答复\n<&>🎫",
+        "raw_text_truncated": false
+      },
+      "frame": "{\"code\":\"FAILED\",\"detail\":\"异常\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out\":\"consult.txt\",\"out_path\":\"archive\",\"phase\":\"consult\",\"preflight_event_id\":\"event\",\"raw_text\":\"答复\\n<&>🎫\",\"raw_text_truncated\":false}\n"
+    },
+    {
+      "name": "merge-main/mcp/true",
+      "command": "merge-main",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "main_after": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_ids": [
+          "r"
+        ],
+        "verified_sha": "abc"
+      },
+      "frame": "{\"main_after\":\"abc\",\"verified_sha\":\"abc\",\"run_ids\":[\"r\"],\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "merge-main/cli/true",
+      "command": "merge-main",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "main_after": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_ids": [
+          "r"
+        ],
+        "verified_sha": "abc"
+      },
+      "frame": "{\"future_field\":\"private\",\"main_after\":\"abc\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"run_ids\":[\"r\"],\"verified_sha\":\"abc\"}\n"
+    },
+    {
+      "name": "merge-main/mcp/false",
+      "command": "merge-main",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "main_after": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "merge-main",
+        "preflight_event_id": "event",
+        "run_ids": [
+          "r"
+        ],
+        "verified_sha": "abc"
+      },
+      "frame": "{\"main_after\":\"abc\",\"verified_sha\":\"abc\",\"run_ids\":[\"r\"],\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"merge-main\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "merge-main/cli/false",
+      "command": "merge-main",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "main_after": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "merge-main",
+        "preflight_event_id": "event",
+        "run_ids": [
+          "r"
+        ],
+        "verified_sha": "abc"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"main_after\":\"abc\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"merge-main\",\"preflight_event_id\":\"event\",\"run_ids\":[\"r\"],\"verified_sha\":\"abc\"}\n"
+    },
+    {
+      "name": "merge-branch/mcp/true",
+      "command": "merge-branch",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "merged_child": {
+          "changed_files": "private",
+          "child_ref": "child",
+          "verified_sha": "abc"
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "parent_after": "abc",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"parent_after\":\"abc\",\"merged_child\":{\"child_ref\":\"child\",\"verified_sha\":\"abc\"},\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "merge-branch/cli/true",
+      "command": "merge-branch",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "merged_child": {
+          "changed_files": "private",
+          "child_ref": "child",
+          "verified_sha": "abc"
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "parent_after": "abc",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"future_field\":\"private\",\"merged_child\":{\"changed_files\":\"private\",\"child_ref\":\"child\",\"verified_sha\":\"abc\"},\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"parent_after\":\"abc\",\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "merge-branch/mcp/false",
+      "command": "merge-branch",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "merged_child": {
+          "changed_files": "private",
+          "child_ref": "child",
+          "verified_sha": "abc"
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "parent_after": "abc",
+        "phase": "merge-branch",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"parent_after\":\"abc\",\"merged_child\":{\"child_ref\":\"child\",\"verified_sha\":\"abc\"},\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"merge-branch\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "merge-branch/cli/false",
+      "command": "merge-branch",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "merged_child": {
+          "changed_files": "private",
+          "child_ref": "child",
+          "verified_sha": "abc"
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "parent_after": "abc",
+        "phase": "merge-branch",
+        "preflight_event_id": "event"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"merged_child\":{\"changed_files\":\"private\",\"child_ref\":\"child\",\"verified_sha\":\"abc\"},\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"parent_after\":\"abc\",\"phase\":\"merge-branch\",\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "status/mcp/true",
+      "command": "status",
+      "profile": "mcp",
+      "input": {
+        "branches": [
+          {
+            "branch": "feat/demo",
+            "latest_review": {
+              "intent_aligned": false,
+              "out_path": "report.json"
+            },
+            "open_leases": [
+              {
+                "binding": "private",
+                "lease_id": "l",
+                "state": "UNKNOWN",
+                "thread_id": "t",
+                "turn_id": "u"
+              }
+            ],
+            "reviews": "private"
+          }
+        ],
+        "future_field": "private",
+        "ledger_stats": {
+          "recent_anomalies": [
+            {
+              "event_id": "evt",
+              "private": "omit",
+              "repo_hash": "hash"
+            }
+          ]
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "pool": {
+          "live_turns": [
+            {
+              "session_id": "s",
+              "step_count": 3,
+              "thread_id": "private",
+              "turn_id": "t"
+            }
+          ],
+          "reachable": false,
+          "running": false
+        },
+        "preflight_event_id": "event",
+        "proxy_ok": false,
+        "run": {
+          "slices": {
+            "metrics": {
+              "metrics": 42,
+              "rounds": [
+                {
+                  "failure_attribution": {
+                    "probe_failure": {
+                      "verify": {
+                        "ok": false,
+                        "vacuous": false
+                      }
+                    }
+                  },
+                  "slice_id": "metrics"
+                }
+              ],
+              "slice_id": "metrics"
+            }
+          }
+        }
+      },
+      "frame": "{\"branches\":[{\"branch\":\"feat/demo\",\"open_leases\":[{\"thread_id\":\"t\",\"turn_id\":\"u\",\"lease_id\":\"l\",\"state\":\"UNKNOWN\"}],\"latest_review\":{\"intent_aligned\":false,\"out_path\":\"report.json\"}}],\"ok\":true,\"run\":{\"slices\":{\"metrics\":{\"slice_id\":\"metrics\",\"rounds\":[{\"slice_id\":\"metrics\",\"failure_attribution\":{\"probe_failure\":{\"verify\":{\"ok\":false,\"vacuous\":false}}}}]}}},\"proxy_ok\":false,\"pool\":{\"running\":false,\"reachable\":false,\"live_turns\":[{\"session_id\":\"s\",\"turn_id\":\"t\",\"step_count\":3}]},\"ledger_stats\":{\"recent_anomalies\":[{\"event_id\":\"evt\",\"repo_hash\":\"hash\"}]},\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "status/cli/true",
+      "command": "status",
+      "profile": "cli",
+      "input": {
+        "branches": [
+          {
+            "branch": "feat/demo",
+            "latest_review": {
+              "intent_aligned": false,
+              "out_path": "report.json"
+            },
+            "open_leases": [
+              {
+                "binding": "private",
+                "lease_id": "l",
+                "state": "UNKNOWN",
+                "thread_id": "t",
+                "turn_id": "u"
+              }
+            ],
+            "reviews": "private"
+          }
+        ],
+        "future_field": "private",
+        "ledger_stats": {
+          "recent_anomalies": [
+            {
+              "event_id": "evt",
+              "private": "omit",
+              "repo_hash": "hash"
+            }
+          ]
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "pool": {
+          "live_turns": [
+            {
+              "session_id": "s",
+              "step_count": 3,
+              "thread_id": "private",
+              "turn_id": "t"
+            }
+          ],
+          "reachable": false,
+          "running": false
+        },
+        "preflight_event_id": "event",
+        "proxy_ok": false,
+        "run": {
+          "slices": {
+            "metrics": {
+              "metrics": 42,
+              "rounds": [
+                {
+                  "failure_attribution": {
+                    "probe_failure": {
+                      "verify": {
+                        "ok": false,
+                        "vacuous": false
+                      }
+                    }
+                  },
+                  "slice_id": "metrics"
+                }
+              ],
+              "slice_id": "metrics"
+            }
+          }
+        }
+      },
+      "frame": "{\"branches\":[{\"branch\":\"feat/demo\",\"latest_review\":{\"intent_aligned\":false,\"out_path\":\"report.json\"},\"open_leases\":[{\"binding\":\"private\",\"lease_id\":\"l\",\"state\":\"UNKNOWN\",\"thread_id\":\"t\",\"turn_id\":\"u\"}],\"reviews\":\"private\"}],\"future_field\":\"private\",\"ledger_stats\":{\"recent_anomalies\":[{\"event_id\":\"evt\",\"private\":\"omit\",\"repo_hash\":\"hash\"}]},\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"pool\":{\"live_turns\":[{\"session_id\":\"s\",\"step_count\":3,\"thread_id\":\"private\",\"turn_id\":\"t\"}],\"reachable\":false,\"running\":false},\"preflight_event_id\":\"event\",\"proxy_ok\":false,\"run\":{\"slices\":{\"metrics\":{\"metrics\":42,\"rounds\":[{\"failure_attribution\":{\"probe_failure\":{\"verify\":{\"ok\":false,\"vacuous\":false}}},\"slice_id\":\"metrics\"}],\"slice_id\":\"metrics\"}}}}\n"
+    },
+    {
+      "name": "status/mcp/false",
+      "command": "status",
+      "profile": "mcp",
+      "input": {
+        "branches": [
+          {
+            "branch": "feat/demo",
+            "latest_review": {
+              "intent_aligned": false,
+              "out_path": "report.json"
+            },
+            "open_leases": [
+              {
+                "binding": "private",
+                "lease_id": "l",
+                "state": "UNKNOWN",
+                "thread_id": "t",
+                "turn_id": "u"
+              }
+            ],
+            "reviews": "private"
+          }
+        ],
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "ledger_stats": {
+          "recent_anomalies": [
+            {
+              "event_id": "evt",
+              "private": "omit",
+              "repo_hash": "hash"
+            }
+          ]
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "status",
+        "pool": {
+          "live_turns": [
+            {
+              "session_id": "s",
+              "step_count": 3,
+              "thread_id": "private",
+              "turn_id": "t"
+            }
+          ],
+          "reachable": false,
+          "running": false
+        },
+        "preflight_event_id": "event",
+        "proxy_ok": false,
+        "run": {
+          "slices": {
+            "metrics": {
+              "metrics": 42,
+              "rounds": [
+                {
+                  "failure_attribution": {
+                    "probe_failure": {
+                      "verify": {
+                        "ok": false,
+                        "vacuous": false
+                      }
+                    }
+                  },
+                  "slice_id": "metrics"
+                }
+              ],
+              "slice_id": "metrics"
+            }
+          }
+        }
+      },
+      "frame": "{\"branches\":[{\"branch\":\"feat/demo\",\"open_leases\":[{\"thread_id\":\"t\",\"turn_id\":\"u\",\"lease_id\":\"l\",\"state\":\"UNKNOWN\"}],\"latest_review\":{\"intent_aligned\":false,\"out_path\":\"report.json\"}}],\"ok\":false,\"run\":{\"slices\":{\"metrics\":{\"slice_id\":\"metrics\",\"rounds\":[{\"slice_id\":\"metrics\",\"failure_attribution\":{\"probe_failure\":{\"verify\":{\"ok\":false,\"vacuous\":false}}}}]}}},\"proxy_ok\":false,\"pool\":{\"running\":false,\"reachable\":false,\"live_turns\":[{\"session_id\":\"s\",\"turn_id\":\"t\",\"step_count\":3}]},\"ledger_stats\":{\"recent_anomalies\":[{\"event_id\":\"evt\",\"repo_hash\":\"hash\"}]},\"preflight_event_id\":\"event\",\"phase\":\"status\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "status/cli/false",
+      "command": "status",
+      "profile": "cli",
+      "input": {
+        "branches": [
+          {
+            "branch": "feat/demo",
+            "latest_review": {
+              "intent_aligned": false,
+              "out_path": "report.json"
+            },
+            "open_leases": [
+              {
+                "binding": "private",
+                "lease_id": "l",
+                "state": "UNKNOWN",
+                "thread_id": "t",
+                "turn_id": "u"
+              }
+            ],
+            "reviews": "private"
+          }
+        ],
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "ledger_stats": {
+          "recent_anomalies": [
+            {
+              "event_id": "evt",
+              "private": "omit",
+              "repo_hash": "hash"
+            }
+          ]
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "status",
+        "pool": {
+          "live_turns": [
+            {
+              "session_id": "s",
+              "step_count": 3,
+              "thread_id": "private",
+              "turn_id": "t"
+            }
+          ],
+          "reachable": false,
+          "running": false
+        },
+        "preflight_event_id": "event",
+        "proxy_ok": false,
+        "run": {
+          "slices": {
+            "metrics": {
+              "metrics": 42,
+              "rounds": [
+                {
+                  "failure_attribution": {
+                    "probe_failure": {
+                      "verify": {
+                        "ok": false,
+                        "vacuous": false
+                      }
+                    }
+                  },
+                  "slice_id": "metrics"
+                }
+              ],
+              "slice_id": "metrics"
+            }
+          }
+        }
+      },
+      "frame": "{\"branches\":[{\"branch\":\"feat/demo\",\"latest_review\":{\"intent_aligned\":false,\"out_path\":\"report.json\"},\"open_leases\":[{\"binding\":\"private\",\"lease_id\":\"l\",\"state\":\"UNKNOWN\",\"thread_id\":\"t\",\"turn_id\":\"u\"}],\"reviews\":\"private\"}],\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"ledger_stats\":{\"recent_anomalies\":[{\"event_id\":\"evt\",\"private\":\"omit\",\"repo_hash\":\"hash\"}]},\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"status\",\"pool\":{\"live_turns\":[{\"session_id\":\"s\",\"step_count\":3,\"thread_id\":\"private\",\"turn_id\":\"t\"}],\"reachable\":false,\"running\":false},\"preflight_event_id\":\"event\",\"proxy_ok\":false,\"run\":{\"slices\":{\"metrics\":{\"metrics\":42,\"rounds\":[{\"failure_attribution\":{\"probe_failure\":{\"verify\":{\"ok\":false,\"vacuous\":false}}},\"slice_id\":\"metrics\"}],\"slice_id\":\"metrics\"}}}}\n"
+    },
+    {
+      "name": "run/mcp/true",
+      "command": "run",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "round_id": "r1",
+        "slice_id": "a",
+        "stage_error": {
+          "code": "STAGE",
+          "ok": false,
+          "private": true
+        },
+        "staged": false,
+        "turn": {
+          "assumptions": [],
+          "ok": true,
+          "session_id": "s"
+        }
+      },
+      "frame": "{\"ok\":true,\"slice_id\":\"a\",\"round_id\":\"r1\",\"staged\":false,\"preflight_event_id\":\"event\",\"stage_error\":{\"ok\":false,\"code\":\"STAGE\"},\"turn\":{\"ok\":true,\"session_id\":\"s\"}}\n"
+    },
+    {
+      "name": "run/cli/true",
+      "command": "run",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "round_id": "r1",
+        "slice_id": "a",
+        "stage_error": {
+          "code": "STAGE",
+          "ok": false,
+          "private": true
+        },
+        "staged": false,
+        "turn": {
+          "assumptions": [],
+          "ok": true,
+          "session_id": "s"
+        }
+      },
+      "frame": "{\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"round_id\":\"r1\",\"slice_id\":\"a\",\"stage_error\":{\"code\":\"STAGE\",\"ok\":false,\"private\":true},\"staged\":false,\"turn\":{\"assumptions\":[],\"ok\":true,\"session_id\":\"s\"}}\n"
+    },
+    {
+      "name": "run/mcp/false",
+      "command": "run",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "run",
+        "preflight_event_id": "event",
+        "round_id": "r1",
+        "slice_id": "a",
+        "stage_error": {
+          "code": "STAGE",
+          "ok": false,
+          "private": true
+        },
+        "staged": false,
+        "turn": {
+          "assumptions": [],
+          "ok": true,
+          "session_id": "s"
+        }
+      },
+      "frame": "{\"ok\":false,\"slice_id\":\"a\",\"round_id\":\"r1\",\"staged\":false,\"preflight_event_id\":\"event\",\"stage_error\":{\"ok\":false,\"code\":\"STAGE\"},\"turn\":{\"ok\":true,\"session_id\":\"s\"},\"phase\":\"run\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "run/cli/false",
+      "command": "run",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "run",
+        "preflight_event_id": "event",
+        "round_id": "r1",
+        "slice_id": "a",
+        "stage_error": {
+          "code": "STAGE",
+          "ok": false,
+          "private": true
+        },
+        "staged": false,
+        "turn": {
+          "assumptions": [],
+          "ok": true,
+          "session_id": "s"
+        }
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"run\",\"preflight_event_id\":\"event\",\"round_id\":\"r1\",\"slice_id\":\"a\",\"stage_error\":{\"code\":\"STAGE\",\"ok\":false,\"private\":true},\"staged\":false,\"turn\":{\"assumptions\":[],\"ok\":true,\"session_id\":\"s\"}}\n"
+    },
+    {
+      "name": "land-batch/mcp/true",
+      "command": "land-batch",
+      "profile": "mcp",
+      "input": {
+        "advanced": false,
+        "conflict_diagnostics": {
+          "verify": {
+            "metrics": 42,
+            "reason": "s",
+            "verify": {
+              "ok": false,
+              "output_tail": "oops",
+              "vacuous": false
+            }
+          }
+        },
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "partial": false,
+        "preflight_event_id": "event",
+        "slice_heads": {
+          "metrics": "abc",
+          "verify": "def"
+        }
+      },
+      "frame": "{\"partial\":false,\"advanced\":false,\"slice_heads\":{\"metrics\":\"abc\",\"verify\":\"def\"},\"conflict_diagnostics\":{\"verify\":{\"reason\":\"s\",\"verify\":{\"ok\":false,\"output_tail\":\"oops\",\"vacuous\":false}}},\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "land-batch/cli/true",
+      "command": "land-batch",
+      "profile": "cli",
+      "input": {
+        "advanced": false,
+        "conflict_diagnostics": {
+          "verify": {
+            "metrics": 42,
+            "reason": "s",
+            "verify": {
+              "ok": false,
+              "output_tail": "oops",
+              "vacuous": false
+            }
+          }
+        },
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "partial": false,
+        "preflight_event_id": "event",
+        "slice_heads": {
+          "metrics": "abc",
+          "verify": "def"
+        }
+      },
+      "frame": "{\"advanced\":false,\"conflict_diagnostics\":{\"verify\":{\"metrics\":42,\"reason\":\"s\",\"verify\":{\"ok\":false,\"output_tail\":\"oops\",\"vacuous\":false}}},\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"partial\":false,\"preflight_event_id\":\"event\",\"slice_heads\":{\"metrics\":\"abc\",\"verify\":\"def\"}}\n"
+    },
+    {
+      "name": "land-batch/mcp/false",
+      "command": "land-batch",
+      "profile": "mcp",
+      "input": {
+        "advanced": false,
+        "code": "FAILED",
+        "conflict_diagnostics": {
+          "verify": {
+            "metrics": 42,
+            "reason": "s",
+            "verify": {
+              "ok": false,
+              "output_tail": "oops",
+              "vacuous": false
+            }
+          }
+        },
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "partial": false,
+        "phase": "land-batch",
+        "preflight_event_id": "event",
+        "slice_heads": {
+          "metrics": "abc",
+          "verify": "def"
+        }
+      },
+      "frame": "{\"partial\":false,\"advanced\":false,\"slice_heads\":{\"metrics\":\"abc\",\"verify\":\"def\"},\"conflict_diagnostics\":{\"verify\":{\"reason\":\"s\",\"verify\":{\"ok\":false,\"output_tail\":\"oops\",\"vacuous\":false}}},\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"land-batch\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "land-batch/cli/false",
+      "command": "land-batch",
+      "profile": "cli",
+      "input": {
+        "advanced": false,
+        "code": "FAILED",
+        "conflict_diagnostics": {
+          "verify": {
+            "metrics": 42,
+            "reason": "s",
+            "verify": {
+              "ok": false,
+              "output_tail": "oops",
+              "vacuous": false
+            }
+          }
+        },
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "partial": false,
+        "phase": "land-batch",
+        "preflight_event_id": "event",
+        "slice_heads": {
+          "metrics": "abc",
+          "verify": "def"
+        }
+      },
+      "frame": "{\"advanced\":false,\"code\":\"FAILED\",\"conflict_diagnostics\":{\"verify\":{\"metrics\":42,\"reason\":\"s\",\"verify\":{\"ok\":false,\"output_tail\":\"oops\",\"vacuous\":false}}},\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"partial\":false,\"phase\":\"land-batch\",\"preflight_event_id\":\"event\",\"slice_heads\":{\"metrics\":\"abc\",\"verify\":\"def\"}}\n"
+    },
+    {
+      "name": "update-spec/mcp/true",
+      "command": "update-spec",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "missing": [
+          "intent"
+        ],
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "a",
+        "spec_version": 2
+      },
+      "frame": "{\"run_id\":\"r\",\"slice_id\":\"a\",\"spec_version\":2,\"missing\":[\"intent\"],\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "update-spec/cli/true",
+      "command": "update-spec",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "missing": [
+          "intent"
+        ],
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "a",
+        "spec_version": 2
+      },
+      "frame": "{\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"missing\":[\"intent\"],\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"run_id\":\"r\",\"slice_id\":\"a\",\"spec_version\":2}\n"
+    },
+    {
+      "name": "update-spec/mcp/false",
+      "command": "update-spec",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "missing": [
+          "intent"
+        ],
+        "ok": false,
+        "out_path": "archive",
+        "phase": "update-spec",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "a",
+        "spec_version": 2
+      },
+      "frame": "{\"run_id\":\"r\",\"slice_id\":\"a\",\"spec_version\":2,\"missing\":[\"intent\"],\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"update-spec\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "update-spec/cli/false",
+      "command": "update-spec",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "missing": [
+          "intent"
+        ],
+        "ok": false,
+        "out_path": "archive",
+        "phase": "update-spec",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "a",
+        "spec_version": 2
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"missing\":[\"intent\"],\"ok\":false,\"out_path\":\"archive\",\"phase\":\"update-spec\",\"preflight_event_id\":\"event\",\"run_id\":\"r\",\"slice_id\":\"a\",\"spec_version\":2}\n"
+    },
+    {
+      "name": "reverify/mcp/true",
+      "command": "reverify",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "local_verify": {
+          "exec_ms": 45,
+          "exit_code": 0,
+          "ok": true,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "slice_id": "a"
+      },
+      "frame": "{\"ok\":true,\"slice_id\":\"a\",\"preflight_event_id\":\"event\",\"local_verify\":{\"ok\":true,\"exit_code\":0,\"vacuous\":false}}\n"
+    },
+    {
+      "name": "reverify/cli/true",
+      "command": "reverify",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "local_verify": {
+          "exec_ms": 45,
+          "exit_code": 0,
+          "ok": true,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "slice_id": "a"
+      },
+      "frame": "{\"future_field\":\"private\",\"local_verify\":{\"exec_ms\":45,\"exit_code\":0,\"ok\":true,\"vacuous\":false},\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"slice_id\":\"a\"}\n"
+    },
+    {
+      "name": "reverify/mcp/false",
+      "command": "reverify",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "local_verify": {
+          "exec_ms": 45,
+          "exit_code": 0,
+          "ok": true,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "reverify",
+        "preflight_event_id": "event",
+        "slice_id": "a"
+      },
+      "frame": "{\"ok\":false,\"slice_id\":\"a\",\"preflight_event_id\":\"event\",\"local_verify\":{\"ok\":true,\"exit_code\":0,\"vacuous\":false},\"phase\":\"reverify\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "reverify/cli/false",
+      "command": "reverify",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "local_verify": {
+          "exec_ms": 45,
+          "exit_code": 0,
+          "ok": true,
+          "vacuous": false
+        },
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "reverify",
+        "preflight_event_id": "event",
+        "slice_id": "a"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"local_verify\":{\"exec_ms\":45,\"exit_code\":0,\"ok\":true,\"vacuous\":false},\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"reverify\",\"preflight_event_id\":\"event\",\"slice_id\":\"a\"}\n"
+    },
+    {
+      "name": "gc/mcp/true",
+      "command": "gc",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "graphs": [
+          "g"
+        ],
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "removed_locks": 4,
+        "removed_reviews": 5,
+        "sealed_instances": 2,
+        "warnings": []
+      },
+      "frame": "{\"sealed_instances\":2,\"warnings\":[],\"graphs\":[\"g\"],\"removed_locks\":4,\"removed_reviews\":5,\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "gc/cli/true",
+      "command": "gc",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "graphs": [
+          "g"
+        ],
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "removed_locks": 4,
+        "removed_reviews": 5,
+        "sealed_instances": 2,
+        "warnings": []
+      },
+      "frame": "{\"future_field\":\"private\",\"graphs\":[\"g\"],\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"removed_locks\":4,\"removed_reviews\":5,\"sealed_instances\":2,\"warnings\":[]}\n"
+    },
+    {
+      "name": "gc/mcp/false",
+      "command": "gc",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "graphs": [
+          "g"
+        ],
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "gc",
+        "preflight_event_id": "event",
+        "removed_locks": 4,
+        "removed_reviews": 5,
+        "sealed_instances": 2,
+        "warnings": []
+      },
+      "frame": "{\"sealed_instances\":2,\"warnings\":[],\"graphs\":[\"g\"],\"removed_locks\":4,\"removed_reviews\":5,\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"gc\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "gc/cli/false",
+      "command": "gc",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "graphs": [
+          "g"
+        ],
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "gc",
+        "preflight_event_id": "event",
+        "removed_locks": 4,
+        "removed_reviews": 5,
+        "sealed_instances": 2,
+        "warnings": []
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"graphs\":[\"g\"],\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"gc\",\"preflight_event_id\":\"event\",\"removed_locks\":4,\"removed_reviews\":5,\"sealed_instances\":2,\"warnings\":[]}\n"
+    },
+    {
+      "name": "recast/mcp/true",
+      "command": "recast",
+      "profile": "mcp",
+      "input": {
+        "future_field": "private",
+        "head_sha": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "old_staged_oid": "def",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "frame": "{\"run_id\":\"r\",\"slice_id\":\"s\",\"head_sha\":\"abc\",\"old_staged_oid\":\"def\",\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "recast/cli/true",
+      "command": "recast",
+      "profile": "cli",
+      "input": {
+        "future_field": "private",
+        "head_sha": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "old_staged_oid": "def",
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "frame": "{\"future_field\":\"private\",\"head_sha\":\"abc\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"old_staged_oid\":\"def\",\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"run_id\":\"r\",\"slice_id\":\"s\"}\n"
+    },
+    {
+      "name": "recast/mcp/false",
+      "command": "recast",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "head_sha": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "old_staged_oid": "def",
+        "out_path": "archive",
+        "phase": "recast",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "frame": "{\"run_id\":\"r\",\"slice_id\":\"s\",\"head_sha\":\"abc\",\"old_staged_oid\":\"def\",\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"recast\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "recast/cli/false",
+      "command": "recast",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "head_sha": "abc",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "old_staged_oid": "def",
+        "out_path": "archive",
+        "phase": "recast",
+        "preflight_event_id": "event",
+        "run_id": "r",
+        "slice_id": "s"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"head_sha\":\"abc\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"old_staged_oid\":\"def\",\"out_path\":\"archive\",\"phase\":\"recast\",\"preflight_event_id\":\"event\",\"run_id\":\"r\",\"slice_id\":\"s\"}\n"
+    },
+    {
+      "name": "lead/mcp/true",
+      "command": "lead",
+      "profile": "mcp",
+      "input": {
+        "branch": "dev",
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "review": {
+          "private": "omit",
+          "round": 3,
+          "verdict": "PASS"
+        }
+      },
+      "frame": "{\"branch\":\"dev\",\"instance_id\":\"i\",\"review\":{\"round\":3,\"verdict\":\"PASS\"},\"ok\":true,\"preflight_event_id\":\"event\"}\n"
+    },
+    {
+      "name": "lead/cli/true",
+      "command": "lead",
+      "profile": "cli",
+      "input": {
+        "branch": "dev",
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "preflight_event_id": "event",
+        "review": {
+          "private": "omit",
+          "round": 3,
+          "verdict": "PASS"
+        }
+      },
+      "frame": "{\"branch\":\"dev\",\"future_field\":\"private\",\"instance_id\":\"i\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"preflight_event_id\":\"event\",\"review\":{\"private\":\"omit\",\"round\":3,\"verdict\":\"PASS\"}}\n"
+    },
+    {
+      "name": "lead/mcp/false",
+      "command": "lead",
+      "profile": "mcp",
+      "input": {
+        "branch": "dev",
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "lead",
+        "preflight_event_id": "event",
+        "review": {
+          "private": "omit",
+          "round": 3,
+          "verdict": "PASS"
+        }
+      },
+      "frame": "{\"branch\":\"dev\",\"instance_id\":\"i\",\"review\":{\"round\":3,\"verdict\":\"PASS\"},\"ok\":false,\"preflight_event_id\":\"event\",\"phase\":\"lead\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1}\n"
+    },
+    {
+      "name": "lead/cli/false",
+      "command": "lead",
+      "profile": "cli",
+      "input": {
+        "branch": "dev",
+        "code": "FAILED",
+        "error": "failure",
+        "exit_code": 1,
+        "future_field": "private",
+        "instance_id": "i",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "phase": "lead",
+        "preflight_event_id": "event",
+        "review": {
+          "private": "omit",
+          "round": 3,
+          "verdict": "PASS"
+        }
+      },
+      "frame": "{\"branch\":\"dev\",\"code\":\"FAILED\",\"error\":\"failure\",\"exit_code\":1,\"future_field\":\"private\",\"instance_id\":\"i\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"phase\":\"lead\",\"preflight_event_id\":\"event\",\"review\":{\"private\":\"omit\",\"round\":3,\"verdict\":\"PASS\"}}\n"
+    },
+    {
+      "name": "error/mcp/true",
+      "command": "error",
+      "profile": "mcp",
+      "input": {
+        "error": "invalid JSON",
+        "exit_code": 0,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "output_error": {
+          "ok": false,
+          "phase": "parse",
+          "private": 1
+        },
+        "preflight_event_id": "event",
+        "request_id": "req"
+      },
+      "frame": "{\"ok\":true,\"error\":\"invalid JSON\",\"exit_code\":0,\"preflight_event_id\":\"event\",\"request_id\":\"req\",\"output_error\":{\"ok\":false,\"phase\":\"parse\"}}\n"
+    },
+    {
+      "name": "error/cli/true",
+      "command": "error",
+      "profile": "cli",
+      "input": {
+        "error": "invalid JSON",
+        "exit_code": 0,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": true,
+        "out_path": "archive",
+        "output_error": {
+          "ok": false,
+          "phase": "parse",
+          "private": 1
+        },
+        "preflight_event_id": "event",
+        "request_id": "req"
+      },
+      "frame": "{\"error\":\"invalid JSON\",\"exit_code\":0,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":true,\"out_path\":\"archive\",\"output_error\":{\"ok\":false,\"phase\":\"parse\",\"private\":1},\"preflight_event_id\":\"event\",\"request_id\":\"req\"}\n"
+    },
+    {
+      "name": "error/mcp/false",
+      "command": "error",
+      "profile": "mcp",
+      "input": {
+        "code": "FAILED",
+        "error": "invalid JSON",
+        "exit_code": 0,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "output_error": {
+          "ok": false,
+          "phase": "parse",
+          "private": 1
+        },
+        "phase": "error",
+        "preflight_event_id": "event",
+        "request_id": "req"
+      },
+      "frame": "{\"ok\":false,\"phase\":\"error\",\"code\":\"FAILED\",\"error\":\"invalid JSON\",\"exit_code\":0,\"preflight_event_id\":\"event\",\"request_id\":\"req\",\"output_error\":{\"ok\":false,\"phase\":\"parse\"}}\n"
+    },
+    {
+      "name": "error/cli/false",
+      "command": "error",
+      "profile": "cli",
+      "input": {
+        "code": "FAILED",
+        "error": "invalid JSON",
+        "exit_code": 0,
+        "future_field": "private",
+        "metrics": {
+          "input_tokens": 100
+        },
+        "ok": false,
+        "out_path": "archive",
+        "output_error": {
+          "ok": false,
+          "phase": "parse",
+          "private": 1
+        },
+        "phase": "error",
+        "preflight_event_id": "event",
+        "request_id": "req"
+      },
+      "frame": "{\"code\":\"FAILED\",\"error\":\"invalid JSON\",\"exit_code\":0,\"future_field\":\"private\",\"metrics\":{\"input_tokens\":100},\"ok\":false,\"out_path\":\"archive\",\"output_error\":{\"ok\":false,\"phase\":\"parse\",\"private\":1},\"phase\":\"error\",\"preflight_event_id\":\"event\",\"request_id\":\"req\"}\n"
+    },
+    {
+      "name": "exec/exact",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "raw_text": "🎫\"\n#repeat#"
+      },
+      "repeat": "a",
+      "count": 1048542,
+      "bytes": 1048576,
+      "sha256": "dcff8487b5c97e968370c636a6489ca2ffa146e36b1d5ec2231378190f83c669"
+    },
+    {
+      "name": "exec/one_over",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "raw_text": "🎫\"\n#repeat#"
+      },
+      "repeat": "a",
+      "count": 1048543,
+      "bytes": 16515,
+      "sha256": "d59d52b6338773b35f4b4d1d1ed24c566a05c54a29470751d7052e01f37e672d"
+    },
+    {
+      "name": "exec/unsaved_summary",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "raw_text": "",
+        "summary": "start#repeat#end"
+      },
+      "repeat": "三\u0000",
+      "count": 262144,
+      "bytes": 36932,
+      "sha256": "82ea85da62c16791ac56be125df07b5f4b5583863e49127dfd6320671f95fe1c"
+    },
+    {
+      "name": "exec/preserve_body",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "out": "",
+        "raw_text": "complete",
+        "summary": "#repeat#end"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "bytes": 16459,
+      "sha256": "e9838826b916b87dddcb7535e14bcdf831495f9a91c36e3fdf367da3673d0b1f"
+    },
+    {
+      "name": "exec/escape_cost",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "code": "EXEC",
+        "detail": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+        "ok": false,
+        "request_id": "#repeat#"
+      },
+      "repeat": "x",
+      "count": 1048320,
+      "bytes": 1048572,
+      "sha256": "1950a25bcfb35bf98ea500ffc08fffc8da6b1149a6256424c4c8ab3f275e69be"
+    },
+    {
+      "name": "exec/no_preview",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "raw_text": "三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三",
+        "session_id": "#repeat#"
+      },
+      "repeat": "a",
+      "count": 1048406,
+      "bytes": 1048532,
+      "sha256": "28b3409af295e1724e607067e9bb10edf81b5ec6694cb338f8087819a2af9270"
+    },
+    {
+      "name": "exec/no_hint",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "raw_text": "三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三三",
+        "session_id": "#repeat#"
+      },
+      "repeat": "a",
+      "count": 1048476,
+      "bytes": 1048549,
+      "sha256": "a02423f951f4d7bd1f128ef6b251012e431aab55bfdefe30e5c9422747b3f511"
+    },
+    {
+      "name": "exec/partial_out",
+      "command": "exec",
+      "profile": "mcp",
+      "input": {
+        "detail": "#repeat#",
+        "idle_for_sec": 60.5,
+        "ok": false,
+        "partial_out": "稿.partial",
+        "partial_output_bytes": 42,
+        "session_id": "resume"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "bytes": 16524,
+      "sha256": "a18adec594d446dbe06ee492afae4abf150c7ed25a86f1602a9397372765a52e"
+    },
+    {
+      "name": "consult/inline",
+      "command": "consult",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "out": "saved",
+        "raw_text": "首#repeat#尾"
+      },
+      "repeat": "三",
+      "count": 16384,
+      "bytes": 16423,
+      "sha256": "f0b2f12b8a5cbfa5fb2acad92e1d39c6d9b3c96b602af62067c7d3356779d5e7"
+    },
+    {
+      "name": "review/preview",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "out": "report",
+        "summary": "首#repeat#尾",
+        "verdict": "PASS"
+      },
+      "repeat": "三",
+      "count": 349525,
+      "bytes": 16459,
+      "sha256": "fdb9ca65a2dcb482b23f8c0f09f278680a9d92a58ba131d814a8ed0a4585092b"
+    },
+    {
+      "name": "review/blocker",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "instance_id": "i",
+        "intent_aligned": true,
+        "ok": true,
+        "out": "/copy",
+        "reviewed_sha": "a",
+        "round": 2,
+        "summary": "#repeat#",
+        "verdict": "ISSUES_FOUND"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "bytes": 16564,
+      "sha256": "06e02220b87c9fcb9c5de0439a0d8ed65e4490c7396dcd3428281b6586691d39"
+    },
+    {
+      "name": "review/misaligned",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "diff_stat": "#repeat#",
+        "instance_id": "i",
+        "intent_aligned": false,
+        "ok": true,
+        "out": "/copy",
+        "reviewed_sha": "a",
+        "round": 2,
+        "verdict": "PASS"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":false,\"truncated\":true,\"evidence_incomplete\":true,\"verdict\":\"PASS\",\"intent_aligned\":false,\"reviewed_sha\":\"a\",\"instance_id\":\"i\",\"round\":2,\"out\":\"/copy\"}\n"
+    },
+    {
+      "name": "review/paths",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "feat/a",
+              "match_count": 1,
+              "matched_paths": [
+                "#repeat#"
+              ]
+            }
+          ],
+          "status": "exact"
+        },
+        "gate_result": {
+          "matched_repo_paths": [
+            "#repeat#"
+          ],
+          "reason": "FAILED"
+        },
+        "ok": false
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":false,\"gate_result\":{\"reason\":\"FAILED\"},\"child_attribution\":{\"status\":\"exact\",\"candidates\":[{\"child_ref\":\"feat/a\",\"match_count\":1}]},\"truncated\":true,\"omitted_fields\":[\"gate_result.matched_repo_paths\",\"child_attribution.candidates[*].matched_paths\"]}\n"
+    },
+    {
+      "name": "review/largest",
+      "command": "review",
+      "profile": "mcp",
+      "input": {
+        "conflict_markers": [
+          "keep"
+        ],
+        "gate_result": {
+          "matched_repo_paths": [
+            "keep"
+          ]
+        },
+        "ok": false,
+        "violations": [
+          "#repeat#"
+        ]
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":false,\"conflict_markers\":[\"keep\"],\"gate_result\":{\"matched_repo_paths\":[\"keep\"]},\"truncated\":true,\"omitted_fields\":[\"violations\"]}\n"
+    },
+    {
+      "name": "wait/paths",
+      "command": "wait",
+      "profile": "mcp",
+      "input": {
+        "join_verify": {
+          "matched_repo_paths": [
+            "#repeat#"
+          ],
+          "ok": false
+        },
+        "local_verify": {
+          "matched_repo_paths": [
+            "#repeat#"
+          ],
+          "ok": true
+        },
+        "ok": false
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":false,\"local_verify\":{\"ok\":true},\"join_verify\":{\"ok\":false},\"truncated\":true,\"omitted_fields\":[\"local_verify.matched_repo_paths\",\"join_verify.matched_repo_paths\"]}\n"
+    },
+    {
+      "name": "wait/committed",
+      "command": "wait",
+      "profile": "mcp",
+      "input": {
+        "group_lease_ids": [
+          "#repeat#"
+        ],
+        "landed_oid": "abc",
+        "ok": true
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":true,\"truncated\":true,\"evidence_incomplete\":true,\"landed_oid\":\"abc\"}\n"
+    },
+    {
+      "name": "merge-main/committed",
+      "command": "merge-main",
+      "profile": "mcp",
+      "input": {
+        "ok": true,
+        "run_ids": [
+          "#repeat#"
+        ],
+        "verified_sha": "abc"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":true,\"truncated\":true,\"evidence_incomplete\":true,\"verified_sha\":\"abc\"}\n"
+    },
+    {
+      "name": "merge-branch/committed",
+      "command": "merge-branch",
+      "profile": "mcp",
+      "input": {
+        "hotspot_advisories": [
+          "#repeat#"
+        ],
+        "ok": true,
+        "parent_after": "abc"
+      },
+      "repeat": "x",
+      "count": 1048576,
+      "frame": "{\"ok\":true,\"truncated\":true,\"evidence_incomplete\":true,\"parent_after\":\"abc\"}\n"
+    },
+    {
+      "name": "unknown/cli",
+      "command": "unknown",
+      "profile": "cli",
+      "input": {},
+      "failure": "Unknown receipt command: unknown"
+    },
+    {
+      "name": "unknown/mcp",
+      "command": "unknown",
+      "profile": "mcp",
+      "input": {},
+      "failure": "Unknown receipt command: unknown"
+    },
+    {
+      "name": "invalid/profile",
+      "command": "exec",
+      "profile": "bad",
+      "input": {},
+      "failure": "Invalid output profile"
+    }
+  ],
+  "source": "contracts.cli.receipt_contract.encode_cli_receipt"
+}
