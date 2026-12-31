@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cmd/bbx-codex-hook",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/codex_hook.py"
+  ],
+  "fixture": "tests/fixtures/codexhookcmd.json",
+  "contract": "TestCodexHookCommand",
+  "integration": "tests/integration/codexhookcmd_test.go"
+}

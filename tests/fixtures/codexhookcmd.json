@@ -1,0 +1,75 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [],
+      "raw": "{}",
+      "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"BBX could not verify the project hook. Check the active release and project registration.\"}}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "SessionStart"
+      ],
+      "raw": "{}",
+      "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"BBX could not verify the project hook. Check the active release and project registration.\"}}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "other",
+        "--repo",
+        "$ROOT/project"
+      ],
+      "raw": "{}",
+      "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"BBX could not verify the project hook. Check the active release and project registration.\"}}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "SessionStart",
+        "--repo",
+        "$ROOT/project"
+      ],
+      "raw": "broken",
+      "stdout": "{\"systemMessage\": \"BBX could not verify the project hook. Check the active release and project registration.\"}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse",
+        "--repo",
+        "$ROOT/project"
+      ],
+      "raw": "{}",
+      "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"BBX could not verify the project hook. Check the active release and project registration.\"}}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "SessionStart",
+        "--repo",
+        "$ROOT/project"
+      ],
+      "raw": "{\"hook_event_name\": \"SessionStart\", \"session_id\": \"A\", \"cwd\": \"$ROOT/project\", \"source\": \"startup\"}",
+      "stdout": "{\"systemMessage\": \"BBX could not verify the project hook. Check the active release and project registration.\"}\n",
+      "status": 0
+    },
+    {
+      "args": [
+        "--event",
+        "SessionStart",
+        "--repo",
+        "$ROOT/project"
+      ],
+      "raw": "{\"hook_event_name\": \"SessionStart\", \"session_id\": \"A\", \"cwd\": \"$ROOT\", \"source\": \"startup\"}",
+      "stdout": "{}\n",
+      "status": 0
+    }
+  ]
+}
