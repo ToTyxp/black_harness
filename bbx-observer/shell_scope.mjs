@@ -98,17 +98,20 @@ function inspectRead(name, args, seg, hasStdin = false) {
   const search = name === 'grep' || name === 'rg';
   const count = name === 'head' || name === 'tail';
   const operands = [];
-  let recursive = name === 'rg', files = false, pattern = false, end = false;
+  let recursive = name === 'rg', files = false, pattern = false, end = false, badOperand = false;
   for (let i = 0; i < args.length; i++) {
     const word = args[i], v = word.value;
-    if (!word.literal || word.multiLevelGlob) return false;
     if (!end && v === '--') { end = true; word.consumed = true; continue; }
-    if (end || v === '-' || !v.startsWith('-')) { operands.push(word); continue; }
+    if (end || v === '-' || !v.startsWith('-')) {
+      if (!word.literal || word.multiLevelGlob) badOperand = true;
+      operands.push(word);
+      continue;
+    }
     if (!plain(word) || operands.length) return false;
     if (name === 'rg' && v === '--line-number') { word.consumed = true; continue; }
     if (name === 'rg' && v === '--files') { files = true; word.consumed = true; continue; }
     if (v.startsWith('--')) return false;
-    word.consumed = true;
+    const consumedWords = [word];
     for (let j = 1; j < v.length; j++) {
       const flag = v[j];
       if (readFlags[name].includes(flag)) {
@@ -118,12 +121,13 @@ function inspectRead(name, args, seg, hasStdin = false) {
       if (!(count && 'nc'.includes(flag)) && !(search && 'CABe'.includes(flag))) return false;
       const attached = v.slice(j + 1);
       if (!attached && !plain(args[++i])) return false;
-      if (!attached) args[i].consumed = true;
+      if (!attached) consumedWords.push(args[i]);
       const value = attached || args[i].value;
       if (flag === 'e') pattern = true;
       else if (!(count ? /^[+-]?\d+$/ : /^\d+$/).test(value)) return false;
       break;
     }
+    for (const cw of consumedWords) cw.consumed = true;
   }
   if (files && pattern) return false;
   if (search && !files && !pattern) {
@@ -131,6 +135,7 @@ function inspectRead(name, args, seg, hasStdin = false) {
     if (!plain(pat)) return false;
     pat.consumed = true;
   }
+  if (badOperand) return false;
   if (!operands.length && ((recursive && (!hasStdin || files)) || name === 'ls')) {
     (recursive ? seg.recursiveReadOps : seg.readOps).push('.');
   }
@@ -278,10 +283,12 @@ export function inspectShellSegments(line) {
     };
     const words = [], all = [];
     let valid = cmd.syntaxOk && !cmd.openParens && !cmd.closeParens && ['', '&&', ';', '\n'].includes(cmd.separator);
+    let hasStdinRedirect = false;
     for (const token of cmd.tokens) {
       const word = { raw: token.raw, ...decodeShellWord(token.raw) };
       all.push(word);
       if (!token.redirect) { words.push(word); continue; }
+      if (token.redirect.includes('<')) hasStdinRedirect = true;
       if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) {
         valid = false;
         word.badRedirect = true;
@@ -301,7 +308,7 @@ export function inspectShellSegments(line) {
     }
     const direct = directBbx(words);
     const program = words[0]?.value ?? '';
-    const hasStdin = hasPipeIn || seg.shellOps.readOps.length > 0;
+    const hasStdin = hasPipeIn || hasStdinRedirect;
     const recognized = direct || inspectCommand(words, seg, hasStdin);
     if (direct || /bbx[-_]runtime/i.test(program)) hasBbx = true;
     else if (!recognized && program !== 'git') {
@@ -384,9 +391,11 @@ export async function evaluateShellCalls({
     if (!initialCwd) unverified = true;
     else apply(await verifyTargetPath(initialCwd, false));
     let entryCwds = new Set([initialCwd]);
-    const pendingFalseCwds = new Set();
+    let pendingTrueCwds = new Set();
+    let pendingFalseCwds = new Set();
     for (const seg of call.segments ?? []) {
-      const pendingTrueCwds = new Set();
+      const segTrueCwds = new Set();
+      const segFalseCwds = new Set();
       for (const cwd of entryCwds) {
         // Redirections are opened by the shell before cd or any git -C takes effect.
         for (const path of seg.shellOps.readOps) await check(path, cwd, 'read');
@@ -397,18 +406,24 @@ export async function evaluateShellCalls({
         for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
         for (const path of seg.globDirs) await check(path, base, 'glob');
 
-        // Failure leaves the shell here and skips the rest of the && chain.
-        pendingFalseCwds.add(cwd);
+        segFalseCwds.add(cwd);
         const next = seg.cdTarget === undefined ? cwd : await advance(seg.cdTarget, cwd, {
           physical: seg.cdPhysical, requireExisting: seg.separator !== '&&',
         });
-        if (next !== null) pendingTrueCwds.add(next);
+        if (next !== null) segTrueCwds.add(next);
       }
-      entryCwds = pendingTrueCwds;
-      if (seg.separator !== '&&') {
-        // An independent command also runs after any earlier short-circuit.
-        for (const cwd of pendingFalseCwds) entryCwds.add(cwd);
-        pendingFalseCwds.clear();
+      if (seg.separator === '&&') {
+        entryCwds = new Set([...pendingTrueCwds, ...segTrueCwds]);
+        pendingFalseCwds = new Set([...pendingFalseCwds, ...segFalseCwds]);
+        pendingTrueCwds = new Set();
+      } else if (seg.separator === '||') {
+        entryCwds = new Set([...pendingFalseCwds, ...segFalseCwds]);
+        pendingTrueCwds = new Set([...pendingTrueCwds, ...segTrueCwds]);
+        pendingFalseCwds = new Set();
+      } else {
+        entryCwds = new Set([...pendingTrueCwds, ...pendingFalseCwds, ...segTrueCwds, ...segFalseCwds]);
+        pendingTrueCwds = new Set();
+        pendingFalseCwds = new Set();
       }
       // Keep checking absolute operands even when no successful cwd is known.
       if (!entryCwds.size) entryCwds.add(null);
