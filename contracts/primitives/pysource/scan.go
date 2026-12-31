@@ -135,7 +135,14 @@ func scan(source string) ([]statement, *SyntaxError) {
 			line, i = end, start+n
 			t.line = end
 			t.text = "'"
-		case nameStart(c) || unicode.IsDigit(c):
+		case asciiDigit(c) || c == '.' && i < len(chars) && asciiDigit(chars[i]):
+			n, ok := numericLiteral(chars[start:])
+			if !ok {
+				return nil, invalid(line, "invalid numeric literal")
+			}
+			i = start + n
+			t.text = "0"
+		case nameStart(c):
 			for i < len(chars) && namePart(chars[i]) {
 				i++
 			}

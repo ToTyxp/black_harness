@@ -746,6 +746,37 @@
       "valid": true,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/extra58.py",
+      "source": "def f():\n    a = 0o40 + 0x1A + 3e-2\n    return a",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra59.py",
+      "source": "val = 01",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra60.py",
+      "source": "val = 1._",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra61.py",
+      "source": "x = 1.2.3",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

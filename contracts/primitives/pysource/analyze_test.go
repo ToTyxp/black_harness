@@ -69,3 +69,16 @@ func TestPythonStructuralFeatures(t *testing.T) {
 		}
 	}
 }
+
+func TestPythonNumbers(t *testing.T) {
+	for _, n := range []string{"0", "00_0", "0x_FF", "0b0101", "0o54", "1_000_000", "1e+2", "0.7E-4j", "5J", ".5", "1.", "1.0.is_integer()"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"a.py": []byte("value=" + n)}); err != nil {
+			t.Errorf("%q: %v", n, err)
+		}
+	}
+	for _, n := range []string{"0x", "0b203", "01", "1e", "1e-", "0o8", "1__0", "1_", "1.2.3", "0x1g"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"a.py": []byte("value=" + n)}); err == nil {
+			t.Errorf("accepted %q", n)
+		}
+	}
+}
