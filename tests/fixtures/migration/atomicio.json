@@ -1,0 +1,10 @@
+{
+  "package": "contracts/primitives/atomicio",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/primitives/atomic_io.py"
+  ],
+  "fixture": "tests/fixtures/atomicio.json",
+  "contract": "TestAtomicIOContract",
+  "integration": "tests/integration/atomicio_test.go"
+}
