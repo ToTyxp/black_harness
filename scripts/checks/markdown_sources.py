@@ -1,6 +1,7 @@
 """Locate prose and local references without running a Markdown renderer."""
 
 from dataclasses import dataclass
+import json
 import re
 from urllib.parse import unquote
 
@@ -31,6 +32,56 @@ _FILENAME = re.compile(r"[\w.-]+\.(?:md|txt|json|ya?ml|toml|ini|cfg|py|sh|js|[cm
 _PATH = re.compile(r"(?:(?:\./|\.\./)+)?[\w.-]+(?:/[\w.@+ -]+)*/?")
 _ROOT_DIRS = {"docs", "src", "lib", "app", "scripts", "tests", "test", "plugin", ".agents", ".github"}
 _LITERAL_PATHS = {"Makefile", "Dockerfile", ".gitignore", ".gitattributes", ".editorconfig"}
+
+
+class FrontmatterError(ValueError):
+    def __init__(self, line, message):
+        super().__init__(message)
+        self.line = line
+
+
+def _scalar(raw, line):
+    """Read the single-line scalar subset used by repository metadata."""
+    if raw.startswith('"'):
+        try:
+            value, end = json.JSONDecoder().raw_decode(raw)
+        except ValueError as exc:
+            raise FrontmatterError(line, "invalid double-quoted scalar") from exc
+        tail = raw[end:]
+    elif raw.startswith("'"):
+        match = re.match(r"'((?:[^']|'')*)'", raw)
+        if not match:
+            raise FrontmatterError(line, "unterminated single-quoted scalar")
+        value, tail = match[1].replace("''", "'"), raw[match.end():]
+    else:
+        value = re.split(r"(?:^|\s+)#", raw, maxsplit=1)[0].rstrip()
+        if re.search(r"^(?:[!&*|>{}\[\],%@`]|[-?:](?:\s|$))|:(?:\s|$)", value):
+            raise FrontmatterError(line, "expected a single scalar, quote special characters")
+        return "" if value.casefold() in {"null", "~"} else value
+    if not re.fullmatch(r"(?:[ \t]+#.*)?", tail) or "\n" in value or "\r" in value:
+        raise FrontmatterError(line, "expected one quoted scalar on a single line")
+    return value
+
+
+def parse_frontmatter(source):
+    """Return {key: (scalar, physical line)} for a flat YAML header."""
+    lines = iter(enumerate(source.splitlines(), 1))
+    if next(lines, (0, None))[1] != "---":
+        raise FrontmatterError(1, "missing opening --- for YAML frontmatter")
+    fields = {}
+    for line, text in lines:
+        if _FRONTMATTER_END.fullmatch(text):
+            return fields
+        if not text.strip() or text.lstrip().startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]+(.*))?", text)
+        if not match:
+            raise FrontmatterError(line, "expected a top-level key: value pair")
+        key = match[1]
+        if key in fields:
+            raise FrontmatterError(line, f"duplicate frontmatter key {key!r}")
+        fields[key] = _scalar((match[2] or "").strip(), line)
+    raise FrontmatterError(1, "missing closing --- or ... for YAML frontmatter")
 
 
 def _blank(match):
@@ -194,6 +245,10 @@ def inline_paths(text, root, directory):
 def prose(text):
     """Return text for terminology checks, with link destinations removed."""
     return _REFERENCE.sub("", _LINK.sub(lambda m: m[0].split("](", 1)[0], text))
+
+
+def outside_inline_code(text):
+    return _INLINE_CODE.sub(_blank, text)
 
 
 def wrapped_lines(document):

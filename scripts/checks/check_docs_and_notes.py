@@ -26,6 +26,23 @@ _STATUS = re.compile(r"^\s*(?:[-*+]\s+)?Status\s*:\s*(\S.*?)\s*$", re.I)
 _SECTION = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*(?:\s+#+)?$")
 _NOTE_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})-.+\.md")
 _POSTMORTEM = re.compile(r"docs/postmortem/\d{4}-[^/]+\.md")
+_SKILLS = ".agents/skills"
+_TEMPLATES = _SKILLS + "/bbx-doc-writing/templates"
+_DOC_KINDS = {
+    "architecture-overview": re.compile(r"docs/architecture\.md"),
+    "architecture-domain": re.compile(r"docs/architecture/[^/]+\.md"),
+    "philosophy": re.compile(r"docs/philosophy\.md"),
+    "governance-reference": re.compile(r"docs/(?:lifecycle|rollback)\.md"),
+    "postmortem-index": re.compile(r"docs/postmortem/README\.md"),
+    "postmortem": _POSTMORTEM,
+}
+_SKILL_ENTRY = re.compile(r"\.agents/skills/([^/]+)/SKILL\.md")
+_SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_EMPTY_PROMOTION = ("最先进", "最佳实践", "全面介绍")
+_LINE_FRAGMENT = re.compile(r"L[0-9]+(?:-L?[0-9]+)?", re.I)
+_SHA = re.compile(r"(?<![A-Za-z0-9_])[0-9A-Fa-f]{7,40}(?![A-Za-z0-9_])")
+_URL = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//[^\s<>`\"'，。；、（）]+", re.I)
+_VOLATILE_ALLOW = re.compile(r"<!--\s*volatile-ref:\s*allow\s+([^<>]*?)\s*-->", re.I)
 _SUITE_INDEX = "tests/suites.json"
 _TEST_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
@@ -262,6 +279,90 @@ def _references(root, file, document, named_files):
                              "use the current repository path or remove the obsolete reference")
 
 
+def _template_findings(root, paths):
+    expected = {f"{_TEMPLATES}/{kind}.md" for kind in _DOC_KINDS}
+    actual = {file for file in paths if file.startswith(_TEMPLATES + "/")}
+    for file in sorted(expected):
+        path = _local_path(root, root / file)
+        if file not in actual or path is None or not path.is_file():
+            yield _issue("doc-frontmatter", file, 1, "missing document kind template",
+                         "provide one local Markdown template for each kind in docs/AGENTS.md")
+    for file in sorted(actual - expected):
+        yield _issue("doc-frontmatter", file, 1, "template has no matching document kind",
+                     "keep only the templates listed in docs/AGENTS.md")
+
+
+def _doc_fields(file, fields):
+    kind = next((name for name, pattern in _DOC_KINDS.items() if pattern.fullmatch(file)), None)
+    if kind is None:
+        yield 1, "document path has no governed kind", "use a path listed in docs/AGENTS.md"
+    else:
+        value, line = fields.get("kind", ("", 1))
+        if value != kind:
+            yield line, f"expected kind {kind!r} for this path", f"set kind: {kind}"
+    description, line = fields.get("description", ("", 1))
+    if not 15 <= len(description.strip()) <= 220 or any(word in description for word in _EMPTY_PROMOTION):
+        yield line, "missing, promotional or invalid description", "describe scope and use in 15–220 characters"
+    if kind == "philosophy":
+        trigger, line = fields.get("trigger", ("", 1))
+        if trigger != "model_decision":
+            yield line, "philosophy rule requires trigger: model_decision", "restore trigger: model_decision"
+
+
+def _skill_fields(slug, fields):
+    name, line = fields.get("name", ("", 1))
+    if not _SKILL_NAME.fullmatch(name) or name != slug:
+        yield line, "skill name must match its kebab-case directory", "use the same lowercase slug for both"
+    description, line = fields.get("description", ("", 1))
+    if not description.strip():
+        yield line, "missing or empty skill description", "describe when to use this skill"
+
+
+def _metadata_findings(file, source):
+    skill = _SKILL_ENTRY.fullmatch(file)
+    if skill:
+        gate = "skill-frontmatter"
+        allowed = {"name", "description", "disable-model-invocation", "user-invocable"}
+    elif file.startswith("docs/") and file != "docs/AGENTS.md":
+        gate = "doc-frontmatter"
+        allowed = {"description", "kind"}
+        if file == "docs/philosophy.md":
+            allowed.add("trigger")
+    else:
+        return
+    try:
+        fields = markdown.parse_frontmatter(source)
+    except markdown.FrontmatterError as exc:
+        yield _issue(gate, file, exc.line, str(exc), "provide a flat YAML header with one unique key per line")
+        return
+    for key, (_, line) in fields.items():
+        if key not in allowed:
+            yield _issue(gate, file, line, f"unknown frontmatter field {key!r}", f"remove {key!r}")
+    problems = _skill_fields(skill[1], fields) if skill else _doc_fields(file, fields)
+    for line, problem, fix in problems:
+        yield _issue(gate, file, line, problem, fix)
+
+
+def _volatile_findings(file, document):
+    if file not in {"README.md", "AGENTS.md"} and (
+            not file.startswith("docs/") or file.startswith("docs/postmortem/")):
+        return
+    exempt = {row.number for row in document if "volatile-ref" in row.original.casefold()
+              and any(m[1].strip() for m in _VOLATILE_ALLOW.finditer(markdown.outside_inline_code(row.original)))}
+    for line, path, fragment in markdown.local_links_with_fragments(document):
+        if line not in exempt and _LINE_FRAGMENT.fullmatch(fragment):
+            yield _issue("volatile-ref", file, line, f"line-number link: {path}#{fragment}",
+                         "link to the file or a stable section")
+    for row in document:
+        if row.number in exempt:
+            continue
+        text = _URL.sub(" ", markdown.prose(row.text))
+        for token in dict.fromkeys(_SHA.findall(text)):
+            if not token.isdigit():
+                yield _issue("volatile-ref", file, row.number, f"unanchored commit SHA: {token}",
+                             "remove the SHA or justify a pinned baseline with <!-- volatile-ref: allow reason -->")
+
+
 def _fast_findings(root):
     budgets = {}
     try:
@@ -277,8 +378,11 @@ def _fast_findings(root):
 
     names = {p.name for p in _walk(root) if p.is_file() and not p.is_symlink()}
     paths = {p.relative_to(root).as_posix() for p in
-             [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES_DIR), *_walk(root / _CONDUCTOR)]
+             [*root.glob("*.md"), *_walk(root / NOTES_DIR), *_walk(root / _CONDUCTOR)]
              if p.suffix.lower() == ".md" and p.name not in LOCAL_NOTES}
+    paths.update(p.relative_to(root).as_posix() for directory in ("docs", _SKILLS)
+                 for p in _walk(root / directory) if p.suffix.lower() == ".md")
+    yield from _template_findings(root, paths)
     anchors = _SuiteAnchors(root)
     for file in sorted(paths | budgets.keys()):
         if file == "CLAUDE.md" and os.path.lexists(claude):
@@ -291,11 +395,13 @@ def _fast_findings(root):
         except (OSError, ValueError) as exc:
             yield _issue("managed-doc", file, 1, str(exc), "restore the document inside the repository")
             continue
-        document = list(markdown.rows(source)) if path.suffix.lower() == ".md" else None
+        document = list(markdown.rows(source)) if Path(file).suffix.lower() == ".md" else None
         if file in budgets:
             yield from _budget_findings(file, source, budgets[file], document)
         if document is None:
             continue
+        yield from _metadata_findings(file, source)
+        yield from _volatile_findings(file, document)
         sections = list(_sections(document))
         yield from _note_findings(file, document, sections)
         if file.startswith(ARCHIVED_NOTES_DIR + "/"):
