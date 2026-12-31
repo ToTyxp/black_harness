@@ -1,0 +1,157 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "command_policy.inspect_shell",
+  "cwd": "/example",
+  "cases": [
+    {
+      "command": "cat docs",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "echo ok",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "rg words file",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "find . -name docs",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "file docs",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "sort docs",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "uniq docs",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "git status",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "git log",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "git push",
+      "denied": "Git operation is outside this turn.",
+      "rule": "guard:rpc.git_write_denied"
+    },
+    {
+      "command": "git cat-file --filters",
+      "denied": "Git operation is outside this turn.",
+      "rule": "guard:rpc.git_write_denied"
+    },
+    {
+      "command": "git diff --output result",
+      "denied": "Git operation is outside this turn.",
+      "rule": "guard:rpc.git_write_denied"
+    },
+    {
+      "command": "git -C . log",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "jj status",
+      "denied": "The host OCC manages the workspace. Do not run jj.",
+      "rule": "guard:rpc.jj_denied"
+    },
+    {
+      "command": "run-something",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "node test.js",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "sh -c 'echo ok'",
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "sh -c 'echo ok' extra",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "ABC=1 echo ok",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "env echo ok",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "cat *.txt",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "echo 'hi' &",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "cat --name/a",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "cat <<'END'\ndata\nEND",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "find . -delete",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "rg --pre helper",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "file -z docs",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "sort --compress-program helper",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "uniq docs docs2",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    },
+    {
+      "command": "printf -v name",
+      "denied": "Command cannot be confined to the turn policy.",
+      "rule": "guard:rpc.escalation_denied"
+    }
+  ]
+}
