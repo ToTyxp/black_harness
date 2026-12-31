@@ -13,7 +13,9 @@ func invalidReceipt(detail string) error {
 // run. Replayed tickets can be inspected but cannot authorize another launch.
 func staticReceipt(request map[string]any, requestID, target string) (worktree.SubmitResult, error) {
 	row := leaseObject(request["receipt"])
-	var result worktree.SubmitResult
+	// Only omission selects the contract default. An explicit null must
+	// not inherit true through the standard decoder's null handling.
+	result := worktree.SubmitResult{OK: !leaseHas(row, "ok")}
 	if leaseHas(row, "replayed") || leaseHas(row, "lease_index_warning") || DecodeRecord(row, &result) != nil {
 		return worktree.SubmitResult{}, invalidReceipt("")
 	}

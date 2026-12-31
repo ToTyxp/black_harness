@@ -49,3 +49,18 @@ func TestOCCRejectedReceipts(t *testing.T) {
 	_, err := replayReceipt(run, "R")
 	leaseCode(t, err, "INVALID_JOB_RECEIPT")
 }
+
+func TestOCCReceiptDefaultOK(t *testing.T) {
+	run := campExample(t)
+	receipt := leaseObject(leaseObject(run["request"])["receipt"])
+	delete(receipt, "ok")
+	got, err := replayReceipt(run, "R")
+	if err != nil || !got.OK || !got.Replayed || leaseHas(receipt, "ok") {
+		t.Fatalf("missing default: %+v %v", got, err)
+	}
+	for _, bad := range []any{nil, false, 1} {
+		receipt["ok"] = bad
+		_, err := replayReceipt(run, "R")
+		leaseCode(t, err, "INVALID_JOB_RECEIPT")
+	}
+}
