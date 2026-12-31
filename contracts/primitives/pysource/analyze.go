@@ -95,6 +95,11 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			return invalid(line, "inconsistent use of tabs and spaces in indentation")
 		}
 		kind, colon := header(tokens)
+		if p.compile {
+			if err := checkCallKeywords(tokens); err != nil {
+				return err
+			}
+		}
 		if !follows(previous, kind) {
 			return invalid(line, "unexpected clause")
 		}

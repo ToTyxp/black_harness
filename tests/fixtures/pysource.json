@@ -829,6 +829,44 @@
       "line": 4,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/file4.py",
+      "source": "def f():\n    call(x=1, x=2)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations8.py",
+      "source": "def f(): return call(x=wrap(x=2), y=call(x=3))",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations9.py",
+      "source": "def f(): return call(lambda x, y=2: y, y=3)",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations10.py",
+      "source": "def f(): return call(x=wrap(y=3), x=4)",
+      "valid": false,
+      "line": 1,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/declarations11.py",
+      "source": "def f(): return call(**k, x=1, x=2)",
+      "valid": false,
+      "line": 1,
+      "cc": 1,
+      "function": "f"
     }
   ],
   "oracle": [
