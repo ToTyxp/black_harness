@@ -1,3 +1,8 @@
+---
+description: 核对 CLI、MCP 契约时查阅。
+kind: architecture-domain
+---
+
 # 运行时接口、观测与发布
 
 - Domain: runtime-surface

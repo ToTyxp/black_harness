@@ -1,3 +1,8 @@
+---
+description: 查阅 BBX 四层依赖关系、各架构域的职责与全局约束，确定模块边界或公开契约变更涉及的领域。
+kind: architecture-overview
+---
+
 # ARCHITECTURE — BBX 四层黑盒协同总览
 
 ## 1. 分层拓扑

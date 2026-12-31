@@ -1,3 +1,8 @@
+---
+description: 排查授权拒绝时，核对宿主身份、分支锁、路径保护与沙箱策略。
+kind: architecture-domain
+---
+
 # 安全守卫与宿主授权
 
 - Domain: security-guard

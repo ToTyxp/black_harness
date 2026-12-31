@@ -1,3 +1,8 @@
+---
+description: 判断分支能否交付或合入时，核对树干审查模式、门禁失败归因、报告归档与证据新鲜度。
+kind: architecture-domain
+---
+
 # 树干审查与分支交付
 
 - Domain: review-delivery

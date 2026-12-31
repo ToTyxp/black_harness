@@ -1,3 +1,8 @@
+---
+description: 调整委派或排查并发冲突时，核对租约、候选验测与吸纳流程。
+kind: architecture-domain
+---
+
 # 执行与并发控制
 
 - Domain: execution-occ
