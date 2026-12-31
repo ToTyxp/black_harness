@@ -248,8 +248,8 @@ function collectEvidence(words, seg) {
         (/^(?:\/|~\/|\.\.?\/|file:\/\/)/.test(v) || /^[\w.@+-]+(?:\/[\w.@+-]+)*$/.test(v))) {
       paths.add(pathValue(word));
     }
-    const attached = /^-[A-Za-z]+((?:\/|\.\.?\/|~\/).+)$/.exec(v);
-    if (attached) paths.add(attached[1]);
+    const attached = /^-[A-Za-z]((?:\/|\.\.?\/|~\/).+)$|^-[A-Za-z]+((?:\.\.?\/|~\/).+)$/.exec(v);
+    if (attached) paths.add(attached[1] ?? attached[2]);
     const eq = v.indexOf('=');
     if (eq > 0 && /^[\w./~@+-]+$/.test(v.slice(eq + 1))) paths.add(v.slice(eq + 1));
     for (const match of v.matchAll(embeddedPath)) paths.add(match[1]);
