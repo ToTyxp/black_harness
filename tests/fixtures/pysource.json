@@ -1375,6 +1375,76 @@
       "line": 4,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "structure0.py",
+      "source": "def outer():\n    @register(x or fallback)\n    def inner(): return 1\n    return inner\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "structure1.py",
+      "source": "def outer():\n    @decorator(x if y else z)\n    @second\n    async def inner(x=True): return x\n    return inner\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "structure2.py",
+      "source": "def outer():\n    @decorate(a and b)\n    class A: pass\n    return A\n",
+      "valid": true,
+      "cc": 2,
+      "function": "outer"
+    },
+    {
+      "path": "structure3.py",
+      "source": "class A:\n    @property\n    def method(self): return self.value or 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "method"
+    },
+    {
+      "path": "structure4.py",
+      "source": "def f(x=a or b): return x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "structure5.py",
+      "source": "def f():\n    return (a and b) or (c and d)\n",
+      "valid": true,
+      "cc": 4,
+      "function": "f"
+    },
+    {
+      "path": "structure6.py",
+      "source": "def f(x):\n    mark = (x if flag else None)\n    return f'{mark!s:\u003e{n}}'\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "structure7.py",
+      "source": "def f():\n    if test(x): return 1\n    elif other: return 2\n    else: return 3\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "structure8.py",
+      "source": "async def handler(it):\n    async for item in it:\n        async with session(item) as s:\n            if s and s.ready:\n                await s.close()\n",
+      "valid": true,
+      "cc": 4,
+      "function": "handler"
+    },
+    {
+      "path": "structure9.py",
+      "source": "def f():\n    for item in seq:\n        if item: break\n    else:\n        return None\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
     }
   ],
   "oracle": [

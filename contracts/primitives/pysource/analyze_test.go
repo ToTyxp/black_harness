@@ -64,7 +64,7 @@ func TestPythonSourceContract(t *testing.T) {
 func TestPythonStructuralFailures(t *testing.T) {
 	for _, source := range []string{
 		"\x00", "\xff", "\n\n#coding:latin1\nvalue='\xff'", "x=\\a", "$", "'''no end", " unexpected", "if x:\n    y=\n", "def f(): if x: pass",
-		"def f():\n    if True: return 1\n  return 2", "else: pass", "try: pass", "@x",
+		"def f():\n    if True: return 1\n  return 2", "else: pass", "try: pass", "@x", "@\ndef f(): pass",
 		"if: pass", "try x: pass", "class: pass", "for x: pass", "def x: pass", "def f(,): pass",
 		"def f() ->: pass", "def f() 123: pass", "def f(1): pass", "x;;y", "a b", "f(=x)", "a = = 1",
 	} {

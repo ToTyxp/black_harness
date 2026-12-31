@@ -93,6 +93,7 @@ func atDepth(tokens []token, depth int, text string) int {
 
 func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 	previous := ""
+	decoratorCC := 0
 	irrefutable := 0
 	last := 0
 	level := depth
@@ -136,7 +137,22 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			previous = kind
 		}
 		last = line
-		if kind == "" || kind == "@" {
+		if kind == "@" {
+			// A nested FunctionDef owns its decorators. A ClassDef is
+			// traversed by the enclosing function's complexity walk.
+			decorator := s
+			decorator.fn = nil
+			if err := p.simple(decorator, tokens); err != nil {
+				return err
+			}
+			decoratorCC += expressionCC(tokens)
+			continue
+		}
+		if kind == "class" && s.fn != nil {
+			s.fn.cc += decoratorCC
+		}
+		decoratorCC = 0
+		if kind == "" {
 			if err := p.simple(s, tokens); err != nil {
 				return err
 			}
