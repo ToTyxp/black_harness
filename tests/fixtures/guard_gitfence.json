@@ -1,0 +1,28 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "directory": ".git",
+      "result": null
+    },
+    {
+      "directory": "contracts",
+      "error": {
+        "ok": false,
+        "phase": "git_fence",
+        "code": "GIT_DIRECTORY_DENY",
+        "error": "Unsafe Git directory contracts. Git HEAD must be a local regular file"
+      }
+    },
+    {
+      "directory": "unicode-admin",
+      "member": "alternateſ",
+      "error": {
+        "ok": false,
+        "phase": "git_fence",
+        "code": "GIT_DIRECTORY_DENY",
+        "error": "Unsafe Git directory unicode-admin. Git object alternates are forbidden"
+      }
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/git_fence.py"
+  ],
+  "fixture": "tests/fixtures/guard_gitfence.json",
+  "contract": "TestGitFenceContract",
+  "integration": "tests/integration/guard_gitfence_test.go"
+}
