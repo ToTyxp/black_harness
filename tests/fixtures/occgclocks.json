@@ -1,0 +1,24 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc.py:test_only_idle_empty_locks_and_stale_indexes_are_removed",
+  "cases": [
+    {
+      "file": "runs/gone.lock",
+      "removed": true
+    },
+    {
+      "file": "slices/gone__one.lock",
+      "removed": true
+    },
+    {
+      "file": "runs/nonempty.lock",
+      "content": "x",
+      "removed": false
+    },
+    {
+      "file": "runs/busy.lock",
+      "busy": true,
+      "removed": false
+    }
+  ]
+}
