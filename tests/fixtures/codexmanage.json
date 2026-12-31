@@ -1,0 +1,150 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "action": "status",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": false,
+        "changed": false,
+        "release_ready": false,
+        "trust": null
+      },
+      "ignored": "local",
+      "groups": {},
+      "description": null
+    },
+    {
+      "action": "enable",
+      "status": 1,
+      "result": {
+        "ok": false,
+        "error": "Missing read-only Codex release assets in $ROOT/.gemini-codex-runs/releases/current"
+      },
+      "ignored": "local",
+      "groups": {},
+      "description": null
+    },
+    {
+      "action": "enable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": true,
+        "changed": true,
+        "release_ready": true,
+        "trust": "Use Codex /hooks to review new or changed project hooks."
+      },
+      "ignored": "local\n# BBX Codex mode (local)\n/.codex/hooks.json\n",
+      "groups": {
+        "SessionStart": 1,
+        "PreToolUse": 1
+      },
+      "description": null
+    },
+    {
+      "action": "status",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": true,
+        "changed": false,
+        "release_ready": true,
+        "trust": "Use Codex /hooks to review new or changed project hooks."
+      },
+      "ignored": "local\n# BBX Codex mode (local)\n/.codex/hooks.json\n",
+      "groups": {
+        "SessionStart": 1,
+        "PreToolUse": 1
+      },
+      "description": null
+    },
+    {
+      "action": "enable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": true,
+        "changed": false,
+        "release_ready": true,
+        "trust": "Use Codex /hooks to review new or changed project hooks."
+      },
+      "ignored": "local\n# BBX Codex mode (local)\n/.codex/hooks.json\n",
+      "groups": {
+        "SessionStart": 1,
+        "PreToolUse": 1
+      },
+      "description": null
+    },
+    {
+      "action": "disable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": false,
+        "changed": true,
+        "release_ready": true,
+        "trust": null
+      },
+      "ignored": "local\nother\n",
+      "groups": {},
+      "description": null
+    },
+    {
+      "action": "disable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": false,
+        "changed": false,
+        "release_ready": true,
+        "trust": null
+      },
+      "ignored": "local\nother\n",
+      "groups": {},
+      "description": null
+    },
+    {
+      "action": "enable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": true,
+        "changed": true,
+        "release_ready": true,
+        "trust": "Use Codex /hooks to review new or changed project hooks."
+      },
+      "ignored": "local\nother\n\n# BBX Codex mode (local)\n/.codex/hooks.json\n",
+      "groups": {
+        "PreToolUse": 2,
+        "SessionStart": 1
+      },
+      "description": "mine"
+    },
+    {
+      "action": "disable",
+      "status": 0,
+      "result": {
+        "ok": true,
+        "repo": "$ROOT/repo",
+        "enabled": false,
+        "changed": true,
+        "release_ready": true,
+        "trust": null
+      },
+      "ignored": "local\nother\n",
+      "groups": {
+        "PreToolUse": 1
+      },
+      "description": "mine"
+    }
+  ]
+}
