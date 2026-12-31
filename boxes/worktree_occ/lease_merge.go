@@ -45,7 +45,10 @@ func FinishMerge(state *State, record map[string]any) error {
 	if !mergeMatchesDelegation(record, lease) {
 		return vocab.NewError("delegate", "DELEGATION_MISMATCH", key)
 	}
-	oid := leaseText(record["main_after"])
+	oid, ok := record["main_after"].(string)
+	if !ok || oid == "" {
+		return vocab.NewError("state", "BAD_STATE_RECORD", "main_after")
+	}
 	if record["takeover"] == true {
 		if lease.State != worktree.DelegationEscalated || !sameOID(lease.FrozenDraftSHA, leaseText(record["verified_sha"])) || lease.TakeoverOID != nil && !sameOID(lease.TakeoverOID, oid) {
 			return vocab.NewError("delegate", "DRAFT_MISMATCH", key)

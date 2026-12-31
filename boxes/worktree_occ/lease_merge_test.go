@@ -87,3 +87,27 @@ func TestOCCDelegationStorageFailure(t *testing.T) {
 		t.Fatal("missing parent accepted")
 	}
 }
+
+func TestOCCMergeMissingTarget(t *testing.T) {
+	s := NewState(t.TempDir(), "workspace")
+	fixture, err := ReadJSON("../../tests/fixtures/occfinishmerge.json")
+	leaseOK(t, err)
+	for _, i := range []int{0, 3} {
+		row := leaseObject(leaseList(fixture["cases"])[i])
+		var lease worktree.DelegationLease
+		leaseOK(t, DecodeRecord(leaseObject(row["input"]), &lease))
+		leaseOK(t, SaveDelegation(s, lease))
+		path, err := DelegationPath(s, lease.DelegationID, false)
+		leaseOK(t, err)
+		before, err := os.Stat(path)
+		leaseOK(t, err)
+		record := leaseObject(row["record"])
+		delete(record, "main_after")
+		leaseCode(t, FinishMerge(s, record), "BAD_STATE_RECORD")
+		after, err := os.Stat(path)
+		leaseOK(t, err)
+		if !os.SameFile(before, after) {
+			t.Fatal("missing main_after mutated authorization")
+		}
+	}
+}
