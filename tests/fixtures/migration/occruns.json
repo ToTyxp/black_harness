@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_state.py"],
+  "fixture": "tests/fixtures/occruns.json",
+  "contract": "TestOCCRunsContract",
+  "integration": "tests/integration/occruns_test.go"
+}

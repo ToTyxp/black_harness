@@ -1,0 +1,62 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "keys": [
+    "new",
+    "old"
+  ],
+  "all_runs": {
+    "branch": {
+      "new": {
+        "run_id": "new",
+        "sequence": 3,
+        "target_ref": "branch"
+      },
+      "old": {
+        "run_id": "old",
+        "sequence": 1,
+        "target_ref": "branch"
+      }
+    }
+  },
+  "hot_runs": {
+    "branch": {
+      "new": {
+        "run_id": "new",
+        "sequence": 3,
+        "target_ref": "branch"
+      }
+    }
+  },
+  "archived": [
+    {
+      "run_id": "old",
+      "sequence": 1,
+      "target_ref": "branch"
+    }
+  ],
+  "cases": [
+    {
+      "id": "new",
+      "stored": {
+        "run_id": "new",
+        "sequence": 3,
+        "target_ref": "branch"
+      },
+      "taken": true
+    },
+    {
+      "id": "old",
+      "stored": {
+        "run_id": "old",
+        "sequence": 1,
+        "target_ref": "branch"
+      },
+      "taken": true
+    },
+    {
+      "id": "other",
+      "stored": null,
+      "taken": false
+    }
+  ]
+}
