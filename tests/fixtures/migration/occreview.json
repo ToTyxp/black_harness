@@ -1,0 +1,8 @@
+{
+ "package":"boxes/worktree_occ",
+ "suite":"occ-plan-tree",
+ "source":["boxes/worktree_occ/_review.py"],
+ "fixture":"tests/fixtures/occreview.json",
+ "contract":"TestReviewStatusContract",
+ "integration":"tests/integration/occreview_test.go"
+}

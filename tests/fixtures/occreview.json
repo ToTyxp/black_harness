@@ -1,0 +1,11 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "entry":"boxes.worktree_occ._review.review_status",
+ "cases":[
+  {"history":false,"version":1,"status":"UNREVIEWED"},
+  {"history":true,"version":1,"status":"FRESH"},
+  {"history":true,"version":1,"moved":true,"status":"HEAD_ADVANCED"},
+  {"history":true,"version":1,"missingBase":true,"status":"MAIN_DRIFTED"},
+  {"history":true,"version":2,"status":"CONTRACT_CHANGED"}
+ ]
+}
