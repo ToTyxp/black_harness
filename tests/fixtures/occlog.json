@@ -1,0 +1,11 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "source":"tests.contracts.test_occ_verify.CowExam",
+ "cases":[
+  {"padding":65533,"line":"base.txt\n","nextPadding":65531,"next":"[no test files]\n","empty":true,"paths":["base.txt"],"lines":2},
+  {"line":"?\tpkg/a\t[no test files]\nok\tpkg/b\t0.01s ","nextPadding":196608,"next":"[no tests to run]","empty":true,"paths":[],"lines":1},
+  {"line":"?\tpkg/a\t[no test files]\nok\tpkg/b\t0.01s ","nextPadding":65530,"next":"[no tests to run]\nok\tpkg/c\t0.1s","empty":false,"paths":[],"lines":2},
+  {"padding":49147,"line":"\"other src/report(2).py\"","nextPadding":20000,"empty":false,"paths":[],"lines":0},
+  {"line":"\"other '","nextPadding":131072,"next":"src/report(2).py\"base.txt","empty":false,"paths":["base.txt"],"lines":0}
+ ]
+}

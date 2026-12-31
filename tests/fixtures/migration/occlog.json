@@ -1,0 +1,8 @@
+{
+ "package":"boxes/worktree_occ",
+ "suite":"occ-core",
+ "source":["boxes/worktree_occ/_verify.py"],
+ "fixture":"tests/fixtures/occlog.json",
+ "contract":"TestVerifyLogContract",
+ "integration":"tests/integration/occlog_test.go"
+}
