@@ -1,0 +1,242 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "files": {
+        "boxes/example.py": "def outer():\n    if ready: return\n    async def inner():\n        async for item in items:\n            for x in item:\n                while x:\n                    try:\n                        if a and b and c: return x if y else z\n                    except Error: break\n"
+      },
+      "changed": [
+        "boxes/example.py"
+      ],
+      "limits": [
+        9,
+        8,
+        1
+      ],
+      "base": null,
+      "paths": [
+        "boxes/example.py"
+      ],
+      "want": [
+        "boxes/example.py (9 lines, max CC=9 in inner)"
+      ]
+    },
+    {
+      "files": {
+        "boxes/example.py": "def f(): return a or b or c\n"
+      },
+      "changed": [
+        "boxes/example.py"
+      ],
+      "limits": [
+        1,
+        3,
+        1
+      ],
+      "base": null,
+      "paths": [
+        "boxes/example.py"
+      ],
+      "want": []
+    },
+    {
+      "files": {
+        "boxes/old.py": "# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n",
+        "boxes/check.py": "def f(): return a or b or c\n",
+        "scripts/new.sh": "x\nx\nx\nx\nx\n"
+      },
+      "changed": [
+        "boxes/old.py",
+        "boxes/check.py",
+        "scripts/new.sh"
+      ],
+      "limits": [
+        4,
+        2,
+        2
+      ],
+      "base": {
+        "boxes/old.py": "# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n# old\n",
+        "boxes/check.py": "def f(): return a or b\n"
+      },
+      "paths": [
+        "boxes/check.py",
+        "boxes/old.py",
+        "scripts/new.sh"
+      ],
+      "want": [
+        "boxes/check.py (1 line [+0, was 1], max CC=3 [+1, was 2] in f)",
+        "scripts/new.sh (5 lines [new])"
+      ]
+    },
+    {
+      "files": {
+        "scripts/a.sh": "x\nx\nx\nx\nx\nx\n",
+        "contracts/b.js": "x\nx\nx\nx\nx\nx\n",
+        "assembly/c.mjs": "x\nx\nx\nx\nx\n",
+        "vocab/broken.py": "def (\ndef (\ndef (\ndef (\ndef (\ndef (\ndef (\n",
+        "boxes/f.py": "def f(): return a or b or c or d\n"
+      },
+      "changed": [
+        "scripts/a.sh",
+        "contracts/b.js",
+        "assembly/c.mjs",
+        "vocab/broken.py",
+        "boxes/f.py",
+        "scripts/a.sh",
+        "./contracts/b.js"
+      ],
+      "limits": [
+        4,
+        2,
+        4
+      ],
+      "base": null,
+      "paths": [
+        "assembly/c.mjs",
+        "boxes/f.py",
+        "contracts/b.js",
+        "scripts/a.sh",
+        "vocab/broken.py"
+      ],
+      "want": [
+        "boxes/f.py (1 line, max CC=4 in f)",
+        "vocab/broken.py (7 lines)",
+        "contracts/b.js (6 lines)",
+        "scripts/a.sh (6 lines)"
+      ]
+    },
+    {
+      "files": {
+        "main.go": "x\r\nx",
+        "crates/lib.rs": "x\rx",
+        "apps/[id]/index.tsx": "x\nx",
+        "lib/mod.ts": "x\nx",
+        "tool.cjs": "x\nx",
+        "src/main.mbt": "x\nx",
+        "other/check.py": "def f(): return a or b or c\n"
+      },
+      "changed": [
+        "main.go",
+        "crates/lib.rs",
+        "apps/[id]/index.tsx",
+        "lib/mod.ts",
+        "tool.cjs",
+        "src/main.mbt",
+        "other/check.py"
+      ],
+      "limits": [
+        1,
+        1,
+        8
+      ],
+      "base": null,
+      "paths": [
+        "apps/[id]/index.tsx",
+        "crates/lib.rs",
+        "lib/mod.ts",
+        "main.go",
+        "other/check.py",
+        "src/main.mbt",
+        "tool.cjs"
+      ],
+      "want": [
+        "other/check.py (1 line, max CC=3 in f)",
+        "apps/[id]/index.tsx (2 lines)",
+        "crates/lib.rs (2 lines)",
+        "lib/mod.ts (2 lines)",
+        "main.go (2 lines)",
+        "src/main.mbt (2 lines)",
+        "tool.cjs (2 lines)"
+      ]
+    },
+    {
+      "files": {
+        "good.py": "1\n2\n",
+        "empty.go": ""
+      },
+      "changed": [
+        "good.py",
+        "empty.go",
+        "tests/a.py",
+        "boxes/tests/a.js",
+        "scripts/a.generated.mjs",
+        "assembly/a.txt",
+        "src/test/a.ts",
+        "ui/__tests__/test.tsx",
+        "node_modules/a.js",
+        "vendor/x.go",
+        "crates/target/gen.rs",
+        "dist/lib.cjs",
+        "build/a.mbt",
+        "docs/sample.py",
+        ".agents/tool.sh",
+        "boxes/../other/a.py",
+        "boxes/deleted.py",
+        "/root/a.py",
+        ".git/config.py",
+        "x/.JJ/a.py",
+        ".TASK-TMP/b.ts",
+        "c/.py"
+      ],
+      "limits": [
+        1,
+        1,
+        3
+      ],
+      "base": {},
+      "paths": [
+        "boxes/deleted.py",
+        "empty.go",
+        "good.py"
+      ],
+      "want": [
+        "good.py (2 lines [new])"
+      ]
+    },
+    {
+      "files": {
+        "a.go": "a\nb\n",
+        "b.go": "a\nb\nc\n"
+      },
+      "changed": [
+        "a.go",
+        "b.go"
+      ],
+      "limits": [
+        1,
+        1,
+        -1
+      ],
+      "base": {
+        "a.go": "aa\n",
+        "b.go": "aa\nbb\n"
+      },
+      "paths": [
+        "a.go",
+        "b.go"
+      ],
+      "want": [
+        "b.go (3 lines [+1, was 2])"
+      ]
+    },
+    {
+      "files": {
+        "a.go": "one\ntwo\n"
+      },
+      "changed": [
+        "a.go"
+      ],
+      "limits": [
+        1,
+        1,
+        0
+      ],
+      "base": null,
+      "paths": [
+        "a.go"
+      ],
+      "want": []
+    }
+  ]
+}

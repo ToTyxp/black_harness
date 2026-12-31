@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/sourcemetrics",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/source_metrics.py"],
+  "fixture": "tests/fixtures/sourcemetrics.json",
+  "contract": "TestSourceMetricsContract",
+  "integration": "tests/integration/sourcemetrics_test.go"
+}
