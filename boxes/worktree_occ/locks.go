@@ -75,7 +75,15 @@ func (l *Locks) PolicyLock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	return l.ordered(filepath.Join(root, vocab.PolicyLockFile), policyRank, true)
+	release, err := l.ordered(filepath.Join(root, vocab.PolicyLockFile), policyRank, true)
+	if err != nil || l.state.Primary == "" {
+		return release, err
+	}
+	if err := EnsureWorkspaceIdentity(l.state.Primary, l.state); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // LockPath uses a NUL-delimited identity so pairs with equal stems still

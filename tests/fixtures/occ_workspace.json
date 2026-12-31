@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "fields": [
+        "common_dev",
+        "common_git",
+        "common_ino",
+        "version",
+        "workspace_id"
+      ],
+      "version": 1,
+      "identifier": true,
+      "matches": true
+    }
+  ]
+}

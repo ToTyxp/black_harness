@@ -23,30 +23,35 @@ const (
 // WorkspaceID is a persistent identity once published. Before first use the
 // common Git directory determines it without writing any workspace state.
 func WorkspaceID(common string) (string, error) {
+	key, _, err := readWorkspaceID(common)
+	return key, err
+}
+
+func readWorkspaceID(common string) (string, bool, error) {
 	dir, err := Directory(filepath.Join(common, "bbx"), false)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	path := filepath.Join(dir, vocab.WorkspaceIDFile)
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return pathWorkspaceID(common), nil
+		return pathWorkspaceID(common), false, nil
 	}
 	bad := vocab.NewError("state", "BAD_STATE_RECORD", path)
 	if err != nil {
-		return "", bad
+		return "", false, bad
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return "", bad
+		return "", false, bad
 	}
 	data, err := io.ReadAll(io.LimitReader(file, workspaceReadLimit))
 	key := strings.TrimSuffix(string(data), "\n")
 	if err != nil || !regexp.MustCompile(workspaceKeyPattern).MatchString(key) {
-		return "", bad
+		return "", false, bad
 	}
-	return key, nil
+	return key, true, nil
 }
 
 func workspaceRoot(primary, key string) string {
