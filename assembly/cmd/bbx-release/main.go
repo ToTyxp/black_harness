@@ -5,12 +5,18 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"bbx-go/assembly/container"
 	"bbx-go/assembly/release"
 )
 
 func main() {
+	// Let stdout report EPIPE so a committed release can still be diagnosed.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 	run(os.Args[1:], os.Stdout, os.Stderr, os.Exit)
 }
 
