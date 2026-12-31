@@ -1,0 +1,235 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--bad"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--event"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: expected one argument\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "unknown"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: invalid choice: 'unknown' (choose from 'PreToolUse', 'PostToolUse', 'Stop')\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "--event"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: expected one argument\"}\n"
+    },
+    {
+      "args": [
+        "--event=Other"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: invalid choice: 'Other' (choose from 'PreToolUse', 'PostToolUse', 'Stop')\"}\n"
+    },
+    {
+      "args": [
+        "--event=Stop"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": ""
+    },
+    {
+      "args": [
+        "--event",
+        "Stop"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": ""
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: Empty PreToolUse stdin\"}\n"
+    },
+    {
+      "args": [
+        "--event=PreToolUse"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: Empty PreToolUse stdin\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "PostToolUse"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": ""
+    },
+    {
+      "args": [
+        "--event",
+        "Stop",
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: Empty PreToolUse stdin\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "Stop",
+        "--help"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: unrecognized arguments: --help\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "Stop",
+        "extra"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: unrecognized arguments: extra\"}\n"
+    },
+    {
+      "args": [
+        "--eve",
+        "Stop"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--event="
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: invalid choice: '' (choose from 'PreToolUse', 'PostToolUse', 'Stop')\"}\n"
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "-1"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: invalid choice: '-1' (choose from 'PreToolUse', 'PostToolUse', 'Stop')\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "-"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: invalid choice: '-' (choose from 'PreToolUse', 'PostToolUse', 'Stop')\"}\n"
+    },
+    {
+      "args": [
+        "--",
+        "--event",
+        "Stop"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "Stop",
+        "--",
+        "extra"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: unrecognized arguments: -- extra\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "{\"toolCall\": {\"name\": \"read\"}}",
+      "status": 0,
+      "stdout": "{\"decision\": \"allow\"}\n",
+      "action": "allow",
+      "reason": ""
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "{\"toolCall\": {\"name\": \"read\"}}",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"\\u8bb0\\u5f55\\u5371\\u673a\"}\n",
+      "action": "deny",
+      "reason": "\u8bb0\u5f55\u5371\u673a"
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "{\"toolCall\": {\"name\": \"read\"}}",
+      "status": 0,
+      "stdout": "{\"decision\": \"ask\", \"reason\": \"\\u68c0\\u67e5\"}\n",
+      "action": "ask",
+      "reason": "\u68c0\u67e5"
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "{\"toolCall\": {\"name\": \"read\"}}",
+      "status": 0,
+      "stdout": "{\"decision\": \"force_ask\", \"reason\": \"\\u6388\\u6743\"}\n",
+      "action": "force_ask",
+      "reason": "\u6388\u6743"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "package": "assembly/runtimehook",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/runtime_hook.py"
+  ],
+  "fixture": "tests/fixtures/hookdispatch.json",
+  "contract": "TestHookDispatchContract",
+  "integration": "tests/integration/hookdispatch_test.go"
+}
