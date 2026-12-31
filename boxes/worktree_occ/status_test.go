@@ -197,7 +197,9 @@ func TestOCCBranchProjection(t *testing.T) {
 	b.snapshot.Reviews = []worktree.BranchReviewRecord{last}
 	result, err = b.summary(repo, f.state, oid, nil, nil)
 	stateMust(t, err)
-	if !reflect.DeepEqual(result["latest_review"], last) {
+	want, err := RecordMap(last)
+	stateMust(t, err)
+	if !reflect.DeepEqual(result["latest_review"], want) {
 		t.Fatal(result)
 	}
 }

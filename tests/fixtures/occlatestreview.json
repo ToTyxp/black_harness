@@ -1,0 +1,25 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "latest_review": {
+        "round": 1,
+        "contract_version": 1,
+        "reviewed_sha": "$HEAD",
+        "main_base_sha": "$BASE",
+        "diff_stat": "1 file changed, 1 insertion(+)",
+        "out_path": "$REPORT",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": false,
+        "plan_sha256": null,
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": null,
+        "review_mode": null,
+        "merged_child_count": 0
+      }
+    }
+  ]
+}

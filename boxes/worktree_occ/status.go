@@ -236,10 +236,11 @@ func (active activeBranch) summary(repo string, state *State, main string, lease
 		"head_sha": active.head, "main_base_sha": statusSHA(main), "configured": contract.Configured(),
 		"base_ref": contract.BaseRef, "base_sha": statusSHA(base), "latest_review": nil,
 	}
-	limits, err := RecordMap(contract)
+	wire, err := RecordMap(b)
 	if err != nil {
 		return nil, err
 	}
+	limits := rowMap(wire["contract"])
 	for _, key := range []string{"frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts", "plan", "goal", "gate", "protect"} {
 		result[key] = limits[key]
 	}
@@ -250,8 +251,8 @@ func (active activeBranch) summary(repo string, state *State, main string, lease
 		}
 		result["delegation_id"], result["delegation_state"] = lease.DelegationID, string(lease.State)
 	}
-	if len(b.Reviews) > 0 {
-		result["latest_review"] = b.Reviews[len(b.Reviews)-1]
+	if reviews, _ := wire["reviews"].([]any); len(reviews) > 0 {
+		result["latest_review"] = reviews[len(reviews)-1]
 	}
 	result["review_status"], err = ReviewStatus(repo, b, active.head, base)
 	return result, err

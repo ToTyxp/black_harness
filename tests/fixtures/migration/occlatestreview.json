@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_status.py"],
+  "fixture": "tests/fixtures/occlatestreview.json",
+  "contract": "TestOCCLatestReviewContract",
+  "integration": "tests/integration/occlatestreview_test.go"
+}
