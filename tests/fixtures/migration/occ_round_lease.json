@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_rounds.py"
+  ],
+  "fixture": "tests/fixtures/occ_round_lease.json",
+  "contract": "TestOCCRoundLeaseContract",
+  "integration": "tests/integration/occ_round_lease_test.go"
+}
