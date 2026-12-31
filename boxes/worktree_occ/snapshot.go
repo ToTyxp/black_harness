@@ -125,7 +125,40 @@ func removeDelegationFields(row map[string]any) {
 	}
 }
 
-func instanceHistory(previous map[string]any, b worktree.BranchInstanceSnapshot, opts SaveSnapshotOptions) (map[string]any, error) {
+// InstanceHistory reads timing facts for the selected instance only.
+func InstanceHistory(state *State, b worktree.BranchInstanceSnapshot) (map[string]any, error) {
+	return instanceHistory(state, b, SaveSnapshotOptions{})
+}
+
+// ReviewInterval keeps deterministic gate time separate from model latency.
+func ReviewInterval(values map[string]any) (map[string]any, error) {
+	for _, key := range []string{"started_at", "ended_at"} {
+		if _, ok := values[key]; !ok {
+			return nil, vocab.NewError("state", "BAD_BRANCH_SNAPSHOT", key)
+		}
+	}
+	return reviewTiming(values), nil
+}
+
+func reviewTiming(values map[string]any) map[string]any {
+	interval := map[string]any{"started_at": values["started_at"], "ended_at": values["ended_at"]}
+	for _, key := range []string{"preflight_gate_ms", "review_llm_ms"} {
+		if ms, ok := values[key].(int); ok && ms >= 0 {
+			interval[key] = ms
+		}
+	}
+	return interval
+}
+
+func instanceHistory(state *State, b worktree.BranchInstanceSnapshot, opts SaveSnapshotOptions) (map[string]any, error) {
+	path, err := InstancePath(state, string(b.TargetRef), false)
+	if err != nil {
+		return nil, err
+	}
+	previous, err := ReadJSON(path)
+	if err != nil {
+		return nil, err
+	}
 	if opts.Replaces != "" && (previous["instance_id"] != opts.Replaces || previous["target_ref"] != string(b.TargetRef)) {
 		return nil, vocab.NewError("child", "BRANCH_INSTANCE_MISMATCH", string(b.TargetRef))
 	}
@@ -145,7 +178,7 @@ func instanceHistory(previous map[string]any, b worktree.BranchInstanceSnapshot,
 		}
 		interval := map[string]any{"started_at": opts.ReviewStartedAt, "ended_at": UTCNow()}
 		for key, n := range map[string]*int{"preflight_gate_ms": opts.PreflightGateMS, "review_llm_ms": opts.ReviewLLMMS} {
-			if n != nil && *n >= 0 {
+			if n != nil {
 				interval[key] = *n
 			}
 		}
@@ -153,7 +186,7 @@ func instanceHistory(previous map[string]any, b worktree.BranchInstanceSnapshot,
 		if reviews == nil {
 			reviews = map[string]any{}
 		}
-		reviews[b.Reviews[len(b.Reviews)-1].OutPath] = interval
+		reviews[b.Reviews[len(b.Reviews)-1].OutPath] = reviewTiming(interval)
 		times["review_times"] = reviews
 	}
 	if opts.EndedAt != "" {
@@ -164,15 +197,7 @@ func instanceHistory(previous map[string]any, b worktree.BranchInstanceSnapshot,
 
 func SaveBranchSnapshot(state *State, b worktree.BranchInstanceSnapshot, opts SaveSnapshotOptions) error {
 	target := string(b.TargetRef)
-	path, err := InstancePath(state, target, false)
-	if err != nil {
-		return err
-	}
-	previous, err := ReadJSON(path)
-	if err != nil {
-		return err
-	}
-	gate, err := instanceHistory(previous, b, opts)
+	gate, err := instanceHistory(state, b, opts)
 	if err != nil {
 		return err
 	}
@@ -197,7 +222,7 @@ func SaveBranchSnapshot(state *State, b worktree.BranchInstanceSnapshot, opts Sa
 	gate["instance_id"] = b.InstanceID
 	gate["child_wt"] = ChildPath(state, target)
 	row["gate_evidence"] = gate
-	path, err = InstancePath(state, target, true)
+	path, err := InstancePath(state, target, true)
 	if err != nil {
 		return err
 	}
