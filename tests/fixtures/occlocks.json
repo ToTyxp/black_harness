@@ -1,0 +1,29 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "run": "a__b",
+      "slice": "c",
+      "runPath": "locks/runs/63/a__b.lock",
+      "slicePath": "locks/slices/a92700ced282f8ea/a__b__c.lock",
+      "busy": "SLICE_LOCK_BUSY",
+      "reverse": "LOCK_ORDER_VIOLATION"
+    },
+    {
+      "run": "a",
+      "slice": "b__c",
+      "runPath": "locks/runs/ca/a.lock",
+      "slicePath": "locks/slices/01b8a75bced83004/a__b__c.lock",
+      "busy": "SLICE_LOCK_BUSY",
+      "reverse": "LOCK_ORDER_VIOLATION"
+    },
+    {
+      "run": "batch",
+      "slice": "one",
+      "runPath": "locks/runs/4b/batch.lock",
+      "slicePath": "locks/slices/0d3ee6769a2809d4/batch__one.lock",
+      "busy": "SLICE_LOCK_BUSY",
+      "reverse": "LOCK_ORDER_VIOLATION"
+    }
+  ]
+}

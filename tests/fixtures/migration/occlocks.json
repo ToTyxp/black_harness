@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_state.py"
+  ],
+  "fixture": "tests/fixtures/occlocks.json",
+  "contract": "TestOCCLocksContract",
+  "integration": "tests/integration/occlocks_test.go"
+}
