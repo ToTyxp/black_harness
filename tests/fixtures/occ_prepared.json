@@ -1,0 +1,35 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "prepared_ref, prepared_oid, publication_protection",
+  "reference": "refs/bbx/v10/prepared/run1",
+  "cases": [
+    {
+      "last": null,
+      "partial": null,
+      "prepared": null,
+      "expected": ""
+    },
+    {
+      "last": null,
+      "partial": "partial",
+      "prepared": null,
+      "expected": "partial"
+    },
+    {
+      "last": "done",
+      "partial": "partial",
+      "prepared": null,
+      "expected": "done"
+    },
+    {
+      "last": "done",
+      "partial": null,
+      "prepared": "draft",
+      "expected": "draft"
+    }
+  ],
+  "protect": [
+    "docs/**"
+  ],
+  "drift": "BRANCH_CONTRACT_CHANGED"
+}
