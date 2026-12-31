@@ -1,0 +1,37 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "worker_state": "completed",
+      "pins": true,
+      "export": true
+    },
+    {
+      "worker_state": "completed",
+      "pins": false,
+      "export": true
+    },
+    {
+      "worker_state": "blocked",
+      "pins": true,
+      "export": false
+    },
+    {
+      "worker_state": "blocked",
+      "pins": false,
+      "export": true
+    },
+    {
+      "worker_state": "failed",
+      "pins": true,
+      "export": false
+    },
+    {
+      "worker_state": "failed",
+      "pins": false,
+      "export": false
+    }
+  ],
+  "interrupted": true,
+  "claimed": true
+}
