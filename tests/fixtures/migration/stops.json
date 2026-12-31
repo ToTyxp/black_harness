@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/stops",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/_stops.py"],
+  "fixture":"tests/fixtures/stops.json",
+  "contract":"TestStopContract",
+  "integration":"tests/integration/stops_test.go"
+}

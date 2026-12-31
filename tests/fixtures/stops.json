@@ -1,0 +1,18 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "id": {"request_id":"req","attempt_id":"attempt","lease_id":"lease","generation":1},
+      "file": "bfbd994a6f9c00dc1b2e1dca65169582407e767db49f944ab24e541a4e2f4b5b.json",
+      "binding": {"pool_instance_id":"pool","thread_id":"thread","turn_id":"turn","lease_id":"lease","generation":1},
+      "before": "binding_unknown",
+      "proof": {"confirmed":true,"reason":"stopped","pool_instance_id":"pool","thread_id":"thread","turn_id":"turn","unstarted":null}
+    },
+    {
+      "id": {"request_id":"req","attempt_id":"attempt:2","lease_id":"lease","generation":1},
+      "file": "5cd35973e0191f82702df062d8198bf879674357a0058d46695e5e3d4f512a1a.json",
+      "binding": {"pool_instance_id":"pool","thread_id":null,"turn_id":null,"lease_id":"lease","generation":1},
+      "proof": {"confirmed":true,"reason":"not_started","pool_instance_id":"pool","thread_id":null,"turn_id":null,"unstarted":{"request_id":"req","attempt_id":"attempt:2","lease_id":"lease","generation":1}}
+    }
+  ]
+}
