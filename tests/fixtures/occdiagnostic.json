@@ -1,0 +1,5 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle":"tests/contracts/test_occ_branch_snapshot.py:test_cow_from_delivery_worktree_carries_main_for_review_diff",
+  "cases":[{"staged":false,"code":"DIRTY_CHILD_WORKTREE"},{"staged":true,"code":"DIRTY_CHILD_WORKTREE"}]
+}
