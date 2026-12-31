@@ -11,6 +11,16 @@ import (
 	"bbx-go/vocab"
 )
 
+// jsonOptionError preserves the flag-specific validation text. The process
+// boundary reports the original strict JSON error, just like Python __cause__.
+type jsonOptionError struct {
+	diagnostic string
+	cause      error
+}
+
+func (e jsonOptionError) Error() string { return e.diagnostic }
+func (e jsonOptionError) Unwrap() error { return e.cause }
+
 func StringListOptions() []string {
 	return []string{"--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids"}
 }
@@ -65,7 +75,7 @@ func ParseStringListOption(flag string, raw any) ([]string, error) {
 		if strings.HasPrefix(strings.TrimSpace(text), "[") {
 			value, err := jsonstrict.Load([]byte(text), "cli")
 			if err != nil {
-				return nil, fmt.Errorf("%s requires a valid JSON array: %s", flag, err.(*vocab.BbxError).Code)
+				return nil, jsonOptionError{fmt.Sprintf("%s requires a valid JSON array: %s", flag, err.(*vocab.BbxError).Code), err}
 			}
 			raw = value
 		} else {
@@ -151,7 +161,7 @@ func decodeJSONOption(flag string, raw any) (any, error) {
 	text, _ := raw.(string)
 	value, err := jsonstrict.Load([]byte(text), "cli")
 	if err != nil {
-		return nil, fmt.Errorf("%s requires valid JSON (%s)", flag, err.(*vocab.BbxError).Code)
+		return nil, jsonOptionError{fmt.Sprintf("%s requires valid JSON (%s)", flag, err.(*vocab.BbxError).Code), err}
 	}
 	return value, ValidateJSONOption(flag, value)
 }

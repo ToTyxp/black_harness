@@ -1,7 +1,9 @@
 package grammar_test
 
 import (
+	"bbx-go/vocab"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"slices"
@@ -148,5 +150,22 @@ func TestDelegateRawUnknownOption(t *testing.T) {
 	err := grammar.ValidateOptions("delegate", map[string]any{"--branch": "feat/plan--dep-x", "--action": "abort", "--unexpected": "x"}, nil)
 	if err == nil || err.Error() != "delegate abort does not accept --unexpected" {
 		t.Fatal(err)
+	}
+}
+
+func TestStrictJSONCause(t *testing.T) {
+	for _, tc := range []struct{ flag, code, text string }{
+		{`--slices=[{"key":0,"key":1}]`, "DUPLICATE_KEY", "--slices requires valid JSON (DUPLICATE_KEY)"},
+		{"--allow=[bad", "INVALID_JSON", "--allow requires a valid JSON array: INVALID_JSON"},
+	} {
+		parsed, err := grammar.Parse([]string{"bbx", "submit", "/repo", "--branch=b", "--request-id=r", tc.flag})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = grammar.DecodeNamespace(parsed)
+		var cause *vocab.BbxError
+		if !errors.As(err, &cause) || cause.Code != tc.code || cause.Phase != "cli" || err.Error() != tc.text {
+			t.Fatalf("%s: %v, cause %v", tc.flag, err, cause)
+		}
 	}
 }
