@@ -1,0 +1,23 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "ok": true,
+      "exit_code": 0,
+      "command": "git status --porcelain",
+      "output_tail": "",
+      "reason": "",
+      "vacuous": false,
+      "matched_repo_paths": []
+    },
+    {
+      "ok": true,
+      "exit_code": 0,
+      "command": "git diff --exit-code HEAD HEAD",
+      "output_tail": "",
+      "reason": "",
+      "vacuous": false,
+      "matched_repo_paths": []
+    }
+  ]
+}
