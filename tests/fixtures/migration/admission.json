@@ -1,0 +1,8 @@
+{
+ "package":"boxes/codex_runner/daemon",
+ "suite":"codex-runner",
+ "source":["boxes/codex_runner/_admission.py"],
+ "fixture":"tests/fixtures/admission.json",
+ "contract":"TestAdmissionContract",
+ "integration":"tests/integration/admission_test.go"
+}

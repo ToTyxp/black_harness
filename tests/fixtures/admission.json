@@ -1,0 +1,18 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {
+   "max_active_turns":2,
+   "max_active_worker_turns":1,
+   "workers":[true,true,false,false],
+   "grants":[[true,false,true,false],[true,true,true,false],[true,true,true,true]],
+   "release":[0,2],
+   "active_worker_turns":1,
+   "active_read_turns":1,
+   "queued_worker_turns":1,
+   "queued_read_turns":1
+  }
+ ],
+ "wait_ms":[2333.333,0],
+ "deadline_expired":[true,false]
+}
