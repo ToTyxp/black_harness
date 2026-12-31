@@ -1,0 +1,858 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "{\"toolCall\": {\"name\": \"mcp_bbx_bbx_status\", \"args\": {\"toolSummary\": 123}}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: toolSummary requires a string"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: toolSummary requires a string",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_consult\"}, \"workspace\": \"/demo\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx_consult",
+        "args": {
+          "repo": "/demo"
+        },
+        "cwd": "/demo",
+        "workspace": "/demo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_consult\"}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: workspace requires an absolute host path"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: workspace requires an absolute host path",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_consult\"}, \"workspace\": \"rel\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: workspace requires an absolute host path"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: workspace requires an absolute host path",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Empty PreToolUse stdin"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Empty PreToolUse stdin",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Missing toolCall object"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Missing toolCall object",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "[]",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: PreToolUse stdin must be a JSON object"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: PreToolUse stdin must be a JSON object",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{bad",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"a\":1,\"a\":2}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Duplicate JSON key: a"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Duplicate JSON key: a",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Missing or non-string toolCall.name"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Missing or non-string toolCall.name",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"\\u001c\"}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Missing or non-string toolCall.name"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Missing or non-string toolCall.name",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"a\", \"args\": []}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Malformed toolCall.args"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Malformed toolCall.args",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspacePaths\": 1}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'workspacePaths' must be a list of strings"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'workspacePaths' must be a list of strings",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspaces\": [1]}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'workspaces' must be a list of strings"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'workspaces' must be a list of strings",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspace\": 3}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'workspace' must be a string when provided"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'workspace' must be a string when provided",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"cwd\": []}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'cwd' must be a string when provided"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'cwd' must be a string when provided",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"lastUserInput\": true}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'lastUserInput' must be a string when provided"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'lastUserInput' must be a string when provided",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"transcriptPath\": 2}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'transcriptPath' must be a string when provided"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'transcriptPath' must be a string when provided",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"conversationId\": 2}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'conversationId' must be a string when provided"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'conversationId' must be a string when provided",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"rootConversationId\": \"parent\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'rootConversationId' requires a nonblank 'conversationId'"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'rootConversationId' requires a nonblank 'conversationId'",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"rootConversationId\": \" \"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "deny",
+        "reason": "HOOK_FAIL_CLOSED: Field 'rootConversationId' must be a nonblank string"
+      },
+      "req": null,
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "HOOK_FAIL_CLOSED",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "PreToolUse fail-closed: Field 'rootConversationId' must be a nonblank string",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"conversationId\": \"a\", \"rootConversationId\": \"a\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "read",
+        "args": {
+          "file": "demo"
+        },
+        "cwd": "",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "a",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspacePaths\": [], \"workspaces\": [\"repo\"], \"conversationId\": \"b\", \"rootConversationId\": \"a\", \"lastUserInput\": \"test\", \"transcriptPath\": \"file\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "read",
+        "args": {
+          "file": "demo"
+        },
+        "cwd": "repo",
+        "workspace": "repo",
+        "transcript_path": "file",
+        "last_user_input": "test",
+        "conversation_id": "b",
+        "subagent": true
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx-runtime_bbx_bbx_review\", \"args\": {\"branch\": \"test\"}}, \"workspace\": \"/synthetic\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx-runtime_bbx_bbx_review",
+        "args": {
+          "branch": "test"
+        },
+        "cwd": "/synthetic",
+        "workspace": "/synthetic",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_review\", \"args\": {\"branch\": \"test\"}}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx_review",
+        "args": {
+          "branch": "test"
+        },
+        "cwd": "",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_status\"}, \"cwd\": \"/synthetic\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx_status",
+        "args": {},
+        "cwd": "/synthetic",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_review\", \"args\": {\"repo\": \"repo\"}}, \"workspace\": \"/synthetic\"}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx_review",
+        "args": {
+          "repo": "repo"
+        },
+        "cwd": "/synthetic",
+        "workspace": "/synthetic",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"mcp__bbx__bbx_status\", \"args\": null}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "mcp__bbx__bbx_status",
+        "args": {},
+        "cwd": "",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \"bbx_review\", \"args\": {\"arguments\": \"bad\"}}}",
+      "guard": "allow",
+      "expected": {
+        "decision": "allow"
+      },
+      "req": {
+        "tool_name": "bbx_review",
+        "args": {
+          "arguments": "bad"
+        },
+        "cwd": "",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": null
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspace\": \"repo\"}",
+      "guard": "deny",
+      "expected": {
+        "decision": "deny",
+        "reason": "[policy] Denied by BBX Slot-2 security guard."
+      },
+      "req": {
+        "tool_name": "read",
+        "args": {
+          "file": "demo"
+        },
+        "cwd": "repo",
+        "workspace": "repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "SUBAGENT_GUARD_DENY",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "[read] [policy] Denied by BBX Slot-2 security guard.",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspace\": \"repo\"}",
+      "guard": "ask",
+      "expected": {
+        "decision": "ask",
+        "reason": "[policy] "
+      },
+      "req": {
+        "tool_name": "read",
+        "args": {
+          "file": "demo"
+        },
+        "cwd": "repo",
+        "workspace": "repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "[read] [policy] ",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    },
+    {
+      "raw": "{\"toolCall\": {\"name\": \" read \", \"args\": {\"file\": \"demo\"}}, \"workspace\": \"repo\"}",
+      "guard": "force_ask",
+      "expected": {
+        "decision": "force_ask",
+        "reason": "[policy] "
+      },
+      "req": {
+        "tool_name": "read",
+        "args": {
+          "file": "demo"
+        },
+        "cwd": "repo",
+        "workspace": "repo",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "audit": {
+        "component": "runtime_hook",
+        "action": "pre_tool_force_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "[read] [policy] ",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    }
+  ]
+}
