@@ -1,0 +1,8 @@
+{
+  "package":"boxes/security_guard",
+  "suite":"security-guard",
+  "source":["boxes/security_guard/command_policy.py","boxes/security_guard/_turn_commands.py"],
+  "fixture":"tests/fixtures/guard_preflight.json",
+  "contract":"TestGuardPreflightContract",
+  "integration":"tests/integration/guard_preflight_test.go"
+}

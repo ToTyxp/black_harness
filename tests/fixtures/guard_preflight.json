@@ -1,0 +1,67 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "command_policy.inspect_shell",
+  "cwd": "/example",
+  "cases": [
+    {
+      "command": "echo sample",
+      "worker": false,
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "env -C /blocked cat docs",
+      "worker": false,
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path"
+    },
+    {
+      "command": "env -C ../other cat docs",
+      "worker": true,
+      "denied": "Command path is outside the locked checkout.",
+      "rule": "guard:host.protected_path"
+    },
+    {
+      "command": "cat <<'END'\nbody\nEND",
+      "worker": false,
+      "denied": "",
+      "rule": ""
+    },
+    {
+      "command": "cat <<END\nbody\nEND",
+      "worker": false,
+      "denied": "Cannot verify an expanding, incomplete or executable here-document.",
+      "rule": ""
+    },
+    {
+      "command": "cat <<'END' | head\nbody\nEND",
+      "worker": false,
+      "denied": "Cannot verify an expanding, incomplete or executable here-document.",
+      "rule": ""
+    },
+    {
+      "command": "echo <<'END'\nbody\nEND",
+      "worker": false,
+      "denied": "Cannot verify an expanding, incomplete or executable here-document.",
+      "rule": ""
+    },
+    {
+      "command": "bbx consult /example",
+      "worker": false,
+      "denied": "Run BBX directly from the installed runtime as a separate command.",
+      "rule": "guard:host.bbx_role_denied"
+    },
+    {
+      "command": "git -C /blocked status",
+      "worker": false,
+      "denied": "Command touches a protected path.",
+      "rule": "guard:host.protected_path"
+    },
+    {
+      "command": "git -c name=value status",
+      "worker": true,
+      "denied": "Git global option is outside the branch policy.",
+      "rule": "guard:host.protected_path"
+    }
+  ]
+}
