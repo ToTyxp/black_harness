@@ -1,0 +1,8 @@
+{
+  "package": "assembly/confirmation",
+  "suite": "assembly-mcp-and-hooks",
+  "source": ["assembly/confirmation.py"],
+  "fixture": "tests/fixtures/confirmation.json",
+  "contract": "TestConfirmationContract",
+  "integration": "tests/integration/confirmation_test.go"
+}

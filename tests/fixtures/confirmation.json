@@ -1,0 +1,47 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "repo": "/project \"a\"",
+        "branch": "feat/a",
+        "instance_id": "instance",
+        "contract_version": 1,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "diff_stat": "2 files",
+        "cleanup": true,
+        "hotspot_advisories": []
+      },
+      "approved": true,
+      "message": "确认将 feat/a 合入 main？\n\n仓库　/project \"a\"\n基准　aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n受审提交　bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n改动　2 files\n合入后清理分支工作树"
+    },
+    {
+      "request": {
+        "repo": "/project \"a\"",
+        "branch": "feat/a",
+        "instance_id": "instance",
+        "contract_version": 1,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "diff_stat": "2 files",
+        "cleanup": false,
+        "hotspot_advisories": [
+          "src/large.go (600 lines)",
+          "docs/plan.md"
+        ]
+      },
+      "approved": true,
+      "message": "确认将 feat/a 合入 main？\n\n仓库　/project \"a\"\n基准　aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n受审提交　bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n改动　2 files\n保留分支工作树\n\n体量提示（非阻断）：\n• src/large.go (600 lines)\n• docs/plan.md"
+    }
+  ],
+  "responses": [
+    "approved",
+    "denied",
+    "timeout",
+    "unavailable",
+    "unavailable"
+  ],
+  "timeout": 95,
+  "dialog_timeout": 90
+}
