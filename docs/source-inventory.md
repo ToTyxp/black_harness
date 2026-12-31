@@ -179,7 +179,7 @@
 | `assembly/build_release.py` | `assembly/cmd/bbx-release`、`assembly/release`、`assembly/cmd/bbx-mcp` | 双快照、只读权限、排空、原子切流 |
 | `assembly/codex_hook.py` | `assembly/codexhook`、`assembly/cmd/bbx-codex-hook` | Codex 项目宿主事件、准入、交互和失败响应 |
 | `assembly/codex_project.py` | `assembly/cmd/bbx-codex-mode`、`assembly/codexproject` | 指定仓启用、状态和停用，不替用户建立信任 |
-| `assembly/confirmation.py` | `assembly/confirmation` | 明确肯定、取消、超时及不可用 |
+| `assembly/confirmation.py` | `assembly/confirmation` | 按[获批例外](migration.md)由 Go 调用系统的 `/usr/bin/osascript`。固定 AppleScript 仅展示作为单独参数传入的提示并返回用户选择，Go 处理超时和裁决 |
 | `assembly/container.py` | `assembly/container`、`assembly/lead`、`assembly/ledger` | 唯一端口装配、写锁、事件、GC 和失败归属 |
 | `assembly/egress.py` | `assembly/egress` | 输出唯一性、回执编码、超限与 stderr |
 | `assembly/runtime_hook.py` | `assembly/runtimehook`、`assembly/cmd/bbx-runtime-hook` | 运行时宿主事件、鉴权与协议输出 |

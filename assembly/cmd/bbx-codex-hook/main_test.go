@@ -78,8 +78,8 @@ func TestRuntimeBinding(t *testing.T) {
 	if err != nil || rt.Guard == nil || rt.Ledger == nil || rt.BranchBinding == nil {
 		t.Fatalf("runtime assembly %v", err)
 	}
-	if rt.Dialog != nil {
-		t.Fatal("unexpected dialog in isolated command configuration")
+	if rt.Dialog == nil {
+		t.Fatal("missing native operation confirmation")
 	}
 	rt, err = bind(nil, os.ErrPermission)
 	if err != os.ErrPermission || rt.Guard != nil {

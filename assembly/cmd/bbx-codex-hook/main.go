@@ -3,13 +3,14 @@ package main
 
 import (
 	"bbx-go/assembly/codexhook"
+	"bbx-go/assembly/confirmation"
 	"bbx-go/assembly/container"
 	"io"
 	"os"
 )
 
 func build() (codexhook.Runtime, error) {
-	return bind(container.BuildRuntime(container.RuntimeOptions{}))
+	return bind(container.BuildRuntime(container.RuntimeOptions{Dialog: confirmation.Native}))
 }
 
 func bind(rt *container.RuntimeContainer, err error) (codexhook.Runtime, error) {

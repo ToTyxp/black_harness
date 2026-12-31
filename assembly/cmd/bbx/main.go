@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"bbx-go/assembly/cli"
+	"bbx-go/assembly/confirmation"
 	"bbx-go/assembly/container"
 	"bbx-go/contracts/cli/grammar"
 )
@@ -17,8 +18,11 @@ func main() { launch(os.Args, os.Stdin, os.Stdout, os.Exit) }
 
 func runtimeFor(ctx context.Context, args grammar.Namespace) (*container.RuntimeContainer, error) {
 	opts := container.RuntimeOptions{Done: ctx.Done()}
-	if args.Command == "review" {
+	switch args.Command {
+	case "review":
 		opts.ReviewBranch = cli.Text(args, "branch")
+	case "merge-main":
+		opts.Dialog = confirmation.Native
 	}
 	return container.BuildRuntime(opts)
 }

@@ -81,6 +81,38 @@ func reviewTurnEvent(w *workflow, prior map[string]object) string {
 	return id
 }
 
+// Exercise the public CLI with a runtime that has no confirmation provider.
+// This host has no scripted answer and performs no protocol translation.
+const reviewHostSource = `package main
+
+import (
+ "context"
+ "os"
+
+ "bbx-go/assembly/cli"
+ "bbx-go/assembly/container"
+ "bbx-go/contracts/cli/grammar"
+)
+
+func build(ctx context.Context, _ grammar.Namespace) (*container.RuntimeContainer, error) {
+ return container.BuildRuntime(container.RuntimeOptions{Done: ctx.Done()})
+}
+
+func main() {
+ os.Exit(cli.Run(context.Background(), os.Args, os.Stdin, os.Stdout, build, cli.Dispatch))
+}
+`
+
+func reviewWithoutDialog(w *workflow) *workflow {
+	w.t.Helper()
+	host := *w
+	source := filepath.Join(w.root, "review-host.go")
+	workflowOK(w.t, os.WriteFile(source, []byte(reviewHostSource), 0600))
+	host.bin = filepath.Join(filepath.Dir(w.bin), "bbx-no-dialog")
+	compileBBX(w.t, host.bin, source)
+	return &host
+}
+
 func TestBBXReviewRuntime(t *testing.T) {
 	w := reviewRuntime(t)
 	const branch = "feat/review"
@@ -168,7 +200,7 @@ func TestBBXReviewRuntime(t *testing.T) {
 
 	// test_codex_confirmation.py requires positive confirmation. This isolated
 	// CLI has no dialog provider and receives no affirmative input.
-	refused := w.cli(1, "merge-main", branch, head)
+	refused := reviewWithoutDialog(w).cli(1, "merge-main", branch, head)
 	if refused["code"] != "MERGE_CONFIRMATION_REQUIRED" || refused["reason"] != "unavailable" {
 		t.Fatalf("missing confirmation did not reject merge: %+v", refused)
 	}
@@ -185,6 +217,19 @@ func TestBBXReviewRuntime(t *testing.T) {
 	if next == head || stale["head_sha"] != next || stale["latest_review"].(object)["reviewed_sha"] != head {
 		t.Fatal("stale history lost", stale)
 	}
+	// Only the stale ID goes to the real entry point. A changed tip must be
+	// rejected before any request for confirmation.
+	mismatch := w.cli(1, "merge-main", branch, head)
+	if mismatch["code"] != "CHILD_SHA_MISMATCH" {
+		t.Fatalf("stale reviewed SHA was not rejected: %+v", mismatch)
+	}
+	if w.git(w.repo, "rev-parse", "refs/heads/main") != w.base || w.git(w.repo, "status", "--porcelain") != "" || w.git(child, "rev-parse", "HEAD") != next || w.git(child, "status", "--porcelain") != "" {
+		t.Fatal("stale merge request changed Git")
+	}
+	if !reflect.DeepEqual(stale, reviewBranchState(w, branch, "HEAD_ADVANCED")) {
+		t.Fatal("stale merge request changed review state")
+	}
+	t.Logf("production CLI rejected old review %s at tip %s: %s", head, next, mismatch["code"])
 	preserved, err := os.ReadFile(archive)
 	workflowOK(t, err)
 	if !bytes.Equal(preserved, data) {

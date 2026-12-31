@@ -90,7 +90,7 @@ func TestProcessHelp(t *testing.T) {
 
 func TestPerCommandBinding(t *testing.T) {
 	isolate(t)
-	for _, name := range []string{"status", "review", "lead"} {
+	for _, name := range []string{"status", "review", "lead", "merge-main"} {
 		ctx, cancel := context.WithCancel(context.Background())
 		rt, err := runtimeFor(ctx, grammar.Namespace{Command: name, Values: map[string]any{"branch": "feat/x"}})
 		if err != nil || rt.Done != ctx.Done() {
@@ -108,6 +108,9 @@ func TestPerCommandBinding(t *testing.T) {
 		case <-rt.Done:
 		default:
 			t.Fatal("lost cancellation")
+		}
+		if (rt.Dialog != nil) != (name == "merge-main") {
+			t.Fatalf("unexpected confirmation binding for %s", name)
 		}
 		if (rt.ReviewBranch == "feat/x") != (name == "review") {
 			t.Fatal(name, rt.ReviewBranch)
