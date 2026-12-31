@@ -182,6 +182,9 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			continue
 		}
 		if colon < 0 {
+			if kind == "def" && atDepth(tokens, 0, "(") == -1 {
+				return invalid(line, "expected '('")
+			}
 			return invalid(line, "expected ':'")
 		}
 		child, err := p.enter(s, kind, tokens[:colon])
@@ -370,12 +373,15 @@ func identifier(s string) bool {
 
 func (p *analyzer) signature(line int, args []token, names map[string]bool) *SyntaxError {
 	open := atDepth(args, 0, "(")
-	if open < 1 || !identifier(args[0].text) || !validTypeParams(args[1:open]) {
-		return invalid(line, "expected function name and parameter list")
+	if len(args) == 0 || !identifier(args[0].text) {
+		return invalid(line, "invalid syntax")
+	}
+	if open < 1 || !validTypeParams(args[1:open]) {
+		return invalid(line, "expected '('")
 	}
 	close := atDepth(args, 0, ")")
 	if close+1 < len(args) && (args[close+1].text != "->" || close+2 == len(args)) {
-		return invalid(line, "expected return annotation")
+		return invalid(line, "expected ':'")
 	}
 	return p.parameters(args[open+1:close], names)
 }
@@ -409,25 +415,40 @@ func parameterEnd(args []token) int {
 
 func (p *analyzer) parameters(args []token, seen map[string]bool) *SyntaxError {
 	var slash, star, kwargs, defaulted bool
+	var positionalOnlyDefault bool
 	for len(args) > 0 {
 		end := parameterEnd(args)
 		line := args[0].line
-		if end == 0 || kwargs {
-			return invalid(line, "invalid parameter list")
+		if end == 0 {
+			return invalid(line, "invalid syntax")
+		}
+		if kwargs {
+			return invalid(line, "arguments cannot follow var-keyword argument")
 		}
 		part := args[:end]
 		args = args[min(end+1, len(args)):]
 		marker := part[0].text
 		switch marker {
 		case "/":
-			if len(seen) == 0 || slash || star || len(part) != 1 {
-				return invalid(line, "invalid positional-only separator")
+			switch {
+			case len(seen) == 0:
+				return invalid(line, "at least one argument must precede /")
+			case slash:
+				return invalid(line, "/ may appear only once")
+			case star:
+				return invalid(line, "/ must be ahead of *")
+			case len(part) != 1:
+				return invalid(line, "invalid syntax")
 			}
 			slash = true
+			positionalOnlyDefault, defaulted = defaulted, false
 			continue
 		case "*":
-			if star || len(part) == 1 && (len(args) == 0 || !identifier(args[0].text)) {
-				return invalid(line, "invalid keyword-only separator")
+			if star {
+				return invalid(line, "* argument may appear only once")
+			}
+			if len(part) == 1 && (len(args) == 0 || !identifier(args[0].text)) {
+				return invalid(line, "named arguments must follow bare *")
 			}
 			star = true
 			if len(part) == 1 {
@@ -436,24 +457,42 @@ func (p *analyzer) parameters(args []token, seen map[string]bool) *SyntaxError {
 			part = part[1:]
 		case "**":
 			if len(part) == 1 {
-				return invalid(line, "expected keyword parameter name")
+				return invalid(line, "invalid syntax")
 			}
 			kwargs = true
 			part = part[1:]
 		}
+		if !identifier(part[0].text) {
+			return invalid(line, "invalid syntax")
+		}
+		equal := atDepth(part, 1, "=")
+		if len(part) > 1 && equal != 1 && (part[1].text != ":" || len(part) == 2 || equal == 2) {
+			return invalid(line, "invalid syntax")
+		}
+		if equal == len(part)-1 {
+			return invalid(part[equal].line, "expected default value expression")
+		}
+		if equal >= 0 {
+			switch marker {
+			case "*":
+				return invalid(line, "var-positional argument cannot have default value")
+			case "**":
+				return invalid(line, "var-keyword argument cannot have default value")
+			}
+			defaulted = true
+		} else if !star && !kwargs && (defaulted || positionalOnlyDefault) {
+			// Once both sides of / contain defaults, another required
+			// parameter cannot match either positional parameter group.
+			if positionalOnlyDefault && defaulted {
+				return invalid(line, "invalid syntax")
+			}
+			return invalid(line, "parameter without a default follows parameter with a default")
+		}
 		name := part[0].name
-		if !identifier(part[0].text) || p.compile && seen[name] {
-			return invalid(line, "invalid or duplicate argument '"+name+"' in function definition")
+		if p.compile && seen[name] {
+			return invalid(line, "duplicate argument '"+name+"' in function definition")
 		}
 		seen[name] = true
-		equal := atDepth(part, 1, "=")
-		if len(part) > 1 && (part[1].text != ":" && equal != 1 || len(part) == 2 || equal == 2 || equal == len(part)-1) {
-			return invalid(line, "invalid parameter annotation or default")
-		}
-		if (marker == "*" || marker == "**") && equal >= 0 || !star && !kwargs && defaulted && equal < 0 {
-			return invalid(line, "misplaced parameter default")
-		}
-		defaulted = equal >= 0
 	}
 	return nil
 }
