@@ -12,6 +12,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from assembly.bbx_cli import main as bbx_main
+from contracts.cli.cli_contract import encode_cli_receipt
 from contracts.ports.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import commit, git, ledger_rows
@@ -129,9 +130,16 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
 
     def parallel_cli(self, command: str, arguments: list[tuple[str, ...]]) -> list[dict]:
         # The CLI normally writes to shared stdout. Capture its receipts independently of output order.
-        with patch("assembly.bbx_cli._emit") as emit, ThreadPoolExecutor(max_workers=2) as executor:
+        with (patch("assembly.egress.emit_cli_receipt", return_value=True) as emit,
+              ThreadPoolExecutor(max_workers=2) as executor):
             codes = list(executor.map(lambda args: bbx_main((command, *args), container=self.runtime), arguments))
-        receipts = [call.args[0] for call in emit.call_args_list]
+        self.assertEqual(emit.call_count, len(arguments))
+        receipts = []
+        for call in emit.call_args_list:
+            payload, profile = call.args
+            self.assertEqual(profile, "cli")
+            self.assertEqual(call.kwargs, {"command": command, "exit_code": 0})
+            receipts.append(json.loads(encode_cli_receipt(payload, profile, command=command)))
         self.assertEqual(codes, [0, 0], receipts)
         return receipts
 
@@ -238,10 +246,14 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(checkouts["left"].exists())
         self.assertEqual(git(trunk_wt, "rev-parse", "HEAD").stdout.strip(), left_head)
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), main_sha)
+        merge_frame = encode_cli_receipt(left_merge, "mcp", command="merge-branch").decode()
+        projected = json.loads(merge_frame)
+        self.assertEqual(projected["merged_child"]["verified_sha"], left_head)
+        self.assertNotIn("changed_files", projected["merged_child"])
         before_post = ledger_rows(self.log_dir)
         self.assertEqual(self._local_hook(self.runtime, "PostToolUse", json.dumps({
             "conversationId": "plan-tree", "cwd": str(repo), "toolCall": child_merge_call,
-            "toolResult": {"isError": False, "content": [{"type": "text", "text": json.dumps(left_merge)}]},
+            "toolResult": {"isError": False, "content": [{"type": "text", "text": merge_frame}]},
         })), (0, ""))
         self.assertEqual(ledger_rows(self.log_dir), before_post)
 
@@ -469,6 +481,10 @@ class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual(receipt["repo_head_sha"], expected)
                 self.assertEqual(receipt["out"], str(out))
                 self.assertEqual(receipt["raw_text"], turn.raw_text)
+                projected = json.loads(encode_cli_receipt(receipt, "mcp", command="exec"))
+                self.assertEqual((projected["repo_head_sha"], projected["out"]), (expected, str(out)))
+                self.assertNotIn("raw_text", projected)
+                self.assertNotIn("summary", projected)
                 self.assertTrue(out.is_file())
                 self.assertEqual(out.read_text(encoding="utf-8"), turn.raw_text)
                 self.assertEqual(list(out.parent.iterdir()), [out])
