@@ -1,0 +1,111 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "run_id": "run",
+    "target_ref": "refs/heads/topic",
+    "slices": {
+      "one": {
+        "lease": {
+          "lease_id": "one",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/one"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": "pool"
+        }
+      },
+      "two": {
+        "lease": {
+          "lease_id": "two",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "two",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/two"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        }
+      },
+      "three": {
+        "lease": {
+          "lease_id": "three",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "three",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/three"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": "other"
+        }
+      },
+      "four": {
+        "lease": {
+          "lease_id": "four",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "four",
+          "generation": 1,
+          "state": "SUBMITTED",
+          "write_scope": [
+            "src/four"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": "pool"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "slice": "four",
+      "pool": "pool",
+      "state": "SUBMITTED",
+      "detail": ""
+    },
+    {
+      "slice": "one",
+      "pool": "pool",
+      "state": "UNKNOWN",
+      "detail": "POOL_EXITED"
+    },
+    {
+      "slice": "three",
+      "pool": "other",
+      "state": "ACTIVE",
+      "detail": ""
+    },
+    {
+      "slice": "two",
+      "pool": "pool",
+      "state": "UNKNOWN",
+      "detail": "POOL_EXITED"
+    }
+  ]
+}
