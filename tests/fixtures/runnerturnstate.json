@@ -1,0 +1,59 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "role": "exec",
+        "sandbox": "readonly",
+        "cwd": "/repo",
+        "repo": "/repo",
+        "sandbox_policy": {
+          "profile_name": "test",
+          "policy_id": "id",
+          "role": "exec",
+          "sandbox": "readonly",
+          "cwd": "/repo",
+          "repo": "/repo",
+          "turn_tmp": null,
+          "filesystem": {},
+          "writable_roots": [],
+          "denied_roots": [],
+          "network_access": false,
+          "env_set": {},
+          "git_dir_access": "read",
+          "allow_git_write": false,
+          "allow_jj": false
+        },
+        "session_id": "s",
+        "prompt": "task",
+        "lease_id": "lease",
+        "generation": 1
+      },
+      "binding": {
+        "pool_instance_id": "pool",
+        "thread_id": "s",
+        "turn_id": null,
+        "lease_id": "lease",
+        "generation": 1
+      },
+      "public": {
+        "role": "exec",
+        "is_worker": false,
+        "repo": "/repo",
+        "repo_name": "repo",
+        "branch": null,
+        "slice_id": null,
+        "lease_id": "lease",
+        "generation": 1,
+        "sandbox": "readonly",
+        "session_id": "s",
+        "turn_id": null,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "effort": null,
+        "subagent_spawns": 0,
+        "tok_per_sec": null
+      }
+    }
+  ]
+}
