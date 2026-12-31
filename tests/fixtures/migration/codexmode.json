@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cmd/bbx-codex-mode",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/codex_project.py"
+  ],
+  "fixture": "tests/fixtures/codexmode.json",
+  "contract": "TestCodexModeCommand",
+  "integration": "tests/integration/codexmode_test.go"
+}

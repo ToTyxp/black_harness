@@ -1,0 +1,75 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "script_git_blob": "62715caba4eb55e553802ef6801c90c5f32d100e",
+  "script_sha256": "1cbf517b6e4e4631123731efb00e61fd80312d18e5ccdc0d02defd97719d6663",
+  "cases": [
+    {
+      "args": [],
+      "code": 2,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"the following arguments are required: action, repo\"}\n"
+    },
+    {
+      "args": [
+        "status"
+      ],
+      "code": 2,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"the following arguments are required: repo\"}\n"
+    },
+    {
+      "args": [
+        "nope",
+        "$ROOT/repo"
+      ],
+      "code": 2,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"argument action: invalid choice: 'nope' (choose from 'enable', 'disable', 'status')\"}\n"
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "code": 2,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"the following arguments are required: action, repo\"}\n"
+    },
+    {
+      "args": [
+        "status",
+        "$ROOT/repo",
+        "extra"
+      ],
+      "code": 2,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"unrecognized arguments: extra\"}\n"
+    },
+    {
+      "args": [
+        "status",
+        "$ROOT/repo"
+      ],
+      "code": 0,
+      "out": "{\"ok\": true, \"repo\": \"$ROOT/repo\", \"enabled\": false, \"changed\": false, \"release_ready\": false, \"trust\": null}\n",
+      "err": ""
+    },
+    {
+      "args": [
+        "enable",
+        "$ROOT/repo"
+      ],
+      "code": 1,
+      "out": "",
+      "err": "{\"ok\": false, \"error\": \"Missing read-only Codex release assets in $ROOT/.gemini-codex-runs/releases/current\"}\n"
+    },
+    {
+      "args": [
+        "disable",
+        "$ROOT/repo"
+      ],
+      "code": 0,
+      "out": "{\"ok\": true, \"repo\": \"$ROOT/repo\", \"enabled\": false, \"changed\": false, \"release_ready\": false, \"trust\": null}\n",
+      "err": ""
+    }
+  ]
+}
