@@ -47,7 +47,7 @@ func registeredCodec(name string) string {
 func decodeSource(raw []byte) (string, *SyntaxError) {
 	text := string(raw)
 	if strings.IndexByte(text, 0) >= 0 {
-		return "", invalid(0, "source code string cannot contain null bytes")
+		return "", &SyntaxError{Message: "source code string cannot contain null bytes", noLocation: true}
 	}
 	head := strings.TrimPrefix(text, "\uFEFF")
 	for range 2 {

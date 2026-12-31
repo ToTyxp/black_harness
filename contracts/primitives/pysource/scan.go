@@ -5,6 +5,7 @@ package pysource
 
 import (
 	"fmt"
+	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -12,13 +13,17 @@ import (
 )
 
 type SyntaxError struct {
-	Filename string
-	Line     int
-	Message  string
+	Filename   string
+	Line       int
+	Message    string
+	noLocation bool // A missing location is distinct from an explicit line zero.
 }
 
 func (e *SyntaxError) Error() string {
-	return fmt.Sprintf("%s:%d: %s", e.Filename, e.Line, e.Message)
+	if e.noLocation {
+		return e.Message
+	}
+	return fmt.Sprintf("%s (%s, line %d)", e.Message, path.Base(e.Filename), e.Line)
 }
 
 func invalid(line int, msg string) *SyntaxError {

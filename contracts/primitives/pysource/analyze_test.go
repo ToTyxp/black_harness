@@ -2,8 +2,9 @@ package pysource_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
-	"strings"
+	"path"
 	"testing"
 
 	"bbx-go/contracts/primitives/pysource"
@@ -38,8 +39,10 @@ func TestPythonSourceContract(t *testing.T) {
 			}
 			if err != nil {
 				e, ok := err.(*pysource.SyntaxError)
-				if !ok || e.Filename != c.Path || e.Line != c.Line || !strings.Contains(e.Error(), c.Path) {
+				if !ok || e.Filename != c.Path || e.Line != c.Line {
 					t.Errorf("want %s:%d, got %v", c.Path, c.Line, err)
+				} else if want := fmt.Sprintf("%s (%s, line %d)", e.Message, path.Base(c.Path), c.Line); e.Error() != want {
+					t.Errorf("want %q, got %q", want, e.Error())
 				}
 			}
 			cc, fn := pysource.PeakFunctionCC(c.Source)
@@ -58,6 +61,32 @@ func TestPythonSourceContract(t *testing.T) {
 				t.Fatalf("want line %d, got %v", c.Line, err)
 			}
 		})
+	}
+}
+
+func TestPythonSyntaxErrorDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		line         int
+		display      string
+	}{
+		{"file.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (file.py, line 2)"},
+		{"src/lib/file.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (file.py, line 2)"},
+		{"src/a\\b.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (a\\b.py, line 2)"},
+		{"库/子目录/程序.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (程序.py, line 2)"},
+		{"src/diag.py", "\n\n\n(", 4, "'(' was never closed (diag.py, line 4)"},
+		{"src/diag.py", "# coding: invalid\nx=\x00", 0, "source code string cannot contain null bytes"},
+	} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{tc.name: []byte(tc.source)})
+		e, ok := err.(*pysource.SyntaxError)
+		if !ok || e.Filename != tc.name || e.Line != tc.line || e.Error() != tc.display {
+			t.Errorf("%q: got %#v (%v), want %q", tc.name, err, err, tc.display)
+		}
+	}
+	// Codec failures have an explicit line zero, distinct from a missing location.
+	e := &pysource.SyntaxError{Filename: "src/diag.py", Line: 0, Message: "unknown encoding: invalid"}
+	if got := e.Error(); got != "unknown encoding: invalid (diag.py, line 0)" {
+		t.Errorf("line zero: %q", got)
 	}
 }
 
