@@ -51,6 +51,7 @@ func deliveryCases(t *testing.T, id string) []deliveryCase {
 type deliveryLog struct {
 	ledger.FactLedgerPort
 	id       string
+	err      error
 	recorded *ledger.FactEventInput
 	calls    int
 }
@@ -58,7 +59,7 @@ type deliveryLog struct {
 func (l *deliveryLog) AppendEvent(input ledger.FactEventInput) (vocab.EventID, error) {
 	l.calls++
 	l.recorded = &input
-	return vocab.EventID(l.id), nil
+	return vocab.EventID(l.id), l.err
 }
 
 func (tc deliveryCase) check(t *testing.T, log *deliveryLog, receipt map[string]any, code int, err error) {
@@ -127,5 +128,33 @@ func TestCLIReviewContract(t *testing.T) {
 	data, _, err := cli.HandleReview(rt, grammar.Namespace{Values: map[string]any{"repo": "/repo", "branch": "feat/demo"}})
 	if data != nil || !errors.Is(err, fail) {
 		t.Fatalf("lost review failure %v %v", data, err)
+	}
+}
+
+// Python 34b70c13, test_gate_failure_leaves_review_unrecorded, final case.
+// The verifier exited zero without testing anything. Losing the diagnostic
+// event must preserve both that fact and the review's failure status.
+func TestReviewGateFailureSurvivesLedgerError(t *testing.T) {
+	gate := map[string]any{"ok": false, "exit_code": 0, "reason": "VERIFY_VACUOUS"}
+	body := map[string]any{
+		"ok": false, "exit_code": 1, "reason": "REVIEW_GATE_FAILED",
+		"instance_id": "red", "gate_result": gate,
+	}
+	log := &deliveryLog{err: errors.New("full")}
+	port := &reviewHandlerPort{outcome: review.NewReviewOutcome(body, 1)}
+	rt := &container.RuntimeContainer{Review: port, Ledger: log}
+	args := grammar.Namespace{Command: "review", Values: map[string]any{"repo": "/repo", "branch": "feat/red-gate"}}
+	got, status, err := cli.HandleReview(rt, args)
+	if err != nil || status != 1 || !reflect.DeepEqual(got, body) {
+		t.Fatalf("lost gate failure or claimed a missing event: status=%d receipt=%v err=%v", status, got, err)
+	}
+	want := ledger.FactEventInput{
+		Component: "bbx_cli", Action: "verify_failed", ExitCode: 1,
+		IsAnomaly: true, AnomalyType: "VERIFY_CMD_FAILED",
+		Repo: "/repo", Workspace: "/repo", RawDiag: "REVIEW_GATE_FAILED",
+		Metrics: map[string]any{"gate_reason": "VERIFY_VACUOUS", "instance_id": "red"},
+	}
+	if log.calls != 1 || !reflect.DeepEqual(log.recorded, &want) {
+		t.Fatalf("expected one failed ledger append, got %d: %+v", log.calls, log.recorded)
 	}
 }
