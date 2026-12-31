@@ -15,6 +15,17 @@ type PendingMerge struct {
 	Record            map[string]any
 }
 
+// Both receipt lookup and journal recovery need the instance identity and
+// both ends of the ref transition before deciding what may be discarded.
+func hasMergeCoordinates(record map[string]any) bool {
+	for _, key := range []string{"target_ref", "instance_id", "verified_sha", "main_before", "main_after"} {
+		if value, ok := record[key].(string); !ok || value == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func historyPath(path string) string {
 	return strings.TrimSuffix(path, filepath.Ext(path)) + ".history"
 }
@@ -76,10 +87,8 @@ func IncludedPendingMerges(repo string, state *State, targets, destinations []st
 		if !slices.Contains(targets, target) && !(dest != vocab.MainRef && slices.Contains(destinations, dest)) {
 			continue
 		}
-		for _, key := range []string{"main_after", "main_before", "verified_sha", "target_ref", "instance_id"} {
-			if value, ok := record[key].(string); !ok || value == "" {
-				return nil, vocab.NewError("merge", "MERGE_RECORD_CONFLICT", path)
-			}
+		if !hasMergeCoordinates(record) {
+			return nil, mergeConflict(path)
 		}
 		tip, cached := tips[dest]
 		if !cached {

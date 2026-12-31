@@ -31,13 +31,8 @@ func readMergePair(records, key string) (mergeFiles, error) {
 		m.pending, err = ReadMerge(m.pendingPath)
 	}
 	for _, row := range []map[string]any{m.previous, m.pending} {
-		if row == nil {
-			continue
-		}
-		for _, field := range []string{"target_ref", "instance_id", "verified_sha"} {
-			if _, ok := row[field].(string); !ok {
-				return m, mergeConflict(key)
-			}
+		if row != nil && !hasMergeCoordinates(row) {
+			return m, mergeConflict(key)
 		}
 	}
 	return m, err
