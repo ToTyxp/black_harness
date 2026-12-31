@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_leases.py"
+  ],
+  "fixture": "tests/fixtures/occsubmit.json",
+  "contract": "TestOCCSubmit",
+  "integration": "tests/integration/occsubmit_test.go"
+}

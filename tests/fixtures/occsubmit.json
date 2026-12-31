@@ -1,0 +1,41 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "slice": {
+        "slice_id": "one",
+        "scope": {
+          "allowed": [
+            "src/one.txt"
+          ]
+        },
+        "intent": "Write one file",
+        "read_pins": [
+          "a"
+        ],
+        "verify_cmd": "go test ./..."
+      },
+      "model": null,
+      "effort": null,
+      "budget": null,
+      "digest": "0fd286972703e5034c7821a6cba6198ac3bfb4170816e6d313f8b184d9fde370"
+    },
+    {
+      "slice": {
+        "slice_id": "two",
+        "scope": {
+          "allowed": [
+            "src/two.txt"
+          ]
+        },
+        "intent": "Write one file",
+        "read_pins": [],
+        "verify_cmd": "go test ./..."
+      },
+      "model": "test-model",
+      "effort": "high",
+      "budget": 2,
+      "digest": "572614d2f5bb87cc7232d0bd52adf2bf40bf149602a0b5d9e642d00ca36e00bc"
+    }
+  ]
+}
