@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_budget.py"
+  ],
+  "fixture": "tests/fixtures/occ_admission.json",
+  "contract": "TestOCCAdmissionContract",
+  "integration": "tests/integration/occ_admission_test.go"
+}
