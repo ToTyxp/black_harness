@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_rounds.py"
+  ],
+  "fixture": "tests/fixtures/occ_rounds.json",
+  "contract": "TestOCCRoundsContract",
+  "integration": "tests/integration/occ_rounds_test.go"
+}

@@ -1,0 +1,4 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[{"max_attempts":-1,"code":"INVALID_MAX_ATTEMPTS","message":"Expected a positive integer"}]
+}
