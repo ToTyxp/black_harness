@@ -1,0 +1,101 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "authorization": "GO\n",
+      "receipt": {
+        "request_id": "req",
+        "run_id": "run",
+        "tickets": [
+          {
+            "lease_id": "l1",
+            "request_id": "req",
+            "branch": "feat/jobs",
+            "instance_id": "inst",
+            "run_id": "run",
+            "slice_id": "one",
+            "generation": 2,
+            "state": "ACTIVE",
+            "attempt_id": "one",
+            "binding": {
+              "request_id": "req",
+              "lease_id": "l1",
+              "generation": 2,
+              "instance_id": "inst",
+              "run_id": "run",
+              "slice_id": "one",
+              "attempt_id": "one",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "l2",
+            "request_id": "req",
+            "branch": "feat/jobs",
+            "instance_id": "inst",
+            "run_id": "run",
+            "slice_id": "two",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "two",
+            "binding": {
+              "request_id": "req",
+              "lease_id": "l2",
+              "generation": 1,
+              "instance_id": "inst",
+              "run_id": "run",
+              "slice_id": "two",
+              "attempt_id": "two",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true
+      },
+      "repo": "/repo",
+      "wire": {
+        "request_id": "req",
+        "run_id": "run",
+        "tickets": [
+          {
+            "lease_id": "l1",
+            "slice_id": "one",
+            "generation": 2,
+            "state": "ACTIVE",
+            "attempt_id": "one",
+            "binding": {
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          },
+          {
+            "lease_id": "l2",
+            "slice_id": "two",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "two",
+            "binding": {
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "ticket_defaults": {
+          "branch": "feat/jobs",
+          "instance_id": "inst"
+        }
+      }
+    }
+  ]
+}
