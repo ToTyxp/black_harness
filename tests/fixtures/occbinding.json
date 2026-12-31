@@ -1,0 +1,80 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "instance": {
+    "instance_id": "inst",
+    "target_ref": "refs/heads/feat/task",
+    "contract_version": 1,
+    "contract": {
+      "protect": [
+        "docs/**"
+      ]
+    },
+    "reviews": []
+  },
+  "run": {
+    "run_id": "binding",
+    "target_ref": "refs/heads/feat/task",
+    "instance_id": "inst",
+    "slices": {
+      "s": {
+        "ready": true,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": [
+              "docs/**"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "status": {
+    "child_wt": "task-5e36da6717ea94aa",
+    "registered": false,
+    "protect": [
+      "docs/**"
+    ],
+    "base_ref": "refs/heads/main",
+    "delegation_id": "",
+    "delegation_generation": 0,
+    "delegation_state": "",
+    "delegation_parent_ref": "",
+    "allowed_scope": [],
+    "active_delegation_scopes": [],
+    "active_worker_scopes": []
+  },
+  "cases": [
+    {
+      "branch": "task",
+      "protect": [],
+      "matches": true
+    },
+    {
+      "branch": "task",
+      "protect": [
+        "DOCS/**"
+      ],
+      "matches": false
+    },
+    {
+      "branch": "task",
+      "protect": [
+        "other"
+      ],
+      "matches": false
+    },
+    {
+      "branch": "wrong",
+      "protect": [],
+      "matches": false
+    },
+    {
+      "branch": "main",
+      "protect": [],
+      "matches": false
+    }
+  ]
+}
