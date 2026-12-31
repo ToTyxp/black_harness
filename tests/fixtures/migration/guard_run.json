@@ -1,0 +1,8 @@
+{
+  "package":"boxes/security_guard",
+  "suite":"security-guard",
+  "source":["boxes/security_guard/_bbx_policy.py"],
+  "fixture":"tests/fixtures/guard_run.json",
+  "contract":"TestGuardRunContract",
+  "integration":"tests/integration/guard_run_test.go"
+}

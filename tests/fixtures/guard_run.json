@@ -1,0 +1,108 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "lock": "[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/project protect=docs/**]",
+  "snapshot": [
+    "src/frozen"
+  ],
+  "cases": [
+    {
+      "tool": "bbx_status",
+      "args": {
+        "run_id": "run-a"
+      },
+      "matches": true,
+      "expected": "",
+      "required": []
+    },
+    {
+      "tool": "bbx_status",
+      "args": {
+        "run_id": "run-a"
+      },
+      "matches": false,
+      "expected": "BBX run is outside the bound branch or lacks its protected globs.",
+      "required": []
+    },
+    {
+      "tool": "bbx_land_batch",
+      "args": {
+        "run_id": "run-a"
+      },
+      "matches": true,
+      "expected": "",
+      "required": [
+        "docs/**"
+      ]
+    },
+    {
+      "tool": "bbx_run",
+      "args": {
+        "run_id": "run-a",
+        "slice_id": "job",
+        "continue": true
+      },
+      "matches": false,
+      "expected": "BBX run is outside the bound branch or lacks its protected globs.",
+      "required": [
+        "docs/**",
+        "src/frozen"
+      ]
+    },
+    {
+      "tool": "bbx_reverify",
+      "args": {
+        "run_id": "run-a",
+        "slice_id": "job"
+      },
+      "matches": true,
+      "expected": "",
+      "required": [
+        "docs/**",
+        "src/frozen"
+      ]
+    },
+    {
+      "tool": "bbx_reverify",
+      "args": {
+        "run_id": "children",
+        "slice_id": "job"
+      },
+      "matches": false,
+      "expected": "BBX run binding cannot be verified.",
+      "required": null
+    },
+    {
+      "tool": "bbx_update_spec",
+      "args": {
+        "run_id": "run-a",
+        "slice_id": "job",
+        "patch": {
+          "intent": "new"
+        }
+      },
+      "matches": true,
+      "expected": "",
+      "required": [
+        "docs/**",
+        "src/frozen"
+      ]
+    },
+    {
+      "tool": "bbx_update_spec",
+      "args": {
+        "run_id": "run-a",
+        "slice_id": "job",
+        "patch": {
+          "intent": "new"
+        }
+      },
+      "matches": false,
+      "expected": "BBX scope patch must retain all protected branch globs for the bound run.",
+      "required": [
+        "docs/**",
+        "src/frozen"
+      ]
+    }
+  ]
+}
