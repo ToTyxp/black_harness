@@ -1,0 +1,85 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git status",
+      "mode": "repo_readonly",
+      "reason": "Repository status requires git --no-optional-locks status."
+    },
+    {
+      "command": "git status",
+      "mode": "child_wt",
+      "reason": ""
+    },
+    {
+      "command": "git --no-optional-locks status",
+      "mode": "repo_readonly",
+      "reason": ""
+    },
+    {
+      "command": "git --no-optional-locks status",
+      "mode": "child_wt",
+      "reason": ""
+    },
+    {
+      "command": "git log",
+      "mode": "repo_readonly",
+      "reason": ""
+    },
+    {
+      "command": "git log",
+      "mode": "child_wt",
+      "reason": ""
+    },
+    {
+      "command": "git cat-file --filters file",
+      "mode": "repo_readonly",
+      "reason": "Git execution options are outside the branch policy."
+    },
+    {
+      "command": "git cat-file --filters file",
+      "mode": "child_wt",
+      "reason": "Git execution options are outside the branch policy."
+    },
+    {
+      "command": "git diff --output=foo",
+      "mode": "repo_readonly",
+      "reason": "Git execution options are outside the branch policy."
+    },
+    {
+      "command": "git diff --output=foo",
+      "mode": "child_wt",
+      "reason": "Git execution options are outside the branch policy."
+    },
+    {
+      "command": "git push",
+      "mode": "repo_readonly",
+      "reason": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git push",
+      "mode": "child_wt",
+      "reason": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git add docs/file",
+      "mode": "repo_readonly",
+      "reason": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git add docs/file",
+      "mode": "child_wt",
+      "reason": ""
+    },
+    {
+      "command": "git add keep/a",
+      "mode": "repo_readonly",
+      "reason": "Git operation is outside the branch policy."
+    },
+    {
+      "command": "git add keep/a",
+      "mode": "child_wt",
+      "reason": "Command writes to a path protected by the branch lock."
+    }
+  ]
+}
