@@ -1,0 +1,70 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "lock": "[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/project protect=docs/**]",
+  "child": "/children/topic",
+  "cases": [
+    {
+      "out": "/children/topic/out.json",
+      "action": "allow",
+      "reason": ""
+    },
+    {
+      "out": "/children/topic/docs/report",
+      "action": "deny",
+      "reason": "BBX output touches a path protected by the branch lock."
+    },
+    {
+      "out": "/children/topic/wt-temp/out",
+      "action": "deny",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    },
+    {
+      "out": "/children/other/out",
+      "action": "deny",
+      "reason": "BBX output is outside the bound branch worktree."
+    },
+    {
+      "out": "/project/report",
+      "action": "deny",
+      "reason": "BBX output is outside the bound branch worktree."
+    },
+    {
+      "out": "/outside/other",
+      "action": "deny",
+      "reason": "BBX output must target the bound branch worktree or trusted scratch space."
+    },
+    {
+      "out": "/tmp/report",
+      "action": "allow",
+      "reason": ""
+    },
+    {
+      "out": "/private/tmp/example",
+      "action": "allow",
+      "reason": ""
+    },
+    {
+      "out": "/children/topic/out.json",
+      "review": true,
+      "action": "deny",
+      "reason": "BBX review output must be outside the branch worktree."
+    },
+    {
+      "out": "/children/topic/out.json",
+      "detached": true,
+      "action": "deny",
+      "reason": "BBX output is outside the bound branch worktree."
+    },
+    {
+      "out": "/children/topic/.git/log",
+      "action": "deny",
+      "reason": "BBX output touches a protected path."
+    },
+    {
+      "out": "/other/.bbx-worktrees-name/children/other/report",
+      "action": "deny",
+      "reason": "BBX output is outside the bound branch worktree."
+    }
+  ]
+}
