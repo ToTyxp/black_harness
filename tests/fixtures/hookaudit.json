@@ -1,0 +1,136 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "branch": "test",
+      "sha": "ABABABABABABABABABABABABABABABABABABABAB",
+      "key": "merge_cli_b87410498b26d0a7afbe1d9ad394ae507ee10771687f2b231b4d20269682604d"
+    },
+    {
+      "branch": "feat/test",
+      "sha": "ABABABABABABABABABABABABABABABABABABABAB",
+      "key": "merge_cli_b87410498b26d0a7afbe1d9ad394ae507ee10771687f2b231b4d20269682604d"
+    },
+    {
+      "branch": "refs/heads/feat/test",
+      "sha": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+      "key": "merge_cli_67902b5b3b0fb91acd6bac0a33cacaa22910d6fa988d8547bb81d0d80988575e"
+    },
+    {
+      "branch": "release/one",
+      "sha": "abababababababababababababababababababab",
+      "key": null
+    },
+    {
+      "branch": "main",
+      "sha": "abababababababababababababababababababab",
+      "key": null
+    },
+    {
+      "branch": "",
+      "sha": "abababababababababababababababababababab",
+      "key": null
+    },
+    {
+      "branch": "demo",
+      "sha": "bad",
+      "key": null
+    },
+    {
+      "action": "deny",
+      "reason": "",
+      "rule": "bad_path",
+      "visible": "[bad_path] denied",
+      "event": {
+        "component": "runtime_hook",
+        "action": "pre_tool_deny",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "SUBAGENT_GUARD_DENY",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "Session",
+        "transcript_path": "trace",
+        "raw_diag": "[call] [bad_path] denied",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    },
+    {
+      "action": "ask",
+      "reason": "检查",
+      "rule": "",
+      "visible": "检查",
+      "event": {
+        "component": "runtime_hook",
+        "action": "pre_tool_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "Session",
+        "transcript_path": "trace",
+        "raw_diag": "[call] 检查",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    },
+    {
+      "action": "force_ask",
+      "reason": "confirm",
+      "rule": "gate",
+      "visible": "[gate] confirm",
+      "event": {
+        "component": "runtime_hook",
+        "action": "pre_tool_force_ask",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "repo",
+        "repo": "repo",
+        "conversation_id": "Session",
+        "transcript_path": "trace",
+        "raw_diag": "[call] [gate] confirm",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "agy"
+      }
+    },
+    {
+      "merge": {
+        "component": "runtime_hook",
+        "action": "merge_main",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "Session",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": "merge_sess_Session_abababababab",
+        "correlation_id": null,
+        "provider": null
+      }
+    }
+  ]
+}
