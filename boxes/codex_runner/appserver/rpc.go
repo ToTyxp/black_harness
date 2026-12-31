@@ -36,6 +36,7 @@ type pending struct {
 }
 
 type AppServer struct {
+	process          *childProcess
 	config, instance string
 	mu               sync.Mutex
 	nextID           int

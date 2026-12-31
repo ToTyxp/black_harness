@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/appserver",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/app_server.py"
+  ],
+  "fixture": "tests/fixtures/runnerprocess.json",
+  "contract": "TestAppServerProcess",
+  "integration": "tests/integration/runnerprocess_test.go"
+}

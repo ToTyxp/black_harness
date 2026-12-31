@@ -1,0 +1,161 @@
+package appserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"bbx-go/boxes/codex_runner/apphold"
+)
+
+// This standalone fixed peer accepts only a handshake and a probe. It has
+// neither a model client nor any network or subprocess capability.
+const fixedPeer = `package main
+import ("encoding/json"; "os"; "fmt"; "strings"; "io")
+func main() {
+	if strings.Join(os.Args[1:]," ")!="--no-daemon app-server --stdio"{os.Exit(13)}
+	var m struct{ID int;Method string;Params map[string]any}
+	in:=json.NewDecoder(os.Stdin)
+	out:=json.NewEncoder(os.Stdout)
+	if in.Decode(&m)!=nil || m.Method!="initialize" || m.ID!=1{return}
+	if m.Params["clientInfo"].(map[string]any)["name"]!="bbx-runner" || m.Params["capabilities"].(map[string]any)["experimentalApi"]!=true{return}
+	fmt.Fprint(os.Stderr,"peer")
+	out.Encode(map[string]any{"id":1,"result":map[string]any{}})
+	if in.Decode(&m)!=nil || m.Method!="initialized"{return}
+	if in.Decode(&m)!=nil || m.Method!="probe"{return}
+	out.Encode(map[string]any{"id":m.ID,"result":map[string]any{"reply":m.ID}})
+	io.Copy(io.Discard,os.Stdin)
+}`
+
+func peerBinary(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	src, binary := filepath.Join(dir, "peer.go"), filepath.Join(dir, "bbx-fixed-peer")
+	check(t, os.WriteFile(src, []byte(fixedPeer), 0600))
+	cmd := exec.Command("go", "build", "-o", binary, src)
+	cmd.Env = []string{"GOENV=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOWORK=off", "GOPROXY=off"}
+	for _, name := range []string{"PATH", "GOCACHE", "HOME", "TMPDIR", "GOMODCACHE", "GOPATH"} {
+		cmd.Env = append(cmd.Env, name+"="+os.Getenv(name))
+	}
+	if data, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build peer: %v %s", err, data)
+	}
+	return binary
+}
+
+func TestAppServerProcess(t *testing.T) {
+	data, err := os.ReadFile("../../../tests/fixtures/runnerprocess.json")
+	check(t, err)
+	var fixture struct {
+		Cases []struct {
+			First int `json:"first_request_id"`
+			PID   *int
+		}
+	}
+	check(t, json.Unmarshal(data, &fixture))
+	config := t.TempDir()
+	check(t, os.Chmod(config, 0700))
+	a := NewAppServer(config, "instance").Replacement()
+	if a.PID() != 0 || fixture.Cases[0].PID != nil || !a.Close(t.Context()) || !a.WaitExited(t.Context()) {
+		t.Fatal("new app must be offline")
+	}
+	binary := peerBinary(t)
+	t.Cleanup(func() { a.Close(context.Background()) })
+	check(t, a.Start(t.Context(), binary, t.TempDir(), nil))
+	reply, err := a.Call(t.Context(), "probe", Message{})
+	check(t, err)
+	if a.PID() <= 0 || reply["reply"] != fixture.Cases[0].First+1 {
+		t.Fatalf("probe %+v", reply)
+	}
+	if !a.Close(t.Context()) {
+		t.Fatal("shutdown not confirmed")
+	}
+	released, err := apphold.Released(config)
+	check(t, err)
+	if !released {
+		t.Fatal("app hold not released")
+	}
+	log, err := os.ReadFile(filepath.Join(config, "app-server.stderr.log"))
+	check(t, err)
+	if string(log) != "peer" {
+		t.Fatalf("unexpected log %q", log)
+	}
+	// A publication failure must not send the initialization request.
+	blocked := filepath.Join(config, "blocked")
+	check(t, os.WriteFile(blocked, nil, 0600))
+	child, err := a.launch(binary, t.TempDir(), nil)
+	check(t, err)
+	unpublished := NewAppServer(blocked, "instance")
+	if err := unpublished.initialize(t.Context(), child); err == nil {
+		t.Fatal("missing publication")
+	}
+	<-child.exited
+	// An app-server that exits before replying is not ready.
+	b := a.Replacement()
+	defer b.Close(context.Background())
+	badPeer, err := a.launch(binary, t.TempDir(), nil)
+	check(t, err)
+	check(t, badPeer.stdin.Close())
+	if err := b.initialize(t.Context(), badPeer); err == nil {
+		t.Fatal("closed initialization succeeded")
+	}
+}
+
+func TestProcessErrors(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "file")
+	check(t, os.WriteFile(bad, nil, 0600))
+	missing := filepath.Join(dir, "missing")
+	if err := NewAppServer(bad, "instance").Start(t.Context(), missing, dir, nil); err == nil {
+		t.Fatal("invalid config")
+	}
+	a := NewAppServer(dir, "instance")
+	if err := a.Start(t.Context(), missing, dir, nil); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing executable: %v", err)
+	}
+	cmd := exec.Command(missing)
+	cmd.Stdin = strings.NewReader("unavailable")
+	if _, err := startChild(cmd); err == nil {
+		t.Fatal("duplicate stdin")
+	}
+	a = NewAppServer(bad, "instance")
+	a.process = &childProcess{}
+	if a.Close(t.Context()) {
+		t.Fatal("reported impossible shutdown")
+	}
+	a = NewAppServer(t.TempDir(), "instance")
+	a.process = &childProcess{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if a.Close(ctx) {
+		t.Fatal("premature shutdown")
+	}
+}
+
+func TestStaleStateRemovalError(t *testing.T) {
+	// Never share the previous failed launch's inherited process lock.
+	config := t.TempDir()
+	blocked := filepath.Join(config, "app-server.json")
+	occupied := filepath.Join(blocked, "occupied")
+	check(t, os.Mkdir(blocked, 0700))
+	check(t, os.WriteFile(occupied, []byte("keep"), 0600))
+	app := NewAppServer(config, "instance")
+	err := app.Start(t.Context(), filepath.Join(config, "missing"), config, nil)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "remove" || pathErr.Path != blocked || !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("expected removal of the occupied state path to fail: %v", err)
+	}
+	data, err := os.ReadFile(occupied)
+	check(t, err)
+	released, err := apphold.Released(config)
+	check(t, err)
+	if string(data) != "keep" || !released || app.PID() != 0 {
+		t.Fatal("failed removal changed state, retained the lock or launched a child")
+	}
+}
