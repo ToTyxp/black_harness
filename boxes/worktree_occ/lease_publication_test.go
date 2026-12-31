@@ -84,3 +84,20 @@ func TestOCCPublicationFailures(t *testing.T) {
 		t.Fatal("unreadable leases")
 	}
 }
+
+func TestOCCPendingRecastValue(t *testing.T) {
+	item := map[string]any{"staged_oid": "tip", "pending_rebase": nil}
+	for _, tc := range []struct {
+		value   any
+		publish bool
+	}{
+		{"in progress", false}, {"", true}, {nil, true}, {0, true}, {false, true}, {true, false},
+		{[]any{}, true}, {[]any{"reason"}, false}, {map[string]any{}, true}, {map[string]any{"state": "pending"}, false},
+	} {
+		item["pending_recast"] = tc.value
+		ok, err := Publishable(item)
+		if err != nil || ok != tc.publish {
+			t.Errorf("pending_recast=%#v got %v,%v", tc.value, ok, err)
+		}
+	}
+}
