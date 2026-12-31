@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/defaults",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/_defaults.py"
+  ],
+  "fixture": "tests/fixtures/runnerdefaults.json",
+  "contract": "TestRunnerDefaults",
+  "integration": "tests/integration/runnerdefaults_test.go"
+}
