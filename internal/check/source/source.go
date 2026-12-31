@@ -158,21 +158,29 @@ func (r rules) checkGo(name string, src []byte) error {
 		config := types.Config{Error: func(error) {}}
 		_, _ = config.Check(file.Name.Name, pos, []*ast.File{file}, &values)
 	}
+	dialog := approvedDialog(name, file, commands)
+	testFile := strings.HasSuffix(name, "_test.go")
+	// A test without a process launcher may hold inert rejection samples.
+	checkDialog := !testFile || len(commands) != 0
 	for node := range ast.Preorder(file) {
 		switch n := node.(type) {
 		case *ast.BasicLit:
-			if n.Kind == token.STRING && !strings.HasSuffix(name, "_test.go") {
+			if n.Kind == token.STRING {
 				value, _ := strconv.Unquote(n.Value)
-				if hasShebang(value) {
+				if !testFile && hasShebang(value) || checkDialog && !dialog.contains(n) && scriptEntry(value) {
 					return fmt.Errorf("line %d: embedded script", pos.Position(n.Pos()).Line)
 				}
+			}
+		case *ast.BinaryExpr:
+			if v := values.Types[n].Value; v != nil && v.Kind() == constant.String && scriptEntry(constant.StringVal(v)) {
+				return fmt.Errorf("line %d: computed script entry", pos.Position(n.Pos()).Line)
 			}
 		case *ast.CallExpr:
 			index, ok := commands[astName(n.Fun)]
 			if !ok || len(n.Args) <= index {
 				continue
 			}
-			if allowedProductCall(name, n, values) {
+			if dialog.contains(n) || allowedProductCall(name, n, values) {
 				continue
 			}
 			if err := r.checkTool(n.Args[index], values, pos); err != nil {
@@ -238,7 +246,7 @@ func astName(expr ast.Expr) string {
 func (r rules) checkTool(expr ast.Expr, values types.Info, pos *token.FileSet) error {
 	if v := values.Types[expr].Value; v != nil && v.Kind() == constant.String {
 		tool := constant.StringVal(v)
-		if !slices.Contains(r.Tools, path.Base(tool)) {
+		if !slices.Contains(r.Tools, path.Base(tool)) || dialogLauncher.MatchString(tool) {
 			return fmt.Errorf("line %d: unauthorized tool %q", pos.Position(expr.Pos()).Line, tool)
 		}
 	}
