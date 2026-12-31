@@ -8,6 +8,8 @@ func sourceAlias(name string) string {
 	switch name {
 	case "646", "ansi-x3.4-1968", "ansi-x3.4-1986", "ansi-x3-4-1968", "cp367", "csascii", "ibm367", "iso646-us", "iso-646.irv-1991", "iso-ir-6", "us", "us-ascii":
 		return "ascii"
+	case "u7", "unicode-1-1-utf-7", "utf7":
+		return "utf-7"
 	case "cp65001", "u8", "utf", "utf8", "utf8-ucs2", "utf8-ucs4":
 		return "utf-8"
 	case "8859", "cp819", "csisolatin1", "ibm819", "iso8859", "iso8859-1", "iso-8859-1", "iso-8859-1-1987", "iso-ir-100", "l1", "latin", "latin1":

@@ -45,6 +45,17 @@ func registeredCodec(name string) string {
 // Only byte-input compilation interprets source encoding declarations.
 // The advisory and outline APIs already receive decoded source text.
 func decodeSource(raw []byte) (string, *SyntaxError) {
+	text, err := decodeSourceText(raw)
+	if err != nil {
+		return "", err
+	}
+	// A NUL produced by a codec ends the tokenizer input, but only
+	// after the entire byte stream has decoded successfully.
+	text, _, _ = strings.Cut(text, "\x00")
+	return text, nil
+}
+
+func decodeSourceText(raw []byte) (string, *SyntaxError) {
 	text := string(raw)
 	head := strings.TrimPrefix(text, "\uFEFF")
 	for row := range 2 {
@@ -82,6 +93,8 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		name = registeredCodec(name)
 		var table []rune
 		switch name {
+		case "utf-7":
+			return decodeUTF7(compilerBytes(raw))
 		case "utf-8", "utf-8-sig":
 			if err := utf8AliasError(raw); err != nil {
 				return "", err
