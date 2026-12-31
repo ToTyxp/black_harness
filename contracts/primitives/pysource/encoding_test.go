@@ -25,6 +25,41 @@ func TestCodePageScalars(t *testing.T) {
 	}
 }
 
+func TestFullBytePages(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		code        byte
+		first, last rune
+	}{
+		{"ebcdic.cp.us", 0x4a, '\u0083', '¢'},
+		{"ibm1026", 0x5a, '\u0083', 'Ğ'},
+		{"cp01140", 0x9f, '\u0083', '€'},
+		{"273", 0x4a, '\u0083', 'Ä'},
+		{"424", 0x41, '\u0083', 'א'},
+		{"ebcdic_cp_be", 0x4a, '\u0083', '['},
+		{"ibm864", 0x25, '#', '٪'},
+		{"cp875", 0x80, '\u0083', '΅'},
+	} {
+		raw := append([]byte("# coding: "+tc.name+"\n"), tc.code)
+		text, err := decodeSource(raw)
+		got := []rune(text)
+		if err != nil || len(got) != len(raw) || got[0] != tc.first || got[len(got)-1] != tc.last {
+			t.Errorf("%s: got %q %v, want %U ... %U", tc.name, text, err, tc.first, tc.last)
+		}
+	}
+	// Even the 'p' in the declaration is undefined in this EBCDIC page.
+	if _, err := decodeSource([]byte("# coding: cp424\nx=1\n")); err == nil || err.Line != 0 {
+		t.Errorf("expected an unlocated decode error, got %v", err)
+	}
+	for _, nl := range []string{"\r", "\r\n", "\n"} {
+		text, err := decodeSource([]byte(nl + "# coding: 424" + nl + "x=1" + nl))
+		got := []rune(text)
+		if err != nil || len(got) < 2 || got[0] != '\u008e' || got[1] != '\u0083' {
+			t.Errorf("line break %q before EBCDIC declaration: got %q %v", nl, text, err)
+		}
+	}
+}
+
 func TestUTF16Pairs(t *testing.T) {
 	got, err := decodeWide([]byte{0xd8, 0x3d, 0xde, 0x03}, binary.BigEndian)
 	if err != nil || got != "😃" {

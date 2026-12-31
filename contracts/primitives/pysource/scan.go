@@ -158,7 +158,7 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 		return nil, invalid(line, "expected UTF-8 source without NUL")
 	}
 	source = strings.TrimPrefix(source, "\uFEFF")
-	source = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n")
+	source = sourceNewlines(source)
 	if !utf8.ValidString(source) {
 		for row := range strings.Lines(source) {
 			if !utf8.ValidString(row) {

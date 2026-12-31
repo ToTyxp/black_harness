@@ -8,6 +8,10 @@ import (
 	"unicode/utf8"
 )
 
+func sourceNewlines(source string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n")
+}
+
 // CPython normalizes these source declarations before testing for a BOM
 // conflict. Other aliases (utf8, u8, cp65001) resolve only after that check.
 func sourceCodec(raw string) string {
@@ -108,11 +112,18 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 				return "", invalid(0, "unsupported source encoding: "+match[1])
 			}
 		}
+		// A page stores the suffix that needs translation. Latin-1 has
+		// none, ASCII-compatible pages store 128 bytes, others all 256.
+		offset := 256 - len(table)
+		if offset == 0 {
+			// Normalize physical newlines before a page can remap LF.
+			raw = []byte(sourceNewlines(text))
+		}
 		var decoded strings.Builder
 		for _, b := range raw {
 			r := rune(b)
-			if b >= 128 && table != nil {
-				r = table[b-128]
+			if i := int(b) - offset; i >= 0 {
+				r = table[i]
 			}
 			if r == '\uFFFD' {
 				return "", invalid(0, "undefined byte in "+name+" source")
