@@ -1,0 +1,8 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"boxes.codex_runner.catalog.parse_model_catalog",
+  "cases":[
+    {"entries":[{"id":"m","model":" known ","isDefault":true,"defaultServiceTier":"fast","additionalSpeedTiers":["ultrafast"],"serviceTiers":[{"id":"flex"}]},{"id":"base","isDefault":true},{}],"tiers":{"known":["ultrafast","fast","flex"],"m":["ultrafast","fast","flex"],"base":[]},"default":"known"},
+    {"entries":null,"tiers":{},"default":null}
+  ]
+}

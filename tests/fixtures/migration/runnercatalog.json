@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/catalog",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/catalog.py"],
+  "fixture":"tests/fixtures/runnercatalog.json",
+  "contract":"TestRunnerCatalogContract",
+  "integration":"tests/integration/runnercatalog_test.go"
+}
