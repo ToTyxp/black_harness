@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/protocol",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/_turn_usage.py"
+  ],
+  "fixture": "tests/fixtures/codexusage.json",
+  "contract": "TestCodexUsageContract",
+  "integration": "tests/integration/codexusage_test.go"
+}

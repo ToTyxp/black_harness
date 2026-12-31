@@ -1,0 +1,424 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "event": "snapshot",
+      "params": [],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_hit_rate": null,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 0,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "update",
+      "params": [
+        "root",
+        {
+          "total": {
+            "inputTokens": 10,
+            "cachedInputTokens": 4,
+            "outputTokens": 3
+          }
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 3,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 0,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "update",
+      "params": [
+        "root",
+        {
+          "total": {
+            "inputTokens": 10,
+            "cachedInputTokens": 4,
+            "outputTokens": 3
+          },
+          "last": {
+            "inputTokens": 1
+          }
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 3,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 0,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "update",
+      "params": [
+        "child",
+        {
+          "last": {
+            "inputTokens": true,
+            "cachedInputTokens": -1,
+            "outputTokens": 7
+          }
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 0,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_denial",
+      "params": [
+        "guard:read"
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 1,
+        "policy_id": "p",
+        "last_denial_rule": "guard:read",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_denial",
+      "params": [
+        "guard:read"
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 2,
+        "policy_id": "p",
+        "last_denial_rule": "guard:read",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_denial",
+      "params": [
+        ""
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_step",
+      "params": [
+        "root",
+        {
+          "turnId": "t"
+        },
+        {
+          "id": "a",
+          "type": "userMessage"
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 0,
+        "last_tool_kind": "none",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_step",
+      "params": [
+        "root",
+        {
+          "turnId": "t"
+        },
+        {
+          "id": "a",
+          "type": "commandExecution"
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 1,
+        "last_tool_kind": "commandExecution",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_step",
+      "params": [
+        "root",
+        {},
+        {
+          "id": "a",
+          "type": "fileChange"
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 1,
+        "last_tool_kind": "commandExecution",
+        "subagent_spawns": 1,
+        "compaction_count": 0,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_step",
+      "params": [
+        "child",
+        {
+          "turn": {
+            "id": "t"
+          }
+        },
+        {
+          "id": "a",
+          "type": "contextCompaction"
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 2,
+        "last_tool_kind": "commandExecution",
+        "subagent_spawns": 1,
+        "compaction_count": 1,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    },
+    {
+      "event": "record_step",
+      "params": [
+        "root",
+        {},
+        {
+          "id": "b",
+          "type": "newKind"
+        }
+      ],
+      "expect": {
+        "queue_wait_ms": 0.0,
+        "ttft_ms": null,
+        "decode_ms": null,
+        "decode_tok_per_sec": null,
+        "input_tokens": 10,
+        "cached_input_tokens": 4,
+        "output_tokens": 10,
+        "cache_hit_rate": 0.4,
+        "step_count": 3,
+        "last_tool_kind": "other",
+        "subagent_spawns": 1,
+        "compaction_count": 1,
+        "approval_green": 0,
+        "approval_red": 3,
+        "policy_id": "p",
+        "last_denial_rule": "",
+        "denial_rules": [
+          "guard:read"
+        ],
+        "effort": "high",
+        "model": "fixed",
+        "sandbox": "readonly",
+        "requested_tier": "fast"
+      }
+    }
+  ]
+}
