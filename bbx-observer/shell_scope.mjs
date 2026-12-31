@@ -94,7 +94,7 @@ const readFlags = {
   grep: 'nivlcHhqEFwxosrR', rg: 'nivlcHqFwSs',
 };
 
-function inspectRead(name, args, seg) {
+function inspectRead(name, args, seg, hasStdin = false) {
   const search = name === 'grep' || name === 'rg';
   const count = name === 'head' || name === 'tail';
   const operands = [];
@@ -102,12 +102,13 @@ function inspectRead(name, args, seg) {
   for (let i = 0; i < args.length; i++) {
     const word = args[i], v = word.value;
     if (!word.literal || word.multiLevelGlob) return false;
-    if (!end && v === '--') { end = true; continue; }
+    if (!end && v === '--') { end = true; word.consumed = true; continue; }
     if (end || v === '-' || !v.startsWith('-')) { operands.push(word); continue; }
     if (!plain(word) || operands.length) return false;
-    if (name === 'rg' && v === '--line-number') continue;
-    if (name === 'rg' && v === '--files') { files = true; continue; }
+    if (name === 'rg' && v === '--line-number') { word.consumed = true; continue; }
+    if (name === 'rg' && v === '--files') { files = true; word.consumed = true; continue; }
     if (v.startsWith('--')) return false;
+    word.consumed = true;
     for (let j = 1; j < v.length; j++) {
       const flag = v[j];
       if (readFlags[name].includes(flag)) {
@@ -117,6 +118,7 @@ function inspectRead(name, args, seg) {
       if (!(count && 'nc'.includes(flag)) && !(search && 'CABe'.includes(flag))) return false;
       const attached = v.slice(j + 1);
       if (!attached && !plain(args[++i])) return false;
+      if (!attached) args[i].consumed = true;
       const value = attached || args[i].value;
       if (flag === 'e') pattern = true;
       else if (!(count ? /^[+-]?\d+$/ : /^\d+$/).test(value)) return false;
@@ -124,8 +126,12 @@ function inspectRead(name, args, seg) {
     }
   }
   if (files && pattern) return false;
-  if (search && !files && !pattern && !plain(operands.shift())) return false;
-  if (!operands.length && (recursive || name === 'ls')) {
+  if (search && !files && !pattern) {
+    const pat = operands.shift();
+    if (!plain(pat)) return false;
+    pat.consumed = true;
+  }
+  if (!operands.length && ((recursive && (!hasStdin || files)) || name === 'ls')) {
     (recursive ? seg.recursiveReadOps : seg.readOps).push('.');
   }
   for (const word of operands) {
@@ -201,7 +207,7 @@ function inspectGit(args, seg) {
   return true;
 }
 
-function inspectCommand(words, seg) {
+function inspectCommand(words, seg, hasStdin = false) {
   const [exec, ...args] = words;
   if (!exec || (!plain(exec) && exec.raw !== '[')) return false;
   const name = exec.value;
@@ -222,7 +228,7 @@ function inspectCommand(words, seg) {
     return true;
   }
   if (name === 'git') return inspectGit(args, seg);
-  return Object.hasOwn(readFlags, name) && inspectRead(name, args, seg);
+  return Object.hasOwn(readFlags, name) && inspectRead(name, args, seg, hasStdin);
 }
 
 const bbxEntry = /(?:^|\/)(?:bbx(?:\.py)?|bbx_cli(?:\.py)?)$/i;
@@ -239,12 +245,13 @@ function directBbx(words) {
 // Unknown syntax never grants prose. Keep independent path evidence for conflict
 // reporting, including paths embedded in scripts and --option=value arguments.
 const embeddedPath = /(?:^|[\s'"`(,=;:])((?:file:\/\/\/|~\/|\/|\.\.?\/|[\w.-]+\/)[^'"`\s(),;]*)/g;
-function collectEvidence(words, seg) {
+const nonFileUrl = /\b(?!file:\/\/)[a-z][a-z0-9+.-]*:\/\/[^\s'"`(),;]*/gi;
+function collectEvidence(words, seg, { includeFirst = false } = {}) {
   const paths = new Set(seg.readOps);
   for (const [index, word] of words.entries()) {
     const v = word.value;
     if (word.hasGlob && word.globDir) seg.globDirs.push(word.globDir);
-    if (!word.hasGlob && !v.startsWith('-') && (index || v.includes('/')) &&
+    if (!word.hasGlob && !v.startsWith('-') && (includeFirst || index || v.includes('/')) &&
         (/^(?:\/|~\/|\.\.?\/|file:\/\/)/.test(v) || /^[\w.@+-]+(?:\/[\w.@+-]+)*$/.test(v))) {
       paths.add(pathValue(word));
     }
@@ -252,16 +259,19 @@ function collectEvidence(words, seg) {
     if (attached) paths.add(attached[1] ?? attached[2]);
     const eq = v.indexOf('=');
     if (eq > 0 && /^[\w./~@+-]+$/.test(v.slice(eq + 1))) paths.add(v.slice(eq + 1));
-    for (const match of v.matchAll(embeddedPath)) paths.add(match[1]);
-    for (const match of v.matchAll(/(['"])((?:\/|~\/|\.\.?\/)[^'"\n]+)\1/g)) paths.add(match[2]);
+    const scan = v.replace(nonFileUrl, ' ');
+    for (const match of scan.matchAll(embeddedPath)) paths.add(match[1]);
+    for (const match of scan.matchAll(/(['"])((?:\/|~\/|\.\.?\/)[^'"\n]+)\1/g)) paths.add(match[2]);
   }
   seg.readOps = [...paths];
 }
 
 export function inspectShellSegments(line) {
   const commands = splitShellCommands(line), segments = [];
-  let hasBbx = false, unverified = !commands.length;
+  let hasBbx = false, unverified = !commands.length, prevPipe = false;
   for (const cmd of commands) {
+    const hasPipeIn = prevPipe;
+    prevPipe = cmd.separator === '|';
     const seg = {
       separator: cmd.separator, readOps: [], recursiveReadOps: [], globDirs: [], gitDirs: [],
       shellOps: { readOps: [], writeOps: [] },
@@ -275,6 +285,14 @@ export function inspectShellSegments(line) {
       if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) {
         valid = false;
         word.badRedirect = true;
+        if (!/^\d*<<</.test(token.redirect) && !/^\d*<<-?$/.test(token.redirect)) {
+          if (pathWord(word)) {
+            seg.shellOps[token.redirect.includes('>') ? 'writeOps' : 'readOps'].push(pathValue(word));
+            word.badRedirectHandled = true;
+          }
+        } else {
+          word.badRedirectHandled = true;
+        }
         continue;
       }
       const bucket = token.redirect === '<' ? seg.shellOps.readOps : seg.shellOps.writeOps;
@@ -283,7 +301,8 @@ export function inspectShellSegments(line) {
     }
     const direct = directBbx(words);
     const program = words[0]?.value ?? '';
-    const recognized = direct || inspectCommand(words, seg);
+    const hasStdin = hasPipeIn || seg.shellOps.readOps.length > 0;
+    const recognized = direct || inspectCommand(words, seg, hasStdin);
     if (direct || /bbx[-_]runtime/i.test(program)) hasBbx = true;
     else if (!recognized && program !== 'git') {
       const joined = words.map(w => w.value).join(' ');
@@ -292,10 +311,13 @@ export function inspectShellSegments(line) {
     if (direct && (commands.length !== 1 || cmd.separator || words.length !== all.length || !words.every(plain))) valid = false;
     if (!valid || !recognized) {
       unverified = true;
-      const evidenceWords = recognized
-        ? all.filter(word => word.badRedirect)
-        : all.filter(word => !word.consumed);
-      if (evidenceWords.length) collectEvidence(evidenceWords, seg);
+      for (const word of all) {
+        if (word.badRedirect && !word.badRedirectHandled) collectEvidence([word], seg, { includeFirst: true });
+      }
+      if (!recognized) {
+        const evidenceWords = all.filter(word => !word.consumed && !word.badRedirect);
+        if (evidenceWords.length) collectEvidence(evidenceWords, seg);
+      }
     }
     // Literal BBX argv is validated by cliTool against its own command contract.
     if (!direct || !valid) segments.push(seg);
