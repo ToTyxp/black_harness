@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "cancelled": {
+        "ok": false,
+        "exit_code": 130,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "",
+        "phase": "turn",
+        "reason": "turn_cancelled",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    }
+  ]
+}
