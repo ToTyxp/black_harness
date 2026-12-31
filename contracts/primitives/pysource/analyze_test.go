@@ -1,14 +1,68 @@
 package pysource_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"testing"
 
 	"bbx-go/contracts/primitives/pysource"
 )
+
+type syntaxExpectation struct {
+	Path  string
+	Valid *bool
+	Line  int
+	Error string
+}
+
+// Compare the complete public diagnostic to the original exception text.
+// A raw NUL has no location. A decoder can report a filename with line zero.
+func (c syntaxExpectation) check(t *testing.T, raw []byte) {
+	t.Helper()
+	if c.Path == "" || c.Valid == nil || *c.Valid != (c.Error == "") {
+		t.Fatalf("incomplete or contradictory syntax fixture for %q", c.Path)
+	}
+	err := pysource.CheckPythonSyntaxBatch(map[string][]byte{c.Path: raw, "binary": {0xff}})
+	if *c.Valid {
+		if err != nil {
+			t.Errorf("unexpected rejection: %v", err)
+		}
+		return
+	}
+	e, ok := err.(*pysource.SyntaxError)
+	if !ok {
+		t.Fatalf("expected syntax error %q, got %v", c.Error, err)
+	}
+	filename, message := c.Path, c.Error
+	if bytes.IndexByte(raw, 0) >= 0 {
+		filename = ""
+	} else {
+		suffix := fmt.Sprintf(" (%s, line %d)", path.Base(c.Path), c.Line)
+		message, ok = strings.CutSuffix(c.Error, suffix)
+		if !ok || message == "" {
+			t.Fatalf("inconsistent frozen location for %s: %q", c.Path, c.Error)
+		}
+	}
+	if e.Filename != filename || e.Line != c.Line || e.Message != message || e.Error() != c.Error {
+		t.Errorf("got %#v (%q), want %s:%d (%q)", e, e.Error(), filename, c.Line, c.Error)
+	}
+}
+
+type syntaxPopulation struct {
+	accepted, rejected int
+}
+
+func (p *syntaxPopulation) record(c syntaxExpectation) {
+	if c.Error == "" {
+		p.accepted++
+	} else {
+		p.rejected++
+	}
+}
 
 func TestPythonSourceContract(t *testing.T) {
 	raw, err := os.ReadFile("../../../tests/fixtures/pysource.json")
@@ -17,34 +71,23 @@ func TestPythonSourceContract(t *testing.T) {
 	}
 	var samples struct {
 		Cases []struct {
-			Path, Source, Function string
-			Valid                  bool
-			Line, CC               int
+			syntaxExpectation
+			Source, Function string
+			CC               int
 		}
 		Encodings []struct {
-			Path  string
+			syntaxExpectation
 			Bytes []byte
-			Valid bool
-			Line  int
 		}
 	}
-	if err = json.Unmarshal(raw, &samples); err != nil || len(samples.Cases) == 0 {
-		t.Fatalf("missing cases: %v", err)
+	if err = json.Unmarshal(raw, &samples); err != nil {
+		t.Fatal(err)
 	}
+	var text, encoded syntaxPopulation
 	for _, c := range samples.Cases {
+		text.record(c.syntaxExpectation)
 		t.Run(c.Path, func(t *testing.T) {
-			err := pysource.CheckPythonSyntaxBatch(map[string][]byte{c.Path: []byte(c.Source), "binary": {0xff}})
-			if (err == nil) != c.Valid {
-				t.Errorf("valid=%t want %t, diagnostic %v", err == nil, c.Valid, err)
-			}
-			if err != nil {
-				e, ok := err.(*pysource.SyntaxError)
-				if !ok || e.Filename != c.Path || e.Line != c.Line {
-					t.Errorf("want %s:%d, got %v", c.Path, c.Line, err)
-				} else if want := fmt.Sprintf("%s (%s, line %d)", e.Message, path.Base(c.Path), c.Line); e.Error() != want {
-					t.Errorf("want %q, got %q", want, e.Error())
-				}
-			}
+			c.check(t, []byte(c.Source))
 			cc, fn := pysource.PeakFunctionCC(c.Source)
 			if cc != c.CC || fn != c.Function {
 				t.Errorf("peak %d in %q, want %d in %q", cc, fn, c.CC, c.Function)
@@ -52,15 +95,17 @@ func TestPythonSourceContract(t *testing.T) {
 		})
 	}
 	for _, c := range samples.Encodings {
+		encoded.record(c.syntaxExpectation)
 		t.Run(c.Path, func(t *testing.T) {
-			err := pysource.CheckPythonSyntaxBatch(map[string][]byte{c.Path: c.Bytes})
-			if (err == nil) != c.Valid {
-				t.Fatalf("expected valid=%t, got %v", c.Valid, err)
-			}
-			if err != nil && err.(*pysource.SyntaxError).Line != c.Line {
-				t.Fatalf("want line %d, got %v", c.Line, err)
-			}
+			c.check(t, c.Bytes)
 		})
+	}
+	// Check the independently frozen corpus even when a subtest filter is active.
+	if want := (syntaxPopulation{accepted: 366, rejected: 313}); text != want {
+		t.Errorf("text fixture entries: got %+v, want %+v", text, want)
+	}
+	if want := (syntaxPopulation{accepted: 510, rejected: 414}); encoded != want {
+		t.Errorf("encoding fixture entries: got %+v, want %+v", encoded, want)
 	}
 }
 

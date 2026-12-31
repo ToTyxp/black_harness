@@ -14,7 +14,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'(' was never closed (bad.py, line 1)"
     },
     {
       "path": "src/file2.py",
@@ -22,7 +23,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected '(' (file2.py, line 1)"
     },
     {
       "path": "src/file3.py",
@@ -30,7 +32,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected '(' (file3.py, line 1)"
     },
     {
       "path": "src/file4.py",
@@ -38,7 +41,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'(' was never closed (file4.py, line 1)"
     },
     {
       "path": "src/file5.py",
@@ -60,7 +64,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "duplicate argument 'shared' in function definition (file7.py, line 3)"
     },
     {
       "path": "src/file8.py",
@@ -103,7 +108,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (file13.py, line 1)"
     },
     {
       "path": "src/file14.py",
@@ -146,7 +152,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'return' outside function (file19.py, line 1)"
     },
     {
       "path": "src/file20.py",
@@ -189,7 +196,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected ':' (file25.py, line 1)"
     },
     {
       "path": "src/file26.py",
@@ -197,7 +205,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (file26.py, line 1)"
     },
     {
       "path": "src/file27.py",
@@ -205,7 +214,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected an indented block after 'if' statement on line 1 (file27.py, line 2)"
     },
     {
       "path": "src/file28.py",
@@ -213,7 +223,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected an indented block after function definition on line 1 (file28.py, line 1)"
     },
     {
       "path": "src/file29.py",
@@ -221,7 +232,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "closing parenthesis ']' does not match opening parenthesis '(' (file29.py, line 1)"
     },
     {
       "path": "src/file30.py",
@@ -229,7 +241,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "unterminated string literal (detected at line 1) (file30.py, line 1)"
     },
     {
       "path": "src/file31.py",
@@ -237,7 +250,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'break' outside loop (file31.py, line 1)"
     },
     {
       "path": "src/file32.py",
@@ -308,7 +322,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra0.py, line 1)"
     },
     {
       "path": "src/extra1.py",
@@ -316,7 +331,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected default value expression (extra1.py, line 1)"
     },
     {
       "path": "src/extra2.py",
@@ -324,7 +340,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra2.py, line 1)"
     },
     {
       "path": "src/extra3.py",
@@ -332,7 +349,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "parameter without a default follows parameter with a default (extra3.py, line 1)"
     },
     {
       "path": "src/extra4.py",
@@ -340,7 +358,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "named arguments must follow bare * (extra4.py, line 1)"
     },
     {
       "path": "src/extra5.py",
@@ -348,7 +367,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra5.py, line 1)"
     },
     {
       "path": "src/extra6.py",
@@ -356,7 +376,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "at least one argument must precede / (extra6.py, line 1)"
     },
     {
       "path": "src/extra7.py",
@@ -364,7 +385,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "/ may appear only once (extra7.py, line 1)"
     },
     {
       "path": "src/extra8.py",
@@ -372,7 +394,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "arguments cannot follow var-keyword argument (extra8.py, line 1)"
     },
     {
       "path": "src/extra9.py",
@@ -429,7 +452,8 @@
       "valid": false,
       "line": 5,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra18.py, line 5)"
     },
     {
       "path": "src/extra38.py",
@@ -444,7 +468,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'await' outside function (extra39.py, line 1)"
     },
     {
       "path": "src/extra40.py",
@@ -452,7 +477,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'async for' outside async function (extra40.py, line 1)"
     },
     {
       "path": "src/extra41.py",
@@ -460,7 +486,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'async with' outside async function (extra41.py, line 1)"
     },
     {
       "path": "src/extra42.py",
@@ -468,7 +495,8 @@
       "valid": false,
       "line": 1,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "'await' outside async function (extra42.py, line 1)"
     },
     {
       "path": "src/extra43.py",
@@ -497,7 +525,8 @@
       "valid": false,
       "line": 2,
       "cc": 2,
-      "function": "f"
+      "function": "f",
+      "error": "'break' outside loop (extra46.py, line 2)"
     },
     {
       "path": "src/extra47.py",
@@ -505,7 +534,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'continue' not properly in loop (extra47.py, line 3)"
     },
     {
       "path": "src/extra48.py",
@@ -513,7 +543,8 @@
       "valid": false,
       "line": 3,
       "cc": 2,
-      "function": "f"
+      "function": "f",
+      "error": "'break' outside loop (extra48.py, line 3)"
     },
     {
       "path": "src/extra49.py",
@@ -542,7 +573,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (extra13.py, line 1)"
     },
     {
       "path": "src/extra14.py",
@@ -550,7 +582,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra14.py, line 1)"
     },
     {
       "path": "src/extra15.py",
@@ -558,7 +591,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra15.py, line 1)"
     },
     {
       "path": "src/extra16.py",
@@ -587,7 +621,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra20.py, line 1)"
     },
     {
       "path": "src/extra21.py",
@@ -595,7 +630,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra21.py, line 1)"
     },
     {
       "path": "src/extra22.py",
@@ -617,7 +653,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra24.py, line 1)"
     },
     {
       "path": "src/extra25.py",
@@ -632,7 +669,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra26.py, line 1)"
     },
     {
       "path": "src/extra27.py",
@@ -640,7 +678,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra27.py, line 1)"
     },
     {
       "path": "src/extra28.py",
@@ -648,7 +687,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (extra28.py, line 1)"
     },
     {
       "path": "src/extra29.py",
@@ -663,7 +703,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra30.py, line 1)"
     },
     {
       "path": "src/extra31.py",
@@ -678,7 +719,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal here. Maybe you meant '==' instead of '='? (extra32.py, line 1)"
     },
     {
       "path": "src/extra33.py",
@@ -686,7 +728,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra33.py, line 1)"
     },
     {
       "path": "src/extra34.py",
@@ -694,7 +737,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra34.py, line 1)"
     },
     {
       "path": "src/extra35.py",
@@ -709,7 +753,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra36.py, line 1)"
     },
     {
       "path": "src/extra37.py",
@@ -717,7 +762,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra37.py, line 1)"
     },
     {
       "path": "src/extra51.py",
@@ -760,7 +806,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "leading zeros in decimal integer literals are not permitted; use an 0o prefix for octal integers (extra59.py, line 1)"
     },
     {
       "path": "src/extra60.py",
@@ -768,7 +815,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid decimal literal (extra60.py, line 1)"
     },
     {
       "path": "src/extra61.py",
@@ -776,7 +824,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (extra61.py, line 1)"
     },
     {
       "path": "src/extra53.py",
@@ -784,7 +833,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "f-string: expecting '}' (extra53.py, line 1)"
     },
     {
       "path": "src/extra54.py",
@@ -820,7 +870,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (file3.py, line 2)"
     },
     {
       "path": "src/file5.py",
@@ -828,7 +879,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "inconsistent use of tabs and spaces in indentation (file5.py, line 4)"
     },
     {
       "path": "src/file4.py",
@@ -836,7 +888,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "keyword argument repeated: x (file4.py, line 2)"
     },
     {
       "path": "src/declarations8.py",
@@ -858,7 +911,8 @@
       "valid": false,
       "line": 1,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "keyword argument repeated: x (declarations10.py, line 1)"
     },
     {
       "path": "src/declarations11.py",
@@ -866,7 +920,8 @@
       "valid": false,
       "line": 1,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "keyword argument repeated: x (declarations11.py, line 1)"
     },
     {
       "path": "src/file0.py",
@@ -874,7 +929,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "inner"
+      "function": "inner",
+      "error": "no binding for nonlocal 'missing' found (file0.py, line 2)"
     },
     {
       "path": "src/bad.py",
@@ -889,7 +945,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "name 'value' is assigned to before global declaration (file2.py, line 3)"
     },
     {
       "path": "src/file8.py",
@@ -897,7 +954,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "before"
+      "function": "before",
+      "error": "from __future__ imports must occur at the beginning of the file (file8.py, line 3)"
     },
     {
       "path": "src/declarations0.py",
@@ -905,7 +963,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "nonlocal declaration not allowed at module level (declarations0.py, line 1)"
     },
     {
       "path": "src/declarations1.py",
@@ -920,7 +979,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "name 'x' is parameter and global (declarations2.py, line 2)"
     },
     {
       "path": "src/declarations3.py",
@@ -928,7 +988,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "name 'x' is assigned to before global declaration (declarations3.py, line 4)"
     },
     {
       "path": "src/declarations4.py",
@@ -936,7 +997,8 @@
       "valid": false,
       "line": 3,
       "cc": 2,
-      "function": "f"
+      "function": "f",
+      "error": "name 'value' is assigned to before global declaration (declarations4.py, line 3)"
     },
     {
       "path": "src/declarations5.py",
@@ -979,7 +1041,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "from __future__ imports must occur at the beginning of the file (declarations14.py, line 2)"
     },
     {
       "path": "src/declarations15.py",
@@ -987,7 +1050,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "from __future__ imports must occur at the beginning of the file (declarations15.py, line 1)"
     },
     {
       "path": "src/declarations16.py",
@@ -1009,7 +1073,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "outer"
+      "function": "outer",
+      "error": "no binding for nonlocal 'absent' found (closures0.py, line 3)"
     },
     {
       "path": "closures1.py",
@@ -1031,7 +1096,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "method"
+      "function": "method",
+      "error": "no binding for nonlocal 'x' found (closures3.py, line 4)"
     },
     {
       "path": "closures4.py",
@@ -1074,7 +1140,8 @@
       "valid": false,
       "line": 5,
       "cc": 1,
-      "function": "outer"
+      "function": "outer",
+      "error": "no binding for nonlocal 'x' found (closures9.py, line 5)"
     },
     {
       "path": "closures10.py",
@@ -1088,7 +1155,8 @@
       "source": "# coding: ascii\nvalue = 'é'\n",
       "valid": false,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'ascii' codec can't decode byte 0xc3 in position 25: ordinal not in range(128) (encnames0.py, line 0)"
     },
     {
       "path": "encnames1.py",
@@ -1102,7 +1170,8 @@
       "source": "# coding: definitely-not-a-codec\npass\n",
       "valid": false,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "unknown encoding: definitely-not-a-codec (encnames2.py, line 0)"
     },
     {
       "path": "encnames3.py",
@@ -1137,7 +1206,8 @@
       "source": "#comment\n# coding=ascii\nvalue='α'\n",
       "valid": false,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'ascii' codec can't decode byte 0xce in position 31: ordinal not in range(128) (encnames7.py, line 0)"
     },
     {
       "path": "unicode0.py",
@@ -1166,7 +1236,8 @@
       "valid": false,
       "line": 1,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "duplicate argument 'K' in function definition (unicode3.py, line 1)"
     },
     {
       "path": "unicode4.py",
@@ -1174,7 +1245,8 @@
       "valid": false,
       "line": 1,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "duplicate argument 'Å' in function definition (unicode4.py, line 1)"
     },
     {
       "path": "unicode5.py",
@@ -1203,7 +1275,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid character '·' (U+00B7) (unicode8.py, line 1)"
     },
     {
       "path": "unicode9.py",
@@ -1211,7 +1284,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid character '²' (U+00B2) (unicode9.py, line 1)"
     },
     {
       "path": "matching0.py",
@@ -1219,7 +1293,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "wildcard makes remaining patterns unreachable (matching0.py, line 2)"
     },
     {
       "path": "matching1.py",
@@ -1227,7 +1302,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "name capture 'value' makes remaining patterns unreachable (matching1.py, line 3)"
     },
     {
       "path": "matching2.py",
@@ -1235,7 +1311,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (matching2.py, line 1)"
     },
     {
       "path": "matching3.py",
@@ -1243,7 +1320,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (matching3.py, line 2)"
     },
     {
       "path": "matching4.py",
@@ -1251,7 +1329,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (matching4.py, line 1)"
     },
     {
       "path": "matching5.py",
@@ -1294,7 +1373,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "no binding for nonlocal 'i' found (assignments0.py, line 4)"
     },
     {
       "path": "assignments1.py",
@@ -1309,7 +1389,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "no binding for nonlocal 'xs' found (assignments2.py, line 4)"
     },
     {
       "path": "assignments3.py",
@@ -1345,7 +1426,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "no binding for nonlocal 'name' found (assignments7.py, line 4)"
     },
     {
       "path": "assignments8.py",
@@ -1374,7 +1456,8 @@
       "valid": false,
       "line": 4,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "no binding for nonlocal 'b' found (assignments11.py, line 4)"
     },
     {
       "path": "structure0.py",
@@ -1459,7 +1542,8 @@
       "valid": false,
       "line": 3,
       "cc": 3,
-      "function": "f"
+      "function": "f",
+      "error": "default 'except:' must be last (structure11.py, line 3)"
     },
     {
       "path": "structure12.py",
@@ -1467,7 +1551,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot have both 'except' and 'except*' on the same 'try' (structure12.py, line 4)"
     },
     {
       "path": "structure13.py",
@@ -1482,7 +1567,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'except' or 'finally' block (structure14.py, line 3)"
     },
     {
       "path": "structure15.py",
@@ -1490,7 +1576,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'elif' block follows an 'else' block (structure15.py, line 4)"
     },
     {
       "path": "structure16.py",
@@ -1505,7 +1592,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (structure17.py, line 2)"
     },
     {
       "path": "structure18.py",
@@ -1513,7 +1601,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'except' or 'finally' block (structure18.py, line 3)"
     },
     {
       "path": "structure19.py",
@@ -1521,7 +1610,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected one or more exception types (structure19.py, line 3)"
     },
     {
       "path": "structure20.py",
@@ -1543,7 +1633,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'return' outside function (structure21.py, line 1)"
     },
     {
       "path": "structure22.py",
@@ -1551,7 +1642,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (structure22.py, line 1)"
     },
     {
       "path": "structure23.py",
@@ -1559,7 +1651,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (structure23.py, line 1)"
     },
     {
       "path": "structure24.py",
@@ -1630,7 +1723,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "trailing comma not allowed without surrounding parentheses (structure33.py, line 1)"
     },
     {
       "path": "review10.py",
@@ -1680,7 +1774,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review44.py, line 2)"
     },
     {
       "path": "review15.py",
@@ -1688,7 +1783,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (review15.py, line 1)"
     },
     {
       "path": "review16.py",
@@ -1724,7 +1820,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "trailing comma not allowed without surrounding parentheses (review26.py, line 1)"
     },
     {
       "path": "review27.py",
@@ -1753,7 +1850,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review30.py, line 1)"
     },
     {
       "path": "review31.py",
@@ -1789,7 +1887,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review66.py, line 1)"
     },
     {
       "path": "review0.py",
@@ -1839,7 +1938,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple exception types must be parenthesized when using 'as' (review21.py, line 3)"
     },
     {
       "path": "review22.py",
@@ -1854,7 +1954,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review23.py, line 3)"
     },
     {
       "path": "review24.py",
@@ -1862,7 +1963,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review24.py, line 3)"
     },
     {
       "path": "review48.py",
@@ -1884,7 +1986,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot use except statement with attribute (review67.py, line 3)"
     },
     {
       "path": "review18.py",
@@ -1892,7 +1995,8 @@
       "valid": false,
       "line": 3,
       "cc": 2,
-      "function": "f"
+      "function": "f",
+      "error": "'break', 'continue' and 'return' cannot appear in an except* block (review18.py, line 3)"
     },
     {
       "path": "review19.py",
@@ -1900,7 +2004,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "'break', 'continue' and 'return' cannot appear in an except* block (review19.py, line 3)"
     },
     {
       "path": "review45.py",
@@ -1922,7 +2027,8 @@
       "valid": false,
       "line": 4,
       "cc": 3,
-      "function": "f"
+      "function": "f",
+      "error": "'break', 'continue' and 'return' cannot appear in an except* block (review47.py, line 4)"
     },
     {
       "path": "review68.py",
@@ -1937,7 +2043,8 @@
       "valid": false,
       "line": 4,
       "cc": 3,
-      "function": "f"
+      "function": "f",
+      "error": "'break', 'continue' and 'return' cannot appear in an except* block (review69.py, line 4)"
     },
     {
       "path": "review3.py",
@@ -1945,7 +2052,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple assignments to name 'x' in pattern (review3.py, line 2)"
     },
     {
       "path": "review4.py",
@@ -1953,7 +2061,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "name capture 'x' makes remaining patterns unreachable (review4.py, line 2)"
     },
     {
       "path": "review5.py",
@@ -1961,7 +2070,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "alternative patterns bind different names (review5.py, line 2)"
     },
     {
       "path": "review6.py",
@@ -1969,7 +2079,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "name capture 'x' makes remaining patterns unreachable (review6.py, line 2)"
     },
     {
       "path": "review7.py",
@@ -1977,7 +2088,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred names in sequence pattern (review7.py, line 2)"
     },
     {
       "path": "review9.py",
@@ -1999,7 +2111,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "alternative patterns bind different names (review51.py, line 2)"
     },
     {
       "path": "review52.py",
@@ -2028,7 +2141,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple assignments to name 'x' in pattern (review55.py, line 2)"
     },
     {
       "path": "review56.py",
@@ -2071,7 +2185,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple assignments to name 'y' in pattern (review61.py, line 2)"
     },
     {
       "path": "review62.py",
@@ -2086,7 +2201,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "wildcard makes remaining patterns unreachable (review63.py, line 2)"
     },
     {
       "path": "review71.py",
@@ -2122,7 +2238,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot use '_' as a target (review75.py, line 2)"
     },
     {
       "path": "review76.py",
@@ -2130,7 +2247,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple assignments to name 'x' in pattern (review76.py, line 2)"
     },
     {
       "path": "review77.py",
@@ -2138,7 +2256,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review77.py, line 2)"
     },
     {
       "path": "review78.py",
@@ -2146,7 +2265,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (review78.py, line 2)"
     },
     {
       "path": "review79.py",
@@ -2154,7 +2274,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple assignments to name 'x' in pattern (review79.py, line 2)"
     },
     {
       "path": "review34.py",
@@ -2175,7 +2296,8 @@
       "source": "# coding: windows1252\na = 1\n",
       "valid": false,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "unknown encoding: windows1252 (review36.py, line 0)"
     },
     {
       "path": "review37.py",
@@ -2189,7 +2311,8 @@
       "source": "# coding: cp-1252\na = 1\n",
       "valid": false,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "unknown encoding: cp-1252 (review38.py, line 0)"
     },
     {
       "path": "review39.py",
@@ -2204,7 +2327,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "encoding problem: utf8 with BOM (review40.py, line 1)"
     },
     {
       "path": "review41.py",
@@ -2296,7 +2420,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment10.py, line 1)"
     },
     {
       "path": "tupleassignment11.py",
@@ -2304,7 +2429,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment11.py, line 1)"
     },
     {
       "path": "tupleassignment12.py",
@@ -2312,7 +2438,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment12.py, line 1)"
     },
     {
       "path": "tupleassignment13.py",
@@ -2320,7 +2447,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (tupleassignment13.py, line 1)"
     },
     {
       "path": "tupleassignment14.py",
@@ -2328,7 +2456,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to None (tupleassignment14.py, line 1)"
     },
     {
       "path": "tupleassignment15.py",
@@ -2336,7 +2465,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment15.py, line 1)"
     },
     {
       "path": "tupleassignment16.py",
@@ -2344,7 +2474,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment16.py, line 1)"
     },
     {
       "path": "tupleassignment17.py",
@@ -2352,7 +2483,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tupleassignment17.py, line 1)"
     },
     {
       "path": "tuplecheck18.py",
@@ -2360,7 +2492,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (tuplecheck18.py, line 1)"
     },
     {
       "path": "tuplecheck19.py",
@@ -2368,7 +2501,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to expression (tuplecheck19.py, line 1)"
     },
     {
       "path": "tuplecheck20.py",
@@ -2376,7 +2510,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck20.py, line 1)"
     },
     {
       "path": "tuplecheck21.py",
@@ -2384,7 +2519,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck21.py, line 1)"
     },
     {
       "path": "tuplecheck22.py",
@@ -2392,7 +2528,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (tuplecheck22.py, line 1)"
     },
     {
       "path": "tuplecheck23.py",
@@ -2435,7 +2572,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck28.py, line 1)"
     },
     {
       "path": "tuplecheck29.py",
@@ -2443,7 +2581,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck29.py, line 1)"
     },
     {
       "path": "tuplecheck31.py",
@@ -2451,7 +2590,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to None (tuplecheck31.py, line 1)"
     },
     {
       "path": "tuplecheck32.py",
@@ -2466,7 +2606,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck33.py, line 1)"
     },
     {
       "path": "tuplecheck34.py",
@@ -2488,7 +2629,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck36.py, line 1)"
     },
     {
       "path": "tuplecheck37.py",
@@ -2496,7 +2638,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck37.py, line 1)"
     },
     {
       "path": "tuplecheck38.py",
@@ -2525,7 +2668,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (tuplecheck41.py, line 2)"
     },
     {
       "path": "tuplecheck42.py",
@@ -2561,7 +2705,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to expression (tuplecheck46.py, line 1)"
     },
     {
       "path": "tuplecheck47.py",
@@ -2569,7 +2714,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (tuplecheck47.py, line 1)"
     },
     {
       "path": "tuplecheck48.py",
@@ -2577,7 +2723,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck48.py, line 1)"
     },
     {
       "path": "tuplecheck49.py",
@@ -2592,7 +2739,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck50.py, line 1)"
     },
     {
       "path": "tuplecheck51.py",
@@ -2600,7 +2748,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck51.py, line 1)"
     },
     {
       "path": "tuplecheck52.py",
@@ -2629,7 +2778,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot use starred expression here (tuplecheck55.py, line 1)"
     },
     {
       "path": "tuplecheck56.py",
@@ -2637,7 +2787,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck56.py, line 1)"
     },
     {
       "path": "tuplecheck57.py",
@@ -2645,7 +2796,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck57.py, line 1)"
     },
     {
       "path": "tuplecheck58.py",
@@ -2653,7 +2805,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (tuplecheck58.py, line 1)"
     },
     {
       "path": "tuplecheck59.py",
@@ -2661,7 +2814,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to expression (tuplecheck59.py, line 1)"
     },
     {
       "path": "tuplecheck60.py",
@@ -2676,7 +2830,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "multiple starred expressions in assignment (tuplecheck62.py, line 2)"
     },
     {
       "path": "tuplecheck63.py",
@@ -2684,7 +2839,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck63.py, line 2)"
     },
     {
       "path": "tuplecheck64.py",
@@ -2762,7 +2918,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck74.py, line 1)"
     },
     {
       "path": "tuplecheck75.py",
@@ -2777,7 +2934,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (tuplecheck76.py, line 1)"
     },
     {
       "path": "tuplecheck77.py",
@@ -2785,7 +2943,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck77.py, line 1)"
     },
     {
       "path": "tuplecheck79.py",
@@ -2800,7 +2959,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck80.py, line 1)"
     },
     {
       "path": "tuplecheck81.py",
@@ -2808,7 +2968,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (tuplecheck81.py, line 1)"
     },
     {
       "path": "tuplecheck82.py",
@@ -2830,7 +2991,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to function call (tuplecheck84.py, line 1)"
     },
     {
       "path": "tuplecheck30.py",
@@ -2838,7 +3000,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (tuplecheck30.py, line 1)"
     },
     {
       "path": "tuplecheck61.py",
@@ -2846,7 +3009,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (tuplecheck61.py, line 1)"
     },
     {
       "path": "tuplecheck78.py",
@@ -2854,7 +3018,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (tuplecheck78.py, line 1)"
     },
     {
       "path": "literalreceiver0.py",
@@ -3023,7 +3188,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (literalreceiver23.py, line 1)"
     },
     {
       "path": "literalreceiver24.py",
@@ -3031,7 +3197,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (literalreceiver24.py, line 1)"
     },
     {
       "path": "literalreceiver25.py",
@@ -3039,7 +3206,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (literalreceiver25.py, line 1)"
     },
     {
       "path": "literalreceiver26.py",
@@ -3047,7 +3215,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver26.py, line 1)"
     },
     {
       "path": "literalreceiver27.py",
@@ -3055,7 +3224,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "multiple starred expressions in assignment (literalreceiver27.py, line 1)"
     },
     {
       "path": "literalreceiver28.py",
@@ -3063,7 +3233,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (literalreceiver28.py, line 1)"
     },
     {
       "path": "literalreceiver29.py",
@@ -3071,7 +3242,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (literalreceiver29.py, line 1)"
     },
     {
       "path": "literalreceiver30.py",
@@ -3079,7 +3251,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot assign to literal (literalreceiver30.py, line 1)"
     },
     {
       "path": "literalreceiver31.py",
@@ -3150,7 +3323,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver40.py, line 1)"
     },
     {
       "path": "literalreceiver41.py",
@@ -3158,7 +3332,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver41.py, line 1)"
     },
     {
       "path": "literalreceiver42.py",
@@ -3166,7 +3341,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver42.py, line 1)"
     },
     {
       "path": "literalreceiver43.py",
@@ -3237,7 +3413,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver52.py, line 1)"
     },
     {
       "path": "literalreceiver53.py",
@@ -3245,7 +3422,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver53.py, line 1)"
     },
     {
       "path": "literalreceiver54.py",
@@ -3253,7 +3431,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver54.py, line 1)"
     },
     {
       "path": "literalreceiver55.py",
@@ -3261,7 +3440,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver55.py, line 1)"
     },
     {
       "path": "literalreceiver56.py",
@@ -3269,7 +3449,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver56.py, line 1)"
     },
     {
       "path": "literalreceiver57.py",
@@ -3277,7 +3458,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (literalreceiver57.py, line 1)"
     },
     {
       "path": "literalreceiver58.py",
@@ -3285,7 +3467,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (literalreceiver58.py, line 1)"
     },
     {
       "path": "literalreceiver59.py",
@@ -3293,7 +3476,8 @@
       "valid": false,
       "line": 1,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (literalreceiver59.py, line 1)"
     },
     {
       "path": "literalreceiver60.py",
@@ -3301,7 +3485,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax. Maybe you meant '==' or ':=' instead of '='? (literalreceiver60.py, line 2)"
     },
     {
       "path": "literalreceiver61.py",
@@ -3323,7 +3508,8 @@
       "valid": false,
       "line": 3,
       "cc": 1,
-      "function": "f"
+      "function": "f",
+      "error": "no binding for nonlocal 'b' found (literalreceiver63.py, line 3)"
     },
     {
       "path": "literalreceiver64.py",
@@ -3331,7 +3517,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "from __future__ imports must occur at the beginning of the file (literalreceiver64.py, line 2)"
     },
     {
       "path": "literalreceiver65.py",
@@ -3346,7 +3533,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression04.py, line 2)"
     },
     {
       "path": "nestedexpression05.py",
@@ -3354,7 +3542,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression05.py, line 2)"
     },
     {
       "path": "nestedexpression06.py",
@@ -3362,7 +3551,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected argument value expression (nestedexpression06.py, line 2)"
     },
     {
       "path": "nestedexpression14.py",
@@ -3370,7 +3560,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression14.py, line 2)"
     },
     {
       "path": "nestedexpression15.py",
@@ -3378,7 +3569,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression15.py, line 2)"
     },
     {
       "path": "nestedexpression16.py",
@@ -3386,7 +3578,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression16.py, line 2)"
     },
     {
       "path": "nestedexpression24.py",
@@ -3401,7 +3594,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression32.py, line 2)"
     },
     {
       "path": "nestedexpression35.py",
@@ -3416,7 +3610,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression100.py, line 3)"
     },
     {
       "path": "nestedexpression101.py",
@@ -3424,7 +3619,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression101.py, line 3)"
     },
     {
       "path": "nestedexpression102.py",
@@ -3432,7 +3628,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression102.py, line 3)"
     },
     {
       "path": "nestedexpression103.py",
@@ -3461,7 +3658,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "build"
+      "function": "build",
+      "error": "keyword argument repeated: k (nestedexpression02.py, line 2)"
     },
     {
       "path": "nestedexpression03.py",
@@ -3469,7 +3667,8 @@
       "valid": false,
       "line": 2,
       "cc": 1,
-      "function": "build"
+      "function": "build",
+      "error": "keyword argument repeated: k (nestedexpression03.py, line 2)"
     },
     {
       "path": "nestedexpression07.py",
@@ -3477,7 +3676,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "positional argument follows keyword argument (nestedexpression07.py, line 2)"
     },
     {
       "path": "nestedexpression08.py",
@@ -3492,7 +3692,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "iterable argument unpacking follows keyword argument unpacking (nestedexpression09.py, line 2)"
     },
     {
       "path": "nestedexpression10.py",
@@ -3507,7 +3708,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "positional argument follows keyword argument (nestedexpression11.py, line 2)"
     },
     {
       "path": "nestedexpression12.py",
@@ -3536,7 +3738,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "positional argument follows keyword argument (nestedexpression104.py, line 4)"
     },
     {
       "path": "nestedexpression105.py",
@@ -3544,7 +3747,8 @@
       "valid": false,
       "line": 5,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "positional argument follows keyword argument (nestedexpression105.py, line 5)"
     },
     {
       "path": "nestedexpression106.py",
@@ -3552,7 +3756,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "positional argument follows keyword argument unpacking (nestedexpression106.py, line 4)"
     },
     {
       "path": "nestedexpression107.py",
@@ -3560,7 +3765,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "iterable argument unpacking follows keyword argument unpacking (nestedexpression107.py, line 2)"
     },
     {
       "path": "nestedexpression108.py",
@@ -3568,7 +3774,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "iterable argument unpacking follows keyword argument unpacking (nestedexpression108.py, line 3)"
     },
     {
       "path": "nestedexpression109.py",
@@ -3576,7 +3783,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "iterable argument unpacking follows keyword argument unpacking (nestedexpression109.py, line 3)"
     },
     {
       "path": "nestedexpression110.py",
@@ -3584,7 +3792,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "iterable argument unpacking follows keyword argument unpacking (nestedexpression110.py, line 4)"
     },
     {
       "path": "nestedexpression111.py",
@@ -3606,7 +3815,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "bytes can only contain ASCII literal characters (strings_bytes_utf8.py, line 3)"
     },
     {
       "path": "src/strings_bytes_upper.py",
@@ -3614,7 +3824,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "bytes can only contain ASCII literal characters (strings_bytes_upper.py, line 3)"
     },
     {
       "path": "src/strings_bytes_raw.py",
@@ -3622,7 +3833,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "bytes can only contain ASCII literal characters (strings_bytes_raw.py, line 3)"
     },
     {
       "path": "src/strings_bytes_escape_ascii.py",
@@ -3658,7 +3870,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot mix bytes and nonbytes literals (strings_bytes_mix.py, line 3)"
     },
     {
       "path": "src/strings_bytes_mix_reverse.py",
@@ -3666,7 +3879,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot mix bytes and nonbytes literals (strings_bytes_mix_reverse.py, line 3)"
     },
     {
       "path": "src/strings_bytes_fstring.py",
@@ -3674,7 +3888,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot mix bytes and nonbytes literals (strings_bytes_fstring.py, line 3)"
     },
     {
       "path": "src/strings_bytes_multiline.py",
@@ -3682,7 +3897,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "bytes can only contain ASCII literal characters (strings_bytes_multiline.py, line 3)"
     },
     {
       "path": "src/strings_bytes_incomplete.py",
@@ -3690,7 +3906,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(value error) invalid \\x escape at position 0 (strings_bytes_incomplete.py, line 3)"
     },
     {
       "path": "src/strings_bytes_badhex.py",
@@ -3698,7 +3915,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(value error) invalid \\x escape at position 0 (strings_bytes_badhex.py, line 3)"
     },
     {
       "path": "src/strings_slash_quote.py",
@@ -3720,7 +3938,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-1: truncated \\xXX escape (strings_slash_badhex.py, line 3)"
     },
     {
       "path": "src/strings_unicode_short.py",
@@ -3735,7 +3954,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-4: truncated \\uXXXX escape (strings_unicode_incomplete.py, line 3)"
     },
     {
       "path": "src/strings_unicode_invalid.py",
@@ -3743,7 +3963,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-2: truncated \\uXXXX escape (strings_unicode_invalid.py, line 3)"
     },
     {
       "path": "src/strings_unicode_long.py",
@@ -3758,7 +3979,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-9: illegal Unicode character (strings_unicode_range.py, line 3)"
     },
     {
       "path": "src/strings_unicode_raw.py",
@@ -3780,7 +4002,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-2: truncated \\xXX escape (strings_format_badhex.py, line 3)"
     },
     {
       "path": "src/strings_format_braces.py",
@@ -3809,7 +4032,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "f-string: expecting ':' or '}' (strings_format_twice.py, line 3)"
     },
     {
       "path": "src/strings_format_empty.py",
@@ -3817,7 +4041,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "f-string: valid expression required before '}' (strings_format_empty.py, line 3)"
     },
     {
       "path": "src/strings_format_bool.py",
@@ -3860,7 +4085,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "f-string: single '}' is not allowed (strings_format_badclose.py, line 3)"
     },
     {
       "path": "src/strings_unicode_named.py",
@@ -3875,7 +4101,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-9: malformed \\N character escape (strings_unicode_unclosed.py, line 3)"
     },
     {
       "path": "src/strings_format_named.py",
@@ -3911,7 +4138,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression19.py, line 2)"
     },
     {
       "path": "nestedexpression25.py",
@@ -3919,7 +4147,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected expression after 'else', but statement is given (nestedexpression25.py, line 2)"
     },
     {
       "path": "nestedexpression26.py",
@@ -3934,7 +4163,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression27.py, line 2)"
     },
     {
       "path": "nestedexpression28.py",
@@ -3949,7 +4179,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression29.py, line 2)"
     },
     {
       "path": "nestedexpression30.py",
@@ -3971,7 +4202,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression33.py, line 2)"
     },
     {
       "path": "nestedexpression112.py",
@@ -3979,7 +4211,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression112.py, line 2)"
     },
     {
       "path": "nestedexpression113.py",
@@ -3987,7 +4220,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression113.py, line 2)"
     },
     {
       "path": "nestedexpression114.py",
@@ -3995,7 +4229,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected expression after 'else', but statement is given (nestedexpression114.py, line 2)"
     },
     {
       "path": "nestedexpression115.py",
@@ -4003,7 +4238,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression115.py, line 2)"
     },
     {
       "path": "nestedexpression116.py",
@@ -4011,7 +4247,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression116.py, line 2)"
     },
     {
       "path": "nestedexpression117.py",
@@ -4019,7 +4256,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression117.py, line 2)"
     },
     {
       "path": "nestedexpression118.py",
@@ -4027,7 +4265,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression118.py, line 3)"
     },
     {
       "path": "nestedexpression119.py",
@@ -4056,7 +4295,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected expression after 'else', but statement is given (nestedexpression122.py, line 3)"
     },
     {
       "path": "nestedexpression123.py",
@@ -4064,7 +4304,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression123.py, line 3)"
     },
     {
       "path": "nestedexpression200.py",
@@ -4072,7 +4313,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression200.py, line 3)"
     },
     {
       "path": "nestedexpression201.py",
@@ -4080,7 +4322,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression201.py, line 3)"
     },
     {
       "path": "nestedexpression202.py",
@@ -4088,7 +4331,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expected 'else' after 'if' expression (nestedexpression202.py, line 3)"
     },
     {
       "path": "nestedexpression203.py",
@@ -4096,7 +4340,8 @@
       "valid": false,
       "line": 4,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression203.py, line 4)"
     },
     {
       "path": "nestedexpression204.py",
@@ -4104,7 +4349,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression204.py, line 3)"
     },
     {
       "path": "nestedexpression20.py",
@@ -4112,7 +4358,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expression expected after dictionary key and ':' (nestedexpression20.py, line 2)"
     },
     {
       "path": "nestedexpression21.py",
@@ -4120,7 +4367,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression21.py, line 2)"
     },
     {
       "path": "nestedexpression22.py",
@@ -4128,7 +4376,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expression expected after dictionary key and ':' (nestedexpression22.py, line 2)"
     },
     {
       "path": "nestedexpression23.py",
@@ -4157,7 +4406,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "':' expected after dictionary key (nestedexpression37.py, line 2)"
     },
     {
       "path": "nestedexpression124.py",
@@ -4165,7 +4415,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expression expected after dictionary key and ':' (nestedexpression124.py, line 2)"
     },
     {
       "path": "nestedexpression125.py",
@@ -4173,7 +4424,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "expression expected after dictionary key and ':' (nestedexpression125.py, line 3)"
     },
     {
       "path": "nestedexpression126.py",
@@ -4181,7 +4433,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression126.py, line 3)"
     },
     {
       "path": "nestedexpression127.py",
@@ -4189,7 +4442,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "':' expected after dictionary key (nestedexpression127.py, line 3)"
     },
     {
       "path": "nestedexpression128.py",
@@ -4197,7 +4451,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression128.py, line 2)"
     },
     {
       "path": "nestedexpression129.py",
@@ -4212,7 +4467,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "':' expected after dictionary key (nestedexpression130.py, line 2)"
     },
     {
       "path": "nestedexpression131.py",
@@ -4227,7 +4483,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression132.py, line 2)"
     },
     {
       "path": "nestedexpression133.py",
@@ -4235,7 +4492,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression133.py, line 2)"
     },
     {
       "path": "nestedexpression134.py",
@@ -4243,7 +4501,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression134.py, line 2)"
     },
     {
       "path": "nestedexpression135.py",
@@ -4251,7 +4510,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "cannot use a starred expression in a dictionary value (nestedexpression135.py, line 2)"
     },
     {
       "path": "nestedexpression136.py",
@@ -4259,7 +4519,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression136.py, line 2)"
     },
     {
       "path": "nestedexpression137.py",
@@ -4267,7 +4528,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression137.py, line 2)"
     },
     {
       "path": "nestedexpression138.py",
@@ -4275,7 +4537,8 @@
       "valid": false,
       "line": 2,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "invalid syntax (nestedexpression138.py, line 2)"
     },
     {
       "path": "nestedexpression139.py",
@@ -4304,7 +4567,8 @@
       "valid": false,
       "line": 3,
       "cc": 0,
-      "function": ""
+      "function": "",
+      "error": "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-23: unknown Unicode character name (strings_unicode_unknown.py, line 3)"
     },
     {
       "cc": 1,
@@ -4312,7 +4576,8 @@
       "line": 3,
       "path": "src/closure_01.py",
       "source": "def load():\n    print(entry)\n    global entry\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'entry' is used prior to global declaration (closure_01.py, line 3)"
     },
     {
       "cc": 1,
@@ -4327,7 +4592,8 @@
       "line": 3,
       "path": "src/closure_03.py",
       "source": "def load():\n    entry = 1\n    global entry\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'entry' is assigned to before global declaration (closure_03.py, line 3)"
     },
     {
       "cc": 1,
@@ -4335,7 +4601,8 @@
       "line": 4,
       "path": "src/closure_04.py",
       "source": "def load():\n    global entry\n    value = entry\n    global entry\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'entry' is used prior to global declaration (closure_04.py, line 4)"
     },
     {
       "cc": 1,
@@ -4350,7 +4617,8 @@
       "line": 4,
       "path": "src/closure_06.py",
       "source": "def outer(value):\n    def inner():\n        print(value)\n        nonlocal value\n    return inner\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is used prior to nonlocal declaration (closure_06.py, line 4)"
     },
     {
       "cc": 1,
@@ -4365,7 +4633,8 @@
       "line": 5,
       "path": "src/closure_08.py",
       "source": "def outer():\n    value = 1\n    def inner():\n        value = 2\n        nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is assigned to before nonlocal declaration (closure_08.py, line 5)"
     },
     {
       "cc": 1,
@@ -4373,7 +4642,8 @@
       "line": 3,
       "path": "src/closure_09.py",
       "source": "def outer(value):\n    def inner(value):\n        nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is parameter and nonlocal (closure_09.py, line 3)"
     },
     {
       "cc": 1,
@@ -4381,7 +4651,8 @@
       "line": 2,
       "path": "src/closure_10.py",
       "source": "def outer(*args, named=None):\n    global named\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'named' is parameter and global (closure_10.py, line 2)"
     },
     {
       "cc": 1,
@@ -4389,7 +4660,8 @@
       "line": 3,
       "path": "src/closure_11.py",
       "source": "value = 1\ndef f():\n    nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "no binding for nonlocal 'value' found (closure_11.py, line 3)"
     },
     {
       "cc": 1,
@@ -4397,7 +4669,8 @@
       "line": 4,
       "path": "src/closure_12.py",
       "source": "def outer():\n    print(value)\n    def inner():\n        nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "no binding for nonlocal 'value' found (closure_12.py, line 4)"
     },
     {
       "cc": 1,
@@ -4412,7 +4685,8 @@
       "line": 3,
       "path": "src/closure_14.py",
       "source": "def outer(value):\n    def inner():\n        global value\n        nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is nonlocal and global (closure_14.py, line 3)"
     },
     {
       "cc": 1,
@@ -4420,7 +4694,8 @@
       "line": 3,
       "path": "src/closure_15.py",
       "source": "def outer(value):\n    def inner():\n        nonlocal value\n        global value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is nonlocal and global (closure_15.py, line 3)"
     },
     {
       "cc": 1,
@@ -4435,7 +4710,8 @@
       "line": 5,
       "path": "src/closure_17.py",
       "source": "def outer(value):\n    def middle():\n        global value\n        def inner():\n            nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "no binding for nonlocal 'value' found (closure_17.py, line 5)"
     },
     {
       "cc": 1,
@@ -4464,7 +4740,8 @@
       "line": 4,
       "path": "src/closure_21.py",
       "source": "def outer():\n    from package import value as alias\n    def use():\n        nonlocal value\n",
-      "valid": false
+      "valid": false,
+      "error": "no binding for nonlocal 'value' found (closure_21.py, line 4)"
     },
     {
       "cc": 2,
@@ -4472,7 +4749,8 @@
       "line": 6,
       "path": "src/closure_22.py",
       "source": "def load():\n    try:\n        handle()\n    except ValueError as exc:\n        pass\n    global exc\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'exc' is assigned to before global declaration (closure_22.py, line 6)"
     },
     {
       "cc": 2,
@@ -4501,7 +4779,8 @@
       "line": 3,
       "path": "src/closure_26.py",
       "source": "def load():\n    send(key=item)\n    global item\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'item' is used prior to global declaration (closure_26.py, line 3)"
     },
     {
       "cc": 1,
@@ -4509,7 +4788,8 @@
       "line": 3,
       "path": "src/closure_27.py",
       "source": "def load(values):\n    values[index] = 1\n    global index\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'index' is used prior to global declaration (closure_27.py, line 3)"
     },
     {
       "cc": 1,
@@ -4517,7 +4797,8 @@
       "line": 4,
       "path": "src/closure_28.py",
       "source": "def outer():\n    def inner(key=source):\n        return key\n    global source\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'source' is used prior to global declaration (closure_28.py, line 4)"
     },
     {
       "cc": 1,
@@ -4525,7 +4806,8 @@
       "line": 4,
       "path": "src/closure_29.py",
       "source": "def outer():\n    def inner():\n        pass\n    global inner\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'inner' is assigned to before global declaration (closure_29.py, line 4)"
     },
     {
       "cc": 1,
@@ -4533,7 +4815,8 @@
       "line": 3,
       "path": "src/closure_30.py",
       "source": "def load():\n    entry: int\n    global entry\n",
-      "valid": false
+      "valid": false,
+      "error": "annotated name 'entry' can't be global (closure_30.py, line 3)"
     },
     {
       "cc": 1,
@@ -4541,7 +4824,8 @@
       "line": 3,
       "path": "src/closure_31.py",
       "source": "def load():\n    global entry\n    entry: int = 1\n",
-      "valid": false
+      "valid": false,
+      "error": "annotated name 'entry' can't be global (closure_31.py, line 3)"
     },
     {
       "cc": 1,
@@ -4549,7 +4833,8 @@
       "line": 4,
       "path": "src/closure_32.py",
       "source": "def outer(value):\n    def inner():\n        nonlocal value\n        value: int\n",
-      "valid": false
+      "valid": false,
+      "error": "annotated name 'value' can't be nonlocal (closure_32.py, line 4)"
     },
     {
       "cc": 1,
@@ -4557,7 +4842,8 @@
       "line": 2,
       "path": "src/closure_33.py",
       "source": "def load():\n    print(value); global value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is used prior to global declaration (closure_33.py, line 2)"
     },
     {
       "cc": 2,
@@ -4565,7 +4851,8 @@
       "line": 4,
       "path": "src/closure_34.py",
       "source": "def load():\n    if ready:\n        print(value)\n    global value\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'value' is used prior to global declaration (closure_34.py, line 4)"
     },
     {
       "cc": 0,
@@ -4573,7 +4860,8 @@
       "line": 2,
       "path": "src/closure_35.py",
       "source": "print(key)\nglobal key\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'key' is used prior to global declaration (closure_35.py, line 2)"
     },
     {
       "cc": 0,
@@ -4623,7 +4911,8 @@
       "line": 3,
       "path": "src/closure_review_7.py",
       "source": "def f():\n    key: T = T\n    global T\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'T' is used prior to global declaration (closure_review_7.py, line 3)"
     },
     {
       "cc": 1,
@@ -4645,7 +4934,8 @@
       "line": 3,
       "path": "src/closure_review_10.py",
       "source": "def f():\n    obj.x=1\n    global obj\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'obj' is used prior to global declaration (closure_review_10.py, line 3)"
     },
     {
       "cc": 1,
@@ -4660,7 +4950,8 @@
       "line": 3,
       "path": "src/closure_review_12.py",
       "source": "def f():\n    def g(x=x): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_12.py, line 3)"
     },
     {
       "cc": 1,
@@ -4668,7 +4959,8 @@
       "line": 3,
       "path": "src/closure_review_13.py",
       "source": "def f():\n    def g(a=(x,2), *, k=3): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_13.py, line 3)"
     },
     {
       "cc": 1,
@@ -4697,7 +4989,8 @@
       "line": 5,
       "path": "src/closure_review_17.py",
       "source": "def f():\n    def g(\n        a=h(key=x),\n    ): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_17.py, line 5)"
     },
     {
       "cc": 1,
@@ -4733,7 +5026,8 @@
       "line": 3,
       "path": "src/closure_review_22.py",
       "source": "def f():\n    local: int = x\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_22.py, line 3)"
     },
     {
       "cc": 1,
@@ -4776,7 +5070,8 @@
       "line": 4,
       "path": "src/closure_review_28.py",
       "source": "def f():\n    from a import x\n    return x\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_28.py, line 4)"
     },
     {
       "cc": 1,
@@ -4798,7 +5093,8 @@
       "line": 4,
       "path": "src/closure_review_31.py",
       "source": "def f():\n    class C:\n        x = 1\n        def g(self): nonlocal x\n",
-      "valid": false
+      "valid": false,
+      "error": "no binding for nonlocal 'x' found (closure_review_31.py, line 4)"
     },
     {
       "cc": 1,
@@ -4806,7 +5102,8 @@
       "line": 4,
       "path": "src/closure_review_32.py",
       "source": "def f():\n    @decorator(x)\n    def g(): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_32.py, line 4)"
     },
     {
       "cc": 2,
@@ -4814,7 +5111,8 @@
       "line": 3,
       "path": "src/closure_review_33.py",
       "source": "def f():\n    if x: pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_33.py, line 3)"
     },
     {
       "cc": 1,
@@ -4829,7 +5127,8 @@
       "line": 3,
       "path": "src/closure_review_35.py",
       "source": "def f():\n    fun=lambda a=x: a\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_35.py, line 3)"
     },
     {
       "cc": 1,
@@ -4837,7 +5136,8 @@
       "line": 3,
       "path": "src/closure_review_36.py",
       "source": "def f():\n    consume(x, lambda y:y)\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_36.py, line 3)"
     },
     {
       "cc": 1,
@@ -4852,7 +5152,8 @@
       "line": 3,
       "path": "src/closure_review_38.py",
       "source": "def f():\n    data=[i for i in x]\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_38.py, line 3)"
     },
     {
       "cc": 1,
@@ -4860,7 +5161,8 @@
       "line": 3,
       "path": "src/closure_review_40.py",
       "source": "def f():\n    class C(x): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_40.py, line 3)"
     },
     {
       "cc": 1,
@@ -4875,7 +5177,8 @@
       "line": 3,
       "path": "src/closure_review_42.py",
       "source": "class C:\n    global x\n    x: int\n",
-      "valid": false
+      "valid": false,
+      "error": "annotated name 'x' can't be global (closure_review_42.py, line 3)"
     },
     {
       "cc": 1,
@@ -4883,7 +5186,8 @@
       "line": 3,
       "path": "src/closure_review_43.py",
       "source": "def f():\n    def inner(a:int=0,*args,key=x,**kwargs): pass\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_43.py, line 3)"
     },
     {
       "cc": 1,
@@ -4898,7 +5202,8 @@
       "line": 2,
       "path": "src/closure_review_45.py",
       "source": "def f():\n    from m import *\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "import * only allowed at module level (closure_review_45.py, line 2)"
     },
     {
       "cc": 4,
@@ -4906,7 +5211,8 @@
       "line": 4,
       "path": "src/closure_review_46.py",
       "source": "def f():\n    if x and y: return True\n    elif z: return False\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_46.py, line 4)"
     },
     {
       "cc": 1,
@@ -4928,7 +5234,8 @@
       "line": 3,
       "path": "src/closure_edge_3.py",
       "source": "def f():\n    def g[T](arg=source): pass\n    global source\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'source' is used prior to global declaration (closure_edge_3.py, line 3)"
     },
     {
       "cc": 1,
@@ -4950,7 +5257,8 @@
       "line": 3,
       "path": "src/closure_edge_6.py",
       "source": "def f():\n    call(lambda: y, x)\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_edge_6.py, line 3)"
     },
     {
       "cc": 1,
@@ -4965,7 +5273,8 @@
       "line": 3,
       "path": "src/closure_edge_8.py",
       "source": "def f():\n    value[x]: T = 1\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_edge_8.py, line 3)"
     },
     {
       "cc": 1,
@@ -4973,7 +5282,8 @@
       "line": 3,
       "path": "src/closure_edge_9.py",
       "source": "def f():\n    value = {x:key}\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_edge_9.py, line 3)"
     },
     {
       "cc": 1,
@@ -4995,7 +5305,8 @@
       "line": 4,
       "path": "src/closure_edge_12.py",
       "source": "def f():\n    try: call()\n    except* Exception as exc: pass\n    global exc\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'exc' is assigned to before global declaration (closure_edge_12.py, line 4)"
     },
     {
       "cc": 1,
@@ -5010,7 +5321,8 @@
       "line": 4,
       "path": "src/closure_edge_14.py",
       "source": "def f():\n    local = 1\n    values=[local for local in other]\n    global other\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'other' is used prior to global declaration (closure_edge_14.py, line 4)"
     },
     {
       "cc": 1,
@@ -5060,7 +5372,8 @@
       "line": 3,
       "path": "src/closure_review_39.py",
       "source": "def f():\n    data=f'{x}'\n    global x\n",
-      "valid": false
+      "valid": false,
+      "error": "name 'x' is used prior to global declaration (closure_review_39.py, line 3)"
     }
   ],
   "oracle": [
@@ -5087,19 +5400,22 @@
       "path": "src/encoding3.py",
       "bytes": "eD0xCiMgY29kaW5nOiBsYXRpbi0xCnZhbHVlPSfpJwo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "Non-UTF-8 code starting with '\\xe9' on line 3, but no encoding declared; see https://peps.python.org/pep-0263/ for details (encoding3.py, line 3)"
     },
     {
       "path": "src/encoding4.py",
       "bytes": "77u/I2NvZGluZz1sYXRpbi0xCng9MQo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: iso-8859-1 with BOM (encoding4.py, line 1)"
     },
     {
       "path": "src/encoding5.py",
       "bytes": "CiMgY29kaW5nOiB1dGYtOAp4PSf/Jwo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "Non-UTF-8 code starting with '\\xff' on line 3, but no encoding declared; see https://peps.python.org/pep-0263/ for details (encoding5.py, line 3)"
     },
     {
       "path": "src/encoding6.py",
@@ -5110,13 +5426,15 @@
       "path": "src/encoding7.py",
       "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKaWYgOiBicm9rZW4K",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "invalid syntax (encoding7.py, line 2)"
     },
     {
       "path": "src/encoding8.py",
       "bytes": "YSA9IDENcHJpbnQoJ/8nKQ0=",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "Non-UTF-8 code starting with '\\xff' on line 2, but no encoding declared; see https://peps.python.org/pep-0263/ for details (encoding8.py, line 2)"
     },
     {
       "path": "src/bomcheck0.py",
@@ -5127,13 +5445,15 @@
       "path": "src/bomcheck1.py",
       "bytes": "77u/IyBjb2Rpbmc6IHV0ZjgKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: utf8 with BOM (bomcheck1.py, line 1)"
     },
     {
       "path": "src/bomcheck2.py",
       "bytes": "77u/IyBjb2Rpbmc6IHU4CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: u8 with BOM (bomcheck2.py, line 1)"
     },
     {
       "path": "src/bomcheck3.py",
@@ -5149,25 +5469,29 @@
       "path": "src/bomcheck5.py",
       "bytes": "77u/IyBjb2Rpbmc6IGxhdGluMQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: latin1 with BOM (bomcheck5.py, line 1)"
     },
     {
       "path": "src/bomcheck6.py",
       "bytes": "77u/IyBjb2Rpbmc6IGNwMTI1MgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: cp1252 with BOM (bomcheck6.py, line 1)"
     },
     {
       "path": "src/bomcheck7.py",
       "bytes": "77u/IyBjb2Rpbmc6IGFzY2lpCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: ascii with BOM (bomcheck7.py, line 1)"
     },
     {
       "path": "src/bomcheck8.py",
       "bytes": "77u/IyBjb2Rpbmc6IHVua25vd24KcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: unknown with BOM (bomcheck8.py, line 1)"
     },
     {
       "path": "src/bomcheck9.py",
@@ -5178,7 +5502,8 @@
       "path": "src/bomcheck10.py",
       "bytes": "77u/IyBjb2Rpbmc6IHV0Zi04LmZvbwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: utf-8.foo with BOM (bomcheck10.py, line 1)"
     },
     {
       "path": "src/bomcheck11.py",
@@ -5189,13 +5514,15 @@
       "path": "src/bomcheck12.py",
       "bytes": "77u/IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: utf-16 with BOM (bomcheck12.py, line 1)"
     },
     {
       "path": "src/bomcheck13.py",
       "bytes": "77u/IyBjb2Rpbmc6IDEyNTIKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: 1252 with BOM (bomcheck13.py, line 1)"
     },
     {
       "path": "src/encalias0.py",
@@ -5220,32 +5547,38 @@
     {
       "path": "src/encalias5.py",
       "bytes": "IyBjb2Rpbmc6IGNwXzEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp_1252 (encalias5.py, line 0)"
     },
     {
       "path": "src/encalias9.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-1252 (encalias9.py, line 0)"
     },
     {
       "path": "src/encalias10.py",
       "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MxMjUyCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: windows1252 (encalias10.py, line 0)"
     },
     {
       "path": "src/encalias13.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zjgtc2lnCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: utf8-sig (encalias13.py, line 0)"
     },
     {
       "path": "src/encalias14.py",
       "bytes": "IyBjb2Rpbmc6IEFTQ0lJLThCSVQKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ASCII-8BIT (encalias14.py, line 0)"
     },
     {
       "path": "src/encalias15.py",
       "bytes": "IyBjb2Rpbmc6IHh1dGY4CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: xutf8 (encalias15.py, line 0)"
     },
     {
       "path": "src/encalias16.py",
@@ -5280,7 +5613,8 @@
     {
       "path": "src/windowsfixture1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpuYW1lPSeBJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x81 in position 23: character maps to \u003cundefined\u003e (windowsfixture1.py, line 0)"
     },
     {
       "path": "src/windowsfixture2.py",
@@ -5296,12 +5630,14 @@
       "path": "src/windowsfixture4.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1MgqAID0gNQo=",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "invalid character '€' (U+20AC) (windowsfixture4.py, line 2)"
     },
     {
       "path": "src/windowsfixture5.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1MgpuYW1lPSeNJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x8d in position 23: character maps to \u003cundefined\u003e (windowsfixture5.py, line 0)"
     },
     {
       "path": "src/windowsfixture6.py",
@@ -5312,19 +5648,22 @@
       "path": "src/windowsfixture7.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04CiMgY29kaW5nOiBjcDEyNTIKbmFtZT0n/ycK",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "Non-UTF-8 code starting with '\\xff' on line 3, but no encoding declared; see https://peps.python.org/pep-0263/ for details (windowsfixture7.py, line 3)"
     },
     {
       "path": "src/windowsfixture8.py",
       "bytes": "IyBjb2Rpbmc9Y3AxMjUyDQojIGZhaWx1cmUKaWYgeAo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "expected ':' (windowsfixture8.py, line 3)"
     },
     {
       "path": "src/windowsfixture9.py",
       "bytes": "YT0yCiMgY29kaW5nOiBjcDEyNTIKdmFsdWU9J4AnCg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "Non-UTF-8 code starting with '\\x80' on line 3, but no encoding declared; see https://peps.python.org/pep-0263/ for details (windowsfixture9.py, line 3)"
     },
     {
       "path": "src/cp1250-0.py",
@@ -5334,7 +5673,8 @@
     {
       "path": "src/cp1250-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1MAp2YWx1ZT0nmCcK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x98 in position 24: character maps to \u003cundefined\u003e (cp1250-1.py, line 0)"
     },
     {
       "path": "src/cp1251-0.py",
@@ -5344,7 +5684,8 @@
     {
       "path": "src/cp1251-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1MQp2YWx1ZT0nmCcK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x98 in position 24: character maps to \u003cundefined\u003e (cp1251-1.py, line 0)"
     },
     {
       "path": "src/cp1253-0.py",
@@ -5354,7 +5695,8 @@
     {
       "path": "src/cp1253-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1Mwp2YWx1ZT0n/ycK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 24: character maps to \u003cundefined\u003e (cp1253-1.py, line 0)"
     },
     {
       "path": "src/cp1254-0.py",
@@ -5364,7 +5706,8 @@
     {
       "path": "src/cp1254-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1NAp2YWx1ZT0nnicK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9e in position 24: character maps to \u003cundefined\u003e (cp1254-1.py, line 0)"
     },
     {
       "path": "src/cp1255-0.py",
@@ -5374,7 +5717,8 @@
     {
       "path": "src/cp1255-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1NQp2YWx1ZT0n/ycK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 24: character maps to \u003cundefined\u003e (cp1255-1.py, line 0)"
     },
     {
       "path": "src/cp1256-0.py",
@@ -5389,7 +5733,8 @@
     {
       "path": "src/cp1257-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1Nwp2YWx1ZT0npScK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xa5 in position 24: character maps to \u003cundefined\u003e (cp1257-1.py, line 0)"
     },
     {
       "path": "src/cp1258-0.py",
@@ -5399,7 +5744,8 @@
     {
       "path": "src/cp1258-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1OAp2YWx1ZT0nnicK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9e in position 24: character maps to \u003cundefined\u003e (cp1258-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-2-0.py",
@@ -5414,7 +5760,8 @@
     {
       "path": "src/iso-8859-3-1.py",
       "bytes": "IyBjb2Rpbmc6IGlzby04ODU5LTMKdmFsdWU9J/AnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xf0 in position 28: character maps to \u003cundefined\u003e (iso-8859-3-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-4-0.py",
@@ -5434,7 +5781,8 @@
     {
       "path": "src/iso-8859-6-1.py",
       "bytes": "IyBjb2Rpbmc6IGlzby04ODU5LTYKdmFsdWU9J/8nCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 28: character maps to \u003cundefined\u003e (iso-8859-6-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-7-0.py",
@@ -5444,7 +5792,8 @@
     {
       "path": "src/iso-8859-7-1.py",
       "bytes": "IyBjb2Rpbmc6IGlzby04ODU5LTcKdmFsdWU9J/8nCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 28: character maps to \u003cundefined\u003e (iso-8859-7-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-8-0.py",
@@ -5454,7 +5803,8 @@
     {
       "path": "src/iso-8859-8-1.py",
       "bytes": "IyBjb2Rpbmc6IGlzby04ODU5LTgKdmFsdWU9J/8nCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 28: character maps to \u003cundefined\u003e (iso-8859-8-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-9-0.py",
@@ -5474,7 +5824,8 @@
     {
       "path": "src/iso-8859-11-1.py",
       "bytes": "IyBjb2Rpbmc6IGlzby04ODU5LTExCnZhbHVlPSf/Jwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 29: character maps to \u003cundefined\u003e (iso-8859-11-1.py, line 0)"
     },
     {
       "path": "src/iso-8859-13-0.py",
@@ -5519,7 +5870,8 @@
     {
       "path": "src/cp874-1.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc0CnZhbHVlPSf/Jwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 23: character maps to \u003cundefined\u003e (cp874-1.py, line 0)"
     },
     {
       "path": "src/koi8-r-0.py",
@@ -5540,49 +5892,58 @@
       "path": "src/wide0.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '‣' (U+2023) (wide0.py, line 1)"
     },
     {
       "path": "src/wide1.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzIAo=",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode byte 0x0a in position 22: truncated data (wide1.py, line 0)"
     },
     {
       "path": "src/wide2.py",
       "bytes": "IyBjb2Rpbmc6IHV0ZjE2CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode byte 0x0a in position 20: truncated data (wide2.py, line 0)"
     },
     {
       "path": "src/wide3.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNi1sZQp4PTMK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '‣' (U+2023) (wide3.py, line 1)"
     },
     {
       "path": "src/wide4.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNi1iZQp4PTMK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '⌠' (U+2320) (wide4.py, line 1)"
     },
     {
       "path": "src/wide5.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0zMgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-32-le' codec can't decode bytes in position 0-3: code point not in range(0x110000) (wide5.py, line 0)"
     },
     {
       "path": "src/wide6.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0zMi1sZQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-32-le' codec can't decode bytes in position 0-3: code point not in range(0x110000) (wide6.py, line 0)"
     },
     {
       "path": "src/wide7.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0zMi1iZQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-32-be' codec can't decode bytes in position 0-3: code point not in range(0x110000) (wide7.py, line 0)"
     },
     {
       "path": "src/wide8.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgrYCgo=",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode bytes in position 16-17: illegal UTF-16 surrogate (wide8.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-ascii.py",
@@ -5603,13 +5964,15 @@
       "path": "src/chinese-gbk-syntax.py",
       "bytes": "IyBjb2Rpbmc6IGdiawrW0M7EID0gMQp2YWx1ZSA9Cg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-gbk-syntax.py, line 3)"
     },
     {
       "path": "src/chinese-gbk-duplicate.py",
       "bytes": "IyBjb2Rpbmc6IGdiawpkZWYgZGF0YSjW0M7ELCDW0M7EKToKICAgIHBhc3MK",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "duplicate argument '中文' in function definition (chinese-gbk-duplicate.py, line 2)"
     },
     {
       "path": "src/chinese-gbk-line2.py",
@@ -5619,23 +5982,27 @@
     {
       "path": "src/chinese-gbk-truncated.py",
       "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyCk",
-      "valid": false
+      "valid": false,
+      "error": "'gbk' codec can't decode byte 0xa4 in position 20: illegal multibyte sequence (chinese-gbk-truncated.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-invalid.py",
       "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyCkIA==",
-      "valid": false
+      "valid": false,
+      "error": "'gbk' codec can't decode byte 0xa4 in position 20: illegal multibyte sequence (chinese-gbk-invalid.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-unassigned.py",
       "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyD//w==",
-      "valid": false
+      "valid": false,
+      "error": "'gbk' codec can't decode byte 0xff in position 20: illegal multibyte sequence (chinese-gbk-unassigned.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-bom.py",
       "bytes": "77u/IyBjb2Rpbmc6IGdiawp4PTEKIyA=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: gbk with BOM (chinese-gbk-bom.py, line 1)"
     },
     {
       "path": "src/chinese-gbk-alias0.py",
@@ -5676,13 +6043,15 @@
       "path": "src/chinese-gb2312-syntax.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgrW0M7EID0gMQp2YWx1ZSA9Cg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-gb2312-syntax.py, line 3)"
     },
     {
       "path": "src/chinese-gb2312-duplicate.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpkZWYgZGF0YSjW0M7ELCDW0M7EKToKICAgIHBhc3MK",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "duplicate argument '中文' in function definition (chinese-gb2312-duplicate.py, line 2)"
     },
     {
       "path": "src/chinese-gb2312-line2.py",
@@ -5692,23 +6061,27 @@
     {
       "path": "src/chinese-gb2312-truncated.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyCk",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0xa4 in position 23: illegal multibyte sequence (chinese-gb2312-truncated.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-invalid.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyCkIA==",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0xa4 in position 23: illegal multibyte sequence (chinese-gb2312-invalid.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-unassigned.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyD//w==",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0xff in position 23: illegal multibyte sequence (chinese-gb2312-unassigned.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-bom.py",
       "bytes": "77u/IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyA=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: gb2312 with BOM (chinese-gb2312-bom.py, line 1)"
     },
     {
       "path": "src/chinese-gb2312-alias0.py",
@@ -5779,13 +6152,15 @@
       "path": "src/chinese-gb18030-syntax.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAK1tDOxCA9IDEKdmFsdWUgPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-gb18030-syntax.py, line 3)"
     },
     {
       "path": "src/chinese-gb18030-duplicate.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKZGVmIGRhdGEo1tDOxCwg1tDOxCk6CiAgICBwYXNzCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "duplicate argument '中文' in function definition (chinese-gb18030-duplicate.py, line 2)"
     },
     {
       "path": "src/chinese-gb18030-line2.py",
@@ -5795,23 +6170,27 @@
     {
       "path": "src/chinese-gb18030-truncated.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMgpA==",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0xa4 in position 24: illegal multibyte sequence (chinese-gb18030-truncated.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-invalid.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMgpCA=",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0xa4 in position 24: illegal multibyte sequence (chinese-gb18030-invalid.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-unassigned.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMg//8=",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0xff in position 24: illegal multibyte sequence (chinese-gb18030-unassigned.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-bom.py",
       "bytes": "77u/IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMg",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: gb18030 with BOM (chinese-gb18030-bom.py, line 1)"
     },
     {
       "path": "src/chinese-gb18030-alias0.py",
@@ -5842,13 +6221,15 @@
       "path": "src/chinese-big5-syntax.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKpKSk5SA9IDEKdmFsdWUgPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-big5-syntax.py, line 3)"
     },
     {
       "path": "src/chinese-big5-duplicate.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKZGVmIGRhdGEopKSk5SwgpKSk5Sk6CiAgICBwYXNzCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "duplicate argument '中文' in function definition (chinese-big5-duplicate.py, line 2)"
     },
     {
       "path": "src/chinese-big5-line2.py",
@@ -5858,23 +6239,27 @@
     {
       "path": "src/chinese-big5-truncated.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMgpA==",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0xa4 in position 21: illegal multibyte sequence (chinese-big5-truncated.py, line 0)"
     },
     {
       "path": "src/chinese-big5-invalid.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMgpCA=",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0xa4 in position 21: illegal multibyte sequence (chinese-big5-invalid.py, line 0)"
     },
     {
       "path": "src/chinese-big5-unassigned.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMg//8=",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0xff in position 21: illegal multibyte sequence (chinese-big5-unassigned.py, line 0)"
     },
     {
       "path": "src/chinese-big5-bom.py",
       "bytes": "77u/IyBjb2Rpbmc6IGJpZzUKeD0xCiMg",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: big5 with BOM (chinese-big5-bom.py, line 1)"
     },
     {
       "path": "src/chinese-big5-alias0.py",
@@ -5915,13 +6300,15 @@
       "path": "src/chinese-cp950-syntax.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCqSkpOUgPSAxCnZhbHVlID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-cp950-syntax.py, line 3)"
     },
     {
       "path": "src/chinese-cp950-duplicate.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCmRlZiBkYXRhKKSkpOUsIKSkpOUpOgogICAgcGFzcwo=",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "duplicate argument '中文' in function definition (chinese-cp950-duplicate.py, line 2)"
     },
     {
       "path": "src/chinese-cp950-line2.py",
@@ -5931,23 +6318,27 @@
     {
       "path": "src/chinese-cp950-truncated.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIKQ=",
-      "valid": false
+      "valid": false,
+      "error": "'cp950' codec can't decode byte 0xa4 in position 22: illegal multibyte sequence (chinese-cp950-truncated.py, line 0)"
     },
     {
       "path": "src/chinese-cp950-invalid.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIKQg",
-      "valid": false
+      "valid": false,
+      "error": "'cp950' codec can't decode byte 0xa4 in position 22: illegal multibyte sequence (chinese-cp950-invalid.py, line 0)"
     },
     {
       "path": "src/chinese-cp950-unassigned.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIP//",
-      "valid": false
+      "valid": false,
+      "error": "'cp950' codec can't decode byte 0xff in position 22: illegal multibyte sequence (chinese-cp950-unassigned.py, line 0)"
     },
     {
       "path": "src/chinese-cp950-bom.py",
       "bytes": "77u/IyBjb2Rpbmc6IGNwOTUwCng9MQojIA==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: cp950 with BOM (chinese-cp950-bom.py, line 1)"
     },
     {
       "path": "src/chinese-cp950-alias0.py",
@@ -5967,37 +6358,44 @@
     {
       "path": "src/chinese-gb18030-quad0.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCB",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence (chinese-gb18030-quad0.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad1.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMA==",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode bytes in position 20-22: incomplete multibyte sequence (chinese-gb18030-quad1.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad2.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMIE=",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence (chinese-gb18030-quad2.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad3.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMCAw",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence (chinese-gb18030-quad3.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad4.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMIEg",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence (chinese-gb18030-quad4.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad5.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCEMaUw",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0x84 in position 20: illegal multibyte sequence (chinese-gb18030-quad5.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad6.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyD+Of45",
-      "valid": false
+      "valid": false,
+      "error": "'gb18030' codec can't decode byte 0xfe in position 20: illegal multibyte sequence (chinese-gb18030-quad6.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-quad7.py",
@@ -6007,37 +6405,44 @@
     {
       "path": "src/chinese-other-name0.py",
       "bytes": "IyBjb2Rpbmc6IGdiLWsKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb-k (chinese-other-name0.py, line 0)"
     },
     {
       "path": "src/chinese-other-name1.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTkzNgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-936 (chinese-other-name1.py, line 0)"
     },
     {
       "path": "src/chinese-other-name2.py",
       "bytes": "IyBjb2Rpbmc6IGdiXzIzMTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb_2312 (chinese-other-name2.py, line 0)"
     },
     {
       "path": "src/chinese-other-name3.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTk1MApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-950 (chinese-other-name3.py, line 0)"
     },
     {
       "path": "src/chinese-other-name4.py",
       "bytes": "IyBjb2Rpbmc6IGJpZy01CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: big-5 (chinese-other-name4.py, line 0)"
     },
     {
       "path": "src/chinese-other-name5.py",
       "bytes": "IyBjb2Rpbmc6IGdiLTE4MDMwCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb-18030 (chinese-other-name5.py, line 0)"
     },
     {
       "path": "src/chinese-other-name6.py",
       "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MtOTM2CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: windows-936 (chinese-other-name6.py, line 0)"
     },
     {
       "path": "src/chinese-gb18030-pair0.py",
@@ -6072,7 +6477,8 @@
     {
       "path": "src/chinese-gbk-pair1.py",
       "bytes": "IyBjb2Rpbmc6IGdiawpzPSehQCcK",
-      "valid": false
+      "valid": false,
+      "error": "'gbk' codec can't decode byte 0xa1 in position 17: illegal multibyte sequence (chinese-gbk-pair1.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-pair2.py",
@@ -6082,7 +6488,8 @@
     {
       "path": "src/chinese-gbk-pair3.py",
       "bytes": "IyBjb2Rpbmc6IGdiawpzPSf5/icK",
-      "valid": false
+      "valid": false,
+      "error": "'gbk' codec can't decode byte 0xf9 in position 17: illegal multibyte sequence (chinese-gbk-pair3.py, line 0)"
     },
     {
       "path": "src/chinese-gbk-pair4.py",
@@ -6092,12 +6499,14 @@
     {
       "path": "src/chinese-gb2312-pair0.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSeBQCcK",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0x81 in position 20: illegal multibyte sequence (chinese-gb2312-pair0.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-pair1.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSehQCcK",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0xa1 in position 20: illegal multibyte sequence (chinese-gb2312-pair1.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-pair2.py",
@@ -6107,7 +6516,8 @@
     {
       "path": "src/chinese-gb2312-pair3.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSf5/icK",
-      "valid": false
+      "valid": false,
+      "error": "'gb2312' codec can't decode byte 0xf9 in position 20: illegal multibyte sequence (chinese-gb2312-pair3.py, line 0)"
     },
     {
       "path": "src/chinese-gb2312-pair4.py",
@@ -6117,7 +6527,8 @@
     {
       "path": "src/chinese-big5-pair0.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0ngUAnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0x81 in position 18: illegal multibyte sequence (chinese-big5-pair0.py, line 0)"
     },
     {
       "path": "src/chinese-big5-pair1.py",
@@ -6127,12 +6538,14 @@
     {
       "path": "src/chinese-big5-pair2.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0no+EnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0xa3 in position 18: illegal multibyte sequence (chinese-big5-pair2.py, line 0)"
     },
     {
       "path": "src/chinese-big5-pair3.py",
       "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0n+f4nCg==",
-      "valid": false
+      "valid": false,
+      "error": "'big5' codec can't decode byte 0xf9 in position 18: illegal multibyte sequence (chinese-big5-pair3.py, line 0)"
     },
     {
       "path": "src/chinese-big5-pair4.py",
@@ -6142,7 +6555,8 @@
     {
       "path": "src/chinese-cp950-pair0.py",
       "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J4FAJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'cp950' codec can't decode byte 0x81 in position 19: illegal multibyte sequence (chinese-cp950-pair0.py, line 0)"
     },
     {
       "path": "src/chinese-cp950-pair1.py",
@@ -6183,7 +6597,8 @@
       "path": "src/chinese-gb18030-extended3.py",
       "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKlTKCNj0xCpUygjYgPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (chinese-gb18030-extended3.py, line 3)"
     },
     {
       "path": "src/chinese-codec-alias0.py",
@@ -6258,62 +6673,74 @@
     {
       "path": "src/chinese-codec-alias14.py",
       "bytes": "IyBjb2Rpbmc6IGdiay52ZXIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gbk.ver (chinese-codec-alias14.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias15.py",
       "bytes": "IyBjb2Rpbmc6IGdiay0tdGVzdApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gbk--test (chinese-codec-alias15.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias16.py",
       "bytes": "IyBjb2Rpbmc6IGJpZ181CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: big_5 (chinese-codec-alias16.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias17.py",
       "bytes": "IyBjb2Rpbmc6IGNwXzk1MApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp_950 (chinese-codec-alias17.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias18.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTkzNgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-936 (chinese-codec-alias18.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias19.py",
       "bytes": "IyBjb2Rpbmc6IG1zLTkzNgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ms-936 (chinese-codec-alias19.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias20.py",
       "bytes": "IyBjb2Rpbmc6IC5nYmsKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .gbk (chinese-codec-alias20.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias21.py",
       "bytes": "IyBjb2Rpbmc6IGdiay4KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gbk. (chinese-codec-alias21.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias22.py",
       "bytes": "IyBjb2Rpbmc6IC5FVUMuQ04KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .EUC.CN (chinese-codec-alias22.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias23.py",
       "bytes": "IyBjb2Rpbmc6IEVVQy4uQ04KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: EUC..CN (chinese-codec-alias23.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias24.py",
       "bytes": "IyBjb2Rpbmc6IEVVQy5fQ04KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: EUC._CN (chinese-codec-alias24.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias25.py",
       "bytes": "IyBjb2Rpbmc6IEVVQ18uQ04KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: EUC_.CN (chinese-codec-alias25.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias26.py",
@@ -6328,7 +6755,8 @@
     {
       "path": "src/chinese-codec-alias28.py",
       "bytes": "IyBjb2Rpbmc6IC0tRVVDLi5DTi0tCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: --EUC..CN-- (chinese-codec-alias28.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias29.py",
@@ -6338,12 +6766,14 @@
     {
       "path": "src/chinese-codec-alias30.py",
       "bytes": "IyBjb2Rpbmc6IEdCSy4uLi4uCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: GBK..... (chinese-codec-alias30.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias31.py",
       "bytes": "IyBjb2Rpbmc6IC4uZ2IyMzEyLi4KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ..gb2312.. (chinese-codec-alias31.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias32.py",
@@ -6353,37 +6783,44 @@
     {
       "path": "src/chinese-codec-alias33.py",
       "bytes": "IyBjb2Rpbmc6IGNwLS0tOTUwCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp---950 (chinese-codec-alias33.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias34.py",
       "bytes": "IyBjb2Rpbmc6IC45NTAuCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .950. (chinese-codec-alias34.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias35.py",
       "bytes": "IyBjb2Rpbmc6IDk1XzAKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: 95_0 (chinese-codec-alias35.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias36.py",
       "bytes": "IyBjb2Rpbmc6IGdiLjIzMTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb.2312 (chinese-codec-alias36.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias37.py",
       "bytes": "IyBjb2Rpbmc6IGdiay4tCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gbk.- (chinese-codec-alias37.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias38.py",
       "bytes": "IyBjb2Rpbmc6IGdiLTIzMTItLTE5ODAKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb-2312--1980 (chinese-codec-alias38.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias39.py",
       "bytes": "IyBjb2Rpbmc6IGdiMjMxMi4uODAKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: gb2312..80 (chinese-codec-alias39.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias40.py",
@@ -6423,7 +6860,8 @@
     {
       "path": "src/chinese-codec-alias47.py",
       "bytes": "IyBjb2Rpbmc6IGZPby5nYmsKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: fOo.gbk (chinese-codec-alias47.py, line 0)"
     },
     {
       "path": "src/chinese-codec-alias-text0.py",
@@ -7428,7 +7866,8 @@
     {
       "path": "src/codec-aliases-193.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi44CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: utf.8 (codec-aliases-193.py, line 0)"
     },
     {
       "path": "src/codec-aliases-194.py",
@@ -7458,12 +7897,14 @@
     {
       "path": "src/codec-aliases-199.py",
       "bytes": "IyBjb2Rpbmc6IEFOU0lfWDNfNF8xOTg2CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ANSI_X3_4_1986 (codec-aliases-199.py, line 0)"
     },
     {
       "path": "src/codec-aliases-200.py",
       "bytes": "IyBjb2Rpbmc6IGxhdGluLjEKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: latin.1 (codec-aliases-200.py, line 0)"
     },
     {
       "path": "src/codec-aliases-201.py",
@@ -7473,7 +7914,8 @@
     {
       "path": "src/codec-aliases-202.py",
       "bytes": "IyBjb2Rpbmc6IGlzbzg4NTkuMgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: iso8859.2 (codec-aliases-202.py, line 0)"
     },
     {
       "path": "src/codec-aliases-203.py",
@@ -7483,7 +7925,8 @@
     {
       "path": "src/codec-aliases-204.py",
       "bytes": "IyBjb2Rpbmc6IGNzaXNvbGF0aW4yLgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: csisolatin2. (codec-aliases-204.py, line 0)"
     },
     {
       "path": "src/codec-aliases-205.py",
@@ -7503,27 +7946,32 @@
     {
       "path": "src/codec-aliases-208.py",
       "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MuLjEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: windows..1252 (codec-aliases-208.py, line 0)"
     },
     {
       "path": "src/codec-aliases-209.py",
       "bytes": "IyBjb2Rpbmc6IFdpbmRvd3MuLTEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: Windows.-1252 (codec-aliases-209.py, line 0)"
     },
     {
       "path": "src/codec-aliases-210.py",
       "bytes": "IyBjb2Rpbmc6IGlzby0tbGF0aW4tMQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: iso--latin-1 (codec-aliases-210.py, line 0)"
     },
     {
       "path": "src/codec-aliases-211.py",
       "bytes": "IyBjb2Rpbmc6IF9faXNvX2xhdGluXzEKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: __iso_latin_1 (codec-aliases-211.py, line 0)"
     },
     {
       "path": "src/codec-aliases-212.py",
       "bytes": "IyBjb2Rpbmc6IGlzby5sYXRpbi4xCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: iso.latin.1 (codec-aliases-212.py, line 0)"
     },
     {
       "path": "src/codec-aliases-213.py",
@@ -7538,7 +7986,8 @@
     {
       "path": "src/codec-aliases-215.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04LmZvbwpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: utf-8.foo (codec-aliases-215.py, line 0)"
     },
     {
       "path": "src/codec-aliases-216.py",
@@ -7553,7 +8002,8 @@
     {
       "path": "src/codec-aliases-218.py",
       "bytes": "IyBjb2Rpbmc6IEFOU0ktWDMtNC0xOTg2CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ANSI-X3-4-1986 (codec-aliases-218.py, line 0)"
     },
     {
       "path": "src/codec-aliases-219.py",
@@ -7578,35 +8028,41 @@
     {
       "path": "src/codec-aliases-223.py",
       "bytes": "IyBjb2Rpbmc6IHUxNgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode byte 0x0a in position 18: truncated data (codec-aliases-223.py, line 0)"
     },
     {
       "path": "src/codec-aliases-224.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl8xNmJlCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '⌠' (U+2320) (codec-aliases-224.py, line 1)"
     },
     {
       "path": "src/codec-aliases-225.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl8xNmxlCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '‣' (U+2023) (codec-aliases-225.py, line 1)"
     },
     {
       "path": "src/codec-aliases-226.py",
       "bytes": "IyBjb2Rpbmc6IHVuaWNvZGViaWd1bm1hcmtlZApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '⌠' (U+2320) (codec-aliases-226.py, line 1)"
     },
     {
       "path": "src/codec-aliases-227.py",
       "bytes": "IyBjb2Rpbmc6IHVuaWNvZGVsaXR0bGV1bm1hcmtlZApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode byte 0x0a in position 36: truncated data (codec-aliases-227.py, line 0)"
     },
     {
       "path": "src/codec-aliases-228.py",
       "bytes": "IyBjb2Rpbmc6IGNwLjEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp.1252 (codec-aliases-228.py, line 0)"
     },
     {
       "path": "src/codec-aliases-229.py",
@@ -7616,12 +8072,14 @@
     {
       "path": "src/codec-aliases-230.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDEyNTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp1252 (codec-aliases-230.py, line 0)"
     },
     {
       "path": "src/codec-aliases-231.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1Mi4KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp1252. (codec-aliases-231.py, line 0)"
     },
     {
       "path": "src/codec-aliases-232.py",
@@ -7641,7 +8099,8 @@
     {
       "path": "src/codec-aliases-235.py",
       "bytes": "IyBjb2Rpbmc6IGtvaTgucgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: koi8.r (codec-aliases-235.py, line 0)"
     },
     {
       "path": "src/codec-aliases-236.py",
@@ -7651,7 +8110,8 @@
     {
       "path": "src/codec-aliases-237.py",
       "bytes": "IyBjb2Rpbmc6IG1hYy5yb21hbgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: mac.roman (codec-aliases-237.py, line 0)"
     },
     {
       "path": "src/codec-aliases-238.py",
@@ -7666,7 +8126,8 @@
     {
       "path": "src/codec-aliases-240.py",
       "bytes": "IyBjb2Rpbmc6IGJhZC04CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: bad-8 (codec-aliases-240.py, line 0)"
     },
     {
       "path": "src/codec-aliases-241.py",
@@ -7682,105 +8143,124 @@
       "path": "src/codec-aliases-243.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNmxlCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '‣' (U+2023) (codec-aliases-243.py, line 1)"
     },
     {
       "path": "src/codec-aliases-244.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNmJlCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '⌠' (U+2320) (codec-aliases-244.py, line 1)"
     },
     {
       "path": "src/codec-aliases-245.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl8xNl9iZQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-be' codec can't decode byte 0x0a in position 24: truncated data (codec-aliases-245.py, line 0)"
     },
     {
       "path": "src/codec-aliases-246.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl8xNl9sZQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-16-le' codec can't decode byte 0x0a in position 24: truncated data (codec-aliases-246.py, line 0)"
     },
     {
       "path": "src/codec-aliases-247.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl8xNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid character '‣' (U+2023) (codec-aliases-247.py, line 1)"
     },
     {
       "path": "src/codec-aliases-248.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNi1iYWQKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: utf-16-bad (codec-aliases-248.py, line 0)"
     },
     {
       "path": "src/codec-aliases-249.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04CnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "Non-UTF-8 code starting with '\\x80' on line 2, but no encoding declared; see https://peps.python.org/pep-0263/ for details (codec-aliases-249.py, line 2)"
     },
     {
       "path": "src/codec-aliases-250.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zl84CnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "Non-UTF-8 code starting with '\\x80' on line 2, but no encoding declared; see https://peps.python.org/pep-0263/ for details (codec-aliases-250.py, line 2)"
     },
     {
       "path": "src/codec-aliases-251.py",
       "bytes": "IyBjb2Rpbmc6IFVURjgKdmFsdWUgPSAngCcK",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 24: invalid start byte (codec-aliases-251.py, line 0)"
     },
     {
       "path": "src/codec-aliases-252.py",
       "bytes": "IyBjb2Rpbmc6IHV0ZjgtdWNzMgp2YWx1ZSA9ICeAJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 29: invalid start byte (codec-aliases-252.py, line 0)"
     },
     {
       "path": "src/codec-aliases-253.py",
       "bytes": "IyBjb2Rpbmc6IHU4CnZhbHVlID0gJ4AnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 22: invalid start byte (codec-aliases-253.py, line 0)"
     },
     {
       "path": "src/codec-aliases-254.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zgp2YWx1ZSA9ICeAJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 23: invalid start byte (codec-aliases-254.py, line 0)"
     },
     {
       "path": "src/codec-aliases-255.py",
       "bytes": "IyBjb2Rpbmc6IGNwNjUwMDEKdmFsdWUgPSAngCcK",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 27: invalid start byte (codec-aliases-255.py, line 0)"
     },
     {
       "path": "src/codec-aliases-256.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04LXNpZwp2YWx1ZSA9ICeAJwo=",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "Non-UTF-8 code starting with '\\x80' on line 2, but no encoding declared; see https://peps.python.org/pep-0263/ for details (codec-aliases-256.py, line 2)"
     },
     {
       "path": "src/codec-aliases-257.py",
       "bytes": "IyBjb2Rpbmc6IF9fdXRmLS04X18KdmFsdWUgPSAngCcK",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 30: invalid start byte (codec-aliases-257.py, line 0)"
     },
     {
       "path": "src/codec-aliases-258.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0tOC0tc2lnCnZhbHVlID0gJ4AnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'utf-8' codec can't decode byte 0x80 in position 31: invalid start byte (codec-aliases-258.py, line 0)"
     },
     {
       "path": "src/codec-aliases-259.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04LWV4dHJhCnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "Non-UTF-8 code starting with '\\x80' on line 2, but no encoding declared; see https://peps.python.org/pep-0263/ for details (codec-aliases-259.py, line 2)"
     },
     {
       "path": "src/codec-aliases-260.py",
       "bytes": "77u/IyBjb2Rpbmc6IHV0ZgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: utf with BOM (codec-aliases-260.py, line 1)"
     },
     {
       "path": "src/codec-aliases-261.py",
       "bytes": "77u/IyBjb2Rpbmc6IGNwNjUwMDEKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: cp65001 with BOM (codec-aliases-261.py, line 1)"
     },
     {
       "path": "src/codec-aliases-262.py",
@@ -7791,31 +8271,36 @@
       "path": "src/codec-aliases-263.py",
       "bytes": "77u/IyBjb2Rpbmc6IF9fdXRmLS04X18KcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: __utf--8__ with BOM (codec-aliases-263.py, line 1)"
     },
     {
       "path": "src/codec-aliases-264.py",
       "bytes": "77u/IyBjb2Rpbmc6IHV0Zl9fOApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: utf__8 with BOM (codec-aliases-264.py, line 1)"
     },
     {
       "path": "src/codec-aliases-265.py",
       "bytes": "77u/IyBjb2Rpbmc6IGlzb184ODU5XzEKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: iso-8859-1 with BOM (codec-aliases-265.py, line 1)"
     },
     {
       "path": "src/codec-aliases-266.py",
       "bytes": "77u/IyBjb2Rpbmc6IGxhdGluCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: latin with BOM (codec-aliases-266.py, line 1)"
     },
     {
       "path": "src/codec-aliases-267.py",
       "bytes": "77u/IyBjb2Rpbmc6IHdpbmRvd3MtMTI1MgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "encoding problem: windows-1252 with BOM (codec-aliases-267.py, line 1)"
     },
     {
       "path": "src/codec-singlebyte-0.py",
@@ -7851,7 +8336,8 @@
       "path": "src/codec-singlebyte-6.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTEyNQpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-6.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-7.py",
@@ -7882,7 +8368,8 @@
       "path": "src/codec-singlebyte-12.py",
       "bytes": "IyBjb2Rpbmc6IGNwNzc1CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-12.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-13.py",
@@ -7913,7 +8400,8 @@
       "path": "src/codec-singlebyte-18.py",
       "bytes": "IyBjb2Rpbmc6IGNwODUyCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-18.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-19.py",
@@ -7944,7 +8432,8 @@
       "path": "src/codec-singlebyte-24.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU1CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-24.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-25.py",
@@ -7975,12 +8464,14 @@
       "path": "src/codec-singlebyte-30.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU3CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-30.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-31.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU3CiMg1Qo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xd5 in position 18: character maps to \u003cundefined\u003e (codec-singlebyte-31.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-32.py",
@@ -8031,7 +8522,8 @@
       "path": "src/codec-singlebyte-41.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU4CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-41.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-42.py",
@@ -8062,7 +8554,8 @@
       "path": "src/codec-singlebyte-47.py",
       "bytes": "IyBjb2Rpbmc6IGNwODYwCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-47.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-48.py",
@@ -8098,7 +8591,8 @@
       "path": "src/codec-singlebyte-54.py",
       "bytes": "IyBjb2Rpbmc6IGNwODYxCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-54.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-55.py",
@@ -8129,7 +8623,8 @@
       "path": "src/codec-singlebyte-60.py",
       "bytes": "IyBjb2Rpbmc6IGNwODYyCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-60.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-61.py",
@@ -8160,7 +8655,8 @@
       "path": "src/codec-singlebyte-66.py",
       "bytes": "IyBjb2Rpbmc6IGNwODYzCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-66.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-67.py",
@@ -8191,7 +8687,8 @@
       "path": "src/codec-singlebyte-72.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY1CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-72.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-73.py",
@@ -8227,12 +8724,14 @@
       "path": "src/codec-singlebyte-79.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY5CnM9J4YnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-79.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-80.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY5CiMggAo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x80 in position 18: character maps to \u003cundefined\u003e (codec-singlebyte-80.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-81.py",
@@ -8247,7 +8746,8 @@
     {
       "path": "src/codec-singlebyte-83.py",
       "bytes": "IyBjb2Rpbmc6IGNzSFBSb21hbjgKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: csHPRoman8 (codec-singlebyte-83.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-84.py",
@@ -8273,12 +8773,14 @@
       "path": "src/codec-singlebyte-88.py",
       "bytes": "IyBjb2Rpbmc6IGhwX3JvbWFuOApzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-88.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-89.py",
       "bytes": "IyBjb2Rpbmc6IGhwX3JvbWFuOAojIP8K",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xff in position 22: character maps to \u003cundefined\u003e (codec-singlebyte-89.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-90.py",
@@ -8309,12 +8811,14 @@
       "path": "src/codec-singlebyte-95.py",
       "bytes": "IyBjb2Rpbmc6IGt6MTA0OApzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-95.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-96.py",
       "bytes": "IyBjb2Rpbmc6IGt6MTA0OAojIJgK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x98 in position 19: character maps to \u003cundefined\u003e (codec-singlebyte-96.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-97.py",
@@ -8335,7 +8839,8 @@
       "path": "src/codec-singlebyte-100.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19jeXJpbGxpYwpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-100.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-101.py",
@@ -8356,7 +8861,8 @@
       "path": "src/codec-singlebyte-104.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19ncmVlawpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-104.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-105.py",
@@ -8377,7 +8883,8 @@
       "path": "src/codec-singlebyte-108.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19pY2VsYW5kCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-108.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-109.py",
@@ -8408,7 +8915,8 @@
       "path": "src/codec-singlebyte-114.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19sYXRpbjIKcz0ngCcKeCA9Cg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-114.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-115.py",
@@ -8429,7 +8937,8 @@
       "path": "src/codec-singlebyte-118.py",
       "bytes": "IyBjb2Rpbmc6IG1hY190dXJraXNoCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-118.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-119.py",
@@ -8465,7 +8974,8 @@
       "path": "src/codec-singlebyte-125.py",
       "bytes": "IyBjb2Rpbmc6IHB0Y3AxNTQKcz0ngCcKeCA9Cg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-125.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-126.py",
@@ -8506,12 +9016,14 @@
       "path": "src/codec-singlebyte-133.py",
       "bytes": "IyBjb2Rpbmc6IHRpc182MjAKcz0ngCcKeCA9Cg==",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-133.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-134.py",
       "bytes": "IyBjb2Rpbmc6IHRpc182MjAKIyCgCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0xa0 in position 20: character maps to \u003cundefined\u003e (codec-singlebyte-134.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-135.py",
@@ -8527,7 +9039,8 @@
       "path": "src/codec-singlebyte-137.py",
       "bytes": "IyBjb2Rpbmc6IGNwNzIwCnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-137.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-138.py",
@@ -8543,7 +9056,8 @@
       "path": "src/codec-singlebyte-140.py",
       "bytes": "IyBjb2Rpbmc6IGNwNzM3CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-140.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-141.py",
@@ -8559,12 +9073,14 @@
       "path": "src/codec-singlebyte-143.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU2CnM9J4AnCnggPQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-143.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-144.py",
       "bytes": "IyBjb2Rpbmc6IGNwODU2CiMgmwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9b in position 18: character maps to \u003cundefined\u003e (codec-singlebyte-144.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-145.py",
@@ -8580,7 +9096,8 @@
       "path": "src/codec-singlebyte-147.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAwNgpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-147.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-148.py",
@@ -8596,12 +9113,14 @@
       "path": "src/codec-singlebyte-150.py",
       "bytes": "IyBjb2Rpbmc6IGtvaThfdApzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-150.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-151.py",
       "bytes": "IyBjb2Rpbmc6IGtvaThfdAojIIgK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x88 in position 19: character maps to \u003cundefined\u003e (codec-singlebyte-151.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-152.py",
@@ -8617,7 +9136,8 @@
       "path": "src/codec-singlebyte-154.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19jcm9hdGlhbgpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-154.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-155.py",
@@ -8633,7 +9153,8 @@
       "path": "src/codec-singlebyte-157.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19mYXJzaQpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-157.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-158.py",
@@ -8649,7 +9170,8 @@
       "path": "src/codec-singlebyte-160.py",
       "bytes": "IyBjb2Rpbmc6IG1hY19yb21hbmlhbgpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-160.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-161.py",
@@ -8665,27 +9187,32 @@
       "path": "src/codec-singlebyte-163.py",
       "bytes": "IyBjb2Rpbmc6IHBhbG1vcwpzPSeAJwp4ID0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-singlebyte-163.py, line 3)"
     },
     {
       "path": "src/codec-singlebyte-164.py",
       "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MtODUyCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: windows-852 (codec-singlebyte-164.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-165.py",
       "bytes": "IyBjb2Rpbmc6IElCTS0tODUyXwpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: IBM--852_ (codec-singlebyte-165.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-166.py",
       "bytes": "IyBjb2Rpbmc6IGlibS04NTIKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: ibm-852 (codec-singlebyte-166.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-167.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTg1OApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-858 (codec-singlebyte-167.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-168.py",
@@ -8700,12 +9227,14 @@
     {
       "path": "src/codec-singlebyte-170.py",
       "bytes": "IyBjb2Rpbmc6IG1hYy5ncmVlawpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: mac.greek (codec-singlebyte-170.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-171.py",
       "bytes": "IyBjb2Rpbmc6IHRpcy42MjAKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: tis.620 (codec-singlebyte-171.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-172.py",
@@ -8715,17 +9244,20 @@
     {
       "path": "src/codec-singlebyte-173.py",
       "bytes": "IyBjb2Rpbmc6IGtvaTgudApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: koi8.t (codec-singlebyte-173.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-174.py",
       "bytes": "IyBjb2Rpbmc6IGNzaHByb21hbjgKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cshproman8 (codec-singlebyte-174.py, line 0)"
     },
     {
       "path": "src/codec-singlebyte-175.py",
       "bytes": "IyBjb2Rpbmc6IGNwLTg3NApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp-874 (codec-singlebyte-175.py, line 0)"
     },
     {
       "path": "src/codec-full-0.py",
@@ -8745,17 +9277,20 @@
     {
       "path": "src/codec-full-3.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDg2NApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp864 (codec-full-3.py, line 0)"
     },
     {
       "path": "src/codec-full-4.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0LgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp864. (codec-full-4.py, line 0)"
     },
     {
       "path": "src/codec-full-5.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0LWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp864-extra (codec-full-5.py, line 0)"
     },
     {
       "path": "src/codec-full-6.py",
@@ -8771,481 +9306,566 @@
       "path": "src/codec-full-8.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc1CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-8.py, line 1)"
     },
     {
       "path": "src/codec-full-9.py",
       "bytes": "IyBjb2Rpbmc6IENQODc1CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-9.py, line 1)"
     },
     {
       "path": "src/codec-full-10.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3A4NzUtLQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-10.py, line 1)"
     },
     {
       "path": "src/codec-full-11.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDg3NQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp875 (codec-full-11.py, line 0)"
     },
     {
       "path": "src/codec-full-12.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc1LgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp875. (codec-full-12.py, line 0)"
     },
     {
       "path": "src/codec-full-13.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc1LWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp875-extra (codec-full-13.py, line 0)"
     },
     {
       "path": "src/codec-full-14.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc1CnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-14.py, line 1)"
     },
     {
       "path": "src/codec-full-15.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwODc1IC0qLQ0KeCA9IDENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-15.py, line 1)"
     },
     {
       "path": "src/codec-full-16.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAyNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-16.py, line 1)"
     },
     {
       "path": "src/codec-full-17.py",
       "bytes": "IyBjb2Rpbmc6IENQMTAyNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-17.py, line 1)"
     },
     {
       "path": "src/codec-full-18.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3AxMDI2LS0KcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-18.py, line 1)"
     },
     {
       "path": "src/codec-full-19.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDEwMjYKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp1026 (codec-full-19.py, line 0)"
     },
     {
       "path": "src/codec-full-20.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAyNi4KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp1026. (codec-full-20.py, line 0)"
     },
     {
       "path": "src/codec-full-21.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAyNi1leHRyYQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp1026-extra (codec-full-21.py, line 0)"
     },
     {
       "path": "src/codec-full-22.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAyNgp2YWx1ZSA9ICeAJwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-22.py, line 1)"
     },
     {
       "path": "src/codec-full-23.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwMTAyNiAtKi0NCnggPSAxDQo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-23.py, line 1)"
     },
     {
       "path": "src/codec-full-24.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-24.py, line 1)"
     },
     {
       "path": "src/codec-full-25.py",
       "bytes": "IyBjb2Rpbmc6IENQMDM3CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-25.py, line 1)"
     },
     {
       "path": "src/codec-full-26.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3AwMzctLQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-26.py, line 1)"
     },
     {
       "path": "src/codec-full-27.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDAzNwpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp037 (codec-full-27.py, line 0)"
     },
     {
       "path": "src/codec-full-28.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3LgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp037. (codec-full-28.py, line 0)"
     },
     {
       "path": "src/codec-full-29.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3LWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp037-extra (codec-full-29.py, line 0)"
     },
     {
       "path": "src/codec-full-30.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3CnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-30.py, line 1)"
     },
     {
       "path": "src/codec-full-31.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwMDM3IC0qLQ0KeCA9IDENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-31.py, line 1)"
     },
     {
       "path": "src/codec-full-32.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTE0MApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-32.py, line 1)"
     },
     {
       "path": "src/codec-full-33.py",
       "bytes": "IyBjb2Rpbmc6IENQMTE0MApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-33.py, line 1)"
     },
     {
       "path": "src/codec-full-34.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3AxMTQwLS0KcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-34.py, line 1)"
     },
     {
       "path": "src/codec-full-35.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDExNDAKcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp1140 (codec-full-35.py, line 0)"
     },
     {
       "path": "src/codec-full-36.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTE0MC4KcGFzcwo=",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp1140. (codec-full-36.py, line 0)"
     },
     {
       "path": "src/codec-full-37.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTE0MC1leHRyYQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp1140-extra (codec-full-37.py, line 0)"
     },
     {
       "path": "src/codec-full-38.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTE0MAp2YWx1ZSA9ICeAJwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-38.py, line 1)"
     },
     {
       "path": "src/codec-full-39.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwMTE0MCAtKi0NCnggPSAxDQo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-39.py, line 1)"
     },
     {
       "path": "src/codec-full-40.py",
       "bytes": "IyBjb2Rpbmc6IGNwMjczCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-40.py, line 1)"
     },
     {
       "path": "src/codec-full-41.py",
       "bytes": "IyBjb2Rpbmc6IENQMjczCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-41.py, line 1)"
     },
     {
       "path": "src/codec-full-42.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3AyNzMtLQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-42.py, line 1)"
     },
     {
       "path": "src/codec-full-43.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDI3MwpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp273 (codec-full-43.py, line 0)"
     },
     {
       "path": "src/codec-full-44.py",
       "bytes": "IyBjb2Rpbmc6IGNwMjczLgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp273. (codec-full-44.py, line 0)"
     },
     {
       "path": "src/codec-full-45.py",
       "bytes": "IyBjb2Rpbmc6IGNwMjczLWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp273-extra (codec-full-45.py, line 0)"
     },
     {
       "path": "src/codec-full-46.py",
       "bytes": "IyBjb2Rpbmc6IGNwMjczCnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-46.py, line 1)"
     },
     {
       "path": "src/codec-full-47.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwMjczIC0qLQ0KeCA9IDENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-47.py, line 1)"
     },
     {
       "path": "src/codec-full-48.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 11: character maps to \u003cundefined\u003e (codec-full-48.py, line 0)"
     },
     {
       "path": "src/codec-full-49.py",
       "bytes": "IyBjb2Rpbmc6IENQNDI0CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 16: character maps to \u003cundefined\u003e (codec-full-49.py, line 0)"
     },
     {
       "path": "src/codec-full-50.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3A0MjQtLQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 13: character maps to \u003cundefined\u003e (codec-full-50.py, line 0)"
     },
     {
       "path": "src/codec-full-51.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDQyNApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp424 (codec-full-51.py, line 0)"
     },
     {
       "path": "src/codec-full-52.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0LgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp424. (codec-full-52.py, line 0)"
     },
     {
       "path": "src/codec-full-53.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0LWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp424-extra (codec-full-53.py, line 0)"
     },
     {
       "path": "src/codec-full-54.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0CnZhbHVlID0gJ4AnCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 11: character maps to \u003cundefined\u003e (codec-full-54.py, line 0)"
     },
     {
       "path": "src/codec-full-55.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwNDI0IC0qLQ0KeCA9IDENCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x73 in position 4: character maps to \u003cundefined\u003e (codec-full-55.py, line 0)"
     },
     {
       "path": "src/codec-full-56.py",
       "bytes": "IyBjb2Rpbmc6IGNwNTAwCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-56.py, line 1)"
     },
     {
       "path": "src/codec-full-57.py",
       "bytes": "IyBjb2Rpbmc6IENQNTAwCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-57.py, line 1)"
     },
     {
       "path": "src/codec-full-58.py",
       "bytes": "IyBjb2Rpbmc6IF8tY3A1MDAtLQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-58.py, line 1)"
     },
     {
       "path": "src/codec-full-59.py",
       "bytes": "IyBjb2Rpbmc6IC5jcDUwMApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: .cp500 (codec-full-59.py, line 0)"
     },
     {
       "path": "src/codec-full-60.py",
       "bytes": "IyBjb2Rpbmc6IGNwNTAwLgpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp500. (codec-full-60.py, line 0)"
     },
     {
       "path": "src/codec-full-61.py",
       "bytes": "IyBjb2Rpbmc6IGNwNTAwLWV4dHJhCnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: cp500-extra (codec-full-61.py, line 0)"
     },
     {
       "path": "src/codec-full-62.py",
       "bytes": "IyBjb2Rpbmc6IGNwNTAwCnZhbHVlID0gJ4AnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-62.py, line 1)"
     },
     {
       "path": "src/codec-full-63.py",
       "bytes": "IyB0ZXN0DQojIC0qLSBjb2Rpbmc6IGNwNTAwIC0qLQ0KeCA9IDENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-63.py, line 1)"
     },
     {
       "path": "src/codec-full-64.py",
       "bytes": "IyBjb2Rpbmc6IDAzNwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-64.py, line 1)"
     },
     {
       "path": "src/codec-full-65.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMDM3CnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-65.py, line 1)"
     },
     {
       "path": "src/codec-full-66.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jYQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-66.py, line 1)"
     },
     {
       "path": "src/codec-full-67.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9ubApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-67.py, line 1)"
     },
     {
       "path": "src/codec-full-68.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF91cwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-68.py, line 1)"
     },
     {
       "path": "src/codec-full-69.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF93dApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-69.py, line 1)"
     },
     {
       "path": "src/codec-full-70.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAzNwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-70.py, line 1)"
     },
     {
       "path": "src/codec-full-71.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAzOQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-71.py, line 1)"
     },
     {
       "path": "src/codec-full-72.py",
       "bytes": "IyBjb2Rpbmc6IDEwMjYKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-72.py, line 1)"
     },
     {
       "path": "src/codec-full-73.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMTAyNgpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-73.py, line 1)"
     },
     {
       "path": "src/codec-full-74.py",
       "bytes": "IyBjb2Rpbmc6IGlibTEwMjYKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-74.py, line 1)"
     },
     {
       "path": "src/codec-full-75.py",
       "bytes": "IyBjb2Rpbmc6IDExNDAKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-75.py, line 1)"
     },
     {
       "path": "src/codec-full-76.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDExNDAKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-76.py, line 1)"
     },
     {
       "path": "src/codec-full-77.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMDExNDAKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-77.py, line 1)"
     },
     {
       "path": "src/codec-full-78.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY191c18zN19ldXJvCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-78.py, line 1)"
     },
     {
       "path": "src/codec-full-79.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAxMTQwCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-79.py, line 1)"
     },
     {
       "path": "src/codec-full-80.py",
       "bytes": "IyBjb2Rpbmc6IGlibTExNDAKcGFzcwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-80.py, line 1)"
     },
     {
       "path": "src/codec-full-81.py",
       "bytes": "IyBjb2Rpbmc6IDI3MwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-81.py, line 1)"
     },
     {
       "path": "src/codec-full-82.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMjczCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-82.py, line 1)"
     },
     {
       "path": "src/codec-full-83.py",
       "bytes": "IyBjb2Rpbmc6IGlibTI3MwpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-83.py, line 1)"
     },
     {
       "path": "src/codec-full-84.py",
       "bytes": "IyBjb2Rpbmc6IDQyNApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 14: character maps to \u003cundefined\u003e (codec-full-84.py, line 0)"
     },
     {
       "path": "src/codec-full-85.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtNDI0CnBhc3MK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x73 in position 11: character maps to \u003cundefined\u003e (codec-full-85.py, line 0)"
     },
     {
       "path": "src/codec-full-86.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9oZQpwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 18: character maps to \u003cundefined\u003e (codec-full-86.py, line 0)"
     },
     {
       "path": "src/codec-full-87.py",
       "bytes": "IyBjb2Rpbmc6IGlibTQyNApwYXNzCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 17: character maps to \u003cundefined\u003e (codec-full-87.py, line 0)"
     },
     {
       "path": "src/codec-full-88.py",
       "bytes": "IyBjb2Rpbmc6IDUwMApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-88.py, line 1)"
     },
     {
       "path": "src/codec-full-89.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtNTAwCnBhc3MK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-89.py, line 1)"
     },
     {
       "path": "src/codec-full-90.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9iZQpwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-90.py, line 1)"
     },
     {
       "path": "src/codec-full-91.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jaApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-91.py, line 1)"
     },
     {
       "path": "src/codec-full-92.py",
       "bytes": "IyBjb2Rpbmc6IGlibTUwMApwYXNzCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-92.py, line 1)"
     },
     {
       "path": "src/codec-full-93.py",
@@ -9266,7 +9886,8 @@
       "path": "src/codec-full-96.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0Cng9MSAlIDIK",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "invalid character '٪' (U+066A) (codec-full-96.py, line 2)"
     },
     {
       "path": "src/codec-full-97.py",
@@ -9276,19 +9897,22 @@
     {
       "path": "src/codec-full-98.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0Cng9J5snCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9b in position 19: character maps to \u003cundefined\u003e (codec-full-98.py, line 0)"
     },
     {
       "path": "src/codec-full-99.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0Cng9MQp5PQo=",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-full-99.py, line 3)"
     },
     {
       "path": "src/codec-full-100.py",
       "bytes": "IyBjb2Rpbmc6IGlibTg2NAp4PTEgJSAyCg==",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "invalid character '٪' (U+066A) (codec-full-100.py, line 2)"
     },
     {
       "path": "src/codec-full-101.py",
@@ -9298,107 +9922,125 @@
     {
       "path": "src/codec-full-102.py",
       "bytes": "IyBjb2Rpbmc6IGlibTg2NAp4PSebJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9b in position 20: character maps to \u003cundefined\u003e (codec-full-102.py, line 0)"
     },
     {
       "path": "src/codec-full-103.py",
       "bytes": "IyBjb2Rpbmc6IGlibTg2NAp4PTEKeT0K",
       "valid": false,
-      "line": 3
+      "line": 3,
+      "error": "invalid syntax (codec-full-103.py, line 3)"
     },
     {
       "path": "src/codec-full-104.py",
       "bytes": "IyBjb2Rpbmc6IENQNDI0Cng9MSAlIDIK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-104.py, line 1)"
     },
     {
       "path": "src/codec-full-105.py",
       "bytes": "IyBjb2Rpbmc6IENQNDI0Cng9JyUnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-105.py, line 1)"
     },
     {
       "path": "src/codec-full-106.py",
       "bytes": "IyBjb2Rpbmc6IENQNDI0Cng9J5snCg==",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9b in position 19: character maps to \u003cundefined\u003e (codec-full-106.py, line 0)"
     },
     {
       "path": "src/codec-full-107.py",
       "bytes": "IyBjb2Rpbmc6IENQNDI0Cng9MQp5PQo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-107.py, line 1)"
     },
     {
       "path": "src/codec-full-108.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAp4PTEgJSAyCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-108.py, line 1)"
     },
     {
       "path": "src/codec-full-109.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAp4PSclJwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-109.py, line 1)"
     },
     {
       "path": "src/codec-full-110.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAp4PSebJwo=",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x9b in position 17: character maps to \u003cundefined\u003e (codec-full-110.py, line 0)"
     },
     {
       "path": "src/codec-full-111.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAp4PTEKeT0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-111.py, line 1)"
     },
     {
       "path": "src/codec-full-112.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3Cng9MSAlIDIK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-112.py, line 1)"
     },
     {
       "path": "src/codec-full-113.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3Cng9JyUnCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-113.py, line 1)"
     },
     {
       "path": "src/codec-full-114.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3Cng9J5snCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-114.py, line 1)"
     },
     {
       "path": "src/codec-full-115.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3Cng9MQp5PQo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-115.py, line 1)"
     },
     {
       "path": "src/codec-full-116.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpYy5jcC51cwp4PTEgJSAyCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-116.py, line 1)"
     },
     {
       "path": "src/codec-full-117.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpYy5jcC51cwp4PSclJwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-117.py, line 1)"
     },
     {
       "path": "src/codec-full-118.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpYy5jcC51cwp4PSebJwo=",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-118.py, line 1)"
     },
     {
       "path": "src/codec-full-119.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpYy5jcC51cwp4PTEKeT0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+0083 (codec-full-119.py, line 1)"
     },
     {
       "path": "src/codec-full-120.py",
@@ -9419,387 +10061,460 @@
       "path": "src/codec-full-123.py",
       "bytes": "CiMgY29kaW5nOiBjcDAzNwp4PTEK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-123.py, line 1)"
     },
     {
       "path": "src/codec-full-124.py",
       "bytes": "DQojIGNvZGluZzogY3AwMzcNCng9MQ0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-124.py, line 1)"
     },
     {
       "path": "src/codec-full-125.py",
       "bytes": "DSMgY29kaW5nOiBjcDAzNw14PTEN",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-125.py, line 1)"
     },
     {
       "path": "src/codec-full-126.py",
       "bytes": "CiMgY29kaW5nOiBjcDg3NQp4PTEK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-126.py, line 1)"
     },
     {
       "path": "src/codec-full-127.py",
       "bytes": "DQojIGNvZGluZzogY3A4NzUNCng9MQ0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-127.py, line 1)"
     },
     {
       "path": "src/codec-full-128.py",
       "bytes": "DSMgY29kaW5nOiBjcDg3NQ14PTEN",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-128.py, line 1)"
     },
     {
       "path": "src/codec-full-129.py",
       "bytes": "CiMgY29kaW5nOiBjcDEwMjYKeD0xCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-129.py, line 1)"
     },
     {
       "path": "src/codec-full-130.py",
       "bytes": "DQojIGNvZGluZzogY3AxMDI2DQp4PTENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-130.py, line 1)"
     },
     {
       "path": "src/codec-full-131.py",
       "bytes": "DSMgY29kaW5nOiBjcDEwMjYNeD0xDQ==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-131.py, line 1)"
     },
     {
       "path": "src/codec-full-132.py",
       "bytes": "CiMgY29kaW5nOiBjcDExNDAKeD0xCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-132.py, line 1)"
     },
     {
       "path": "src/codec-full-133.py",
       "bytes": "DQojIGNvZGluZzogY3AxMTQwDQp4PTENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-133.py, line 1)"
     },
     {
       "path": "src/codec-full-134.py",
       "bytes": "DSMgY29kaW5nOiBjcDExNDANeD0xDQ==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-134.py, line 1)"
     },
     {
       "path": "src/codec-full-135.py",
       "bytes": "CiMgY29kaW5nOiBjcDI3Mwp4PTEK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-135.py, line 1)"
     },
     {
       "path": "src/codec-full-136.py",
       "bytes": "DQojIGNvZGluZzogY3AyNzMNCng9MQ0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-136.py, line 1)"
     },
     {
       "path": "src/codec-full-137.py",
       "bytes": "DSMgY29kaW5nOiBjcDI3Mw14PTEN",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-137.py, line 1)"
     },
     {
       "path": "src/codec-full-138.py",
       "bytes": "CiMgY29kaW5nOiBjcDQyNAp4PTEK",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 12: character maps to \u003cundefined\u003e (codec-full-138.py, line 0)"
     },
     {
       "path": "src/codec-full-139.py",
       "bytes": "DQojIGNvZGluZzogY3A0MjQNCng9MQ0K",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 12: character maps to \u003cundefined\u003e (codec-full-139.py, line 0)"
     },
     {
       "path": "src/codec-full-140.py",
       "bytes": "DSMgY29kaW5nOiBjcDQyNA14PTEN",
-      "valid": false
+      "valid": false,
+      "error": "'charmap' codec can't decode byte 0x70 in position 12: character maps to \u003cundefined\u003e (codec-full-140.py, line 0)"
     },
     {
       "path": "src/codec-full-141.py",
       "bytes": "CiMgY29kaW5nOiA0MjQKeD0xCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-141.py, line 1)"
     },
     {
       "path": "src/codec-full-142.py",
       "bytes": "DQojIGNvZGluZzogNDI0DQp4PTENCg==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-142.py, line 1)"
     },
     {
       "path": "src/codec-full-143.py",
       "bytes": "DSMgY29kaW5nOiA0MjQNeD0xDQ==",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-143.py, line 1)"
     },
     {
       "path": "src/codec-full-144.py",
       "bytes": "CiMgY29kaW5nOiBjcDUwMAp4PTEK",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-144.py, line 1)"
     },
     {
       "path": "src/codec-full-145.py",
       "bytes": "DQojIGNvZGluZzogY3A1MDANCng9MQ0K",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-145.py, line 1)"
     },
     {
       "path": "src/codec-full-146.py",
       "bytes": "DSMgY29kaW5nOiBjcDUwMA14PTEN",
       "valid": false,
-      "line": 1
+      "line": 1,
+      "error": "invalid non-printable character U+008E (codec-full-146.py, line 1)"
     },
     {
       "path": "src/codec-nul-0.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-1.py",
       "bytes": "IyBjb2Rpbmc6IDg2NAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-2.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtODY0CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-3.py",
       "bytes": "IyBjb2Rpbmc6IGlibTg2NAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-4.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0CiMACng9MQo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-5.py",
       "bytes": "IyBjb2Rpbmc6IGNwODc1CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-6.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTAyNgoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-7.py",
       "bytes": "IyBjb2Rpbmc6IDEwMjYKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-8.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMTAyNgoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-9.py",
       "bytes": "IyBjb2Rpbmc6IGlibTEwMjYKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-10.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDM3CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-11.py",
       "bytes": "IyBjb2Rpbmc6IDAzNwoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-12.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMDM3CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-13.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jYQoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-14.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9ubAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-15.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF91cwoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-16.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF93dAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-17.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAzNwoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-18.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAzOQoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-19.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTE0MAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-20.py",
       "bytes": "IyBjb2Rpbmc6IDExNDAKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-21.py",
       "bytes": "IyBjb2Rpbmc6IGNwMDExNDAKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-22.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMDExNDAKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-23.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY191c18zN19ldXJvCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-24.py",
       "bytes": "IyBjb2Rpbmc6IGlibTAxMTQwCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-25.py",
       "bytes": "IyBjb2Rpbmc6IGlibTExNDAKAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-26.py",
       "bytes": "IyBjb2Rpbmc6IGNwMjczCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-27.py",
       "bytes": "IyBjb2Rpbmc6IDI3MwoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-28.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtMjczCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-29.py",
       "bytes": "IyBjb2Rpbmc6IGlibTI3MwoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-30.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-31.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-32.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtNDI0CgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-33.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9oZQoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-34.py",
       "bytes": "IyBjb2Rpbmc6IGlibTQyNAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-35.py",
       "bytes": "IyBjb2Rpbmc6IDQyNAojAAp4PTEK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-36.py",
       "bytes": "IyBjb2Rpbmc6IGNwNTAwCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-37.py",
       "bytes": "IyBjb2Rpbmc6IDUwMAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-38.py",
       "bytes": "IyBjb2Rpbmc6IGNzaWJtNTAwCgAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-39.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9iZQoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-40.py",
       "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jaAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-41.py",
       "bytes": "IyBjb2Rpbmc6IGlibTUwMAoACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-42.py",
       "bytes": "AA==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-43.py",
       "bytes": "eD0ACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-44.py",
       "bytes": "eD0xCiMgAAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-45.py",
       "bytes": "aWYgOgoA",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-46.py",
       "bytes": "77u/AA==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-47.py",
       "bytes": "/wA=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-48.py",
       "bytes": "eD0nACc=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-49.py",
@@ -9809,63 +10524,75 @@
     {
       "path": "src/codec-nul-50.py",
       "bytes": "IyBjb2Rpbmc6IHVua25vd24KeD0xCg==",
-      "valid": false
+      "valid": false,
+      "error": "unknown encoding: unknown (codec-nul-50.py, line 0)"
     },
     {
       "path": "src/codec-nul-51.py",
       "bytes": "eD0xCmlmIDoK",
       "valid": false,
-      "line": 2
+      "line": 2,
+      "error": "invalid syntax (codec-nul-51.py, line 2)"
     },
     {
       "path": "src/codec-nul-52.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi04Cng9AAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-53.py",
       "bytes": "IyBjb2Rpbmc6IHV0ZjgKeD0ACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-54.py",
       "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKeD0ACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-55.py",
       "bytes": "IyBjb2Rpbmc6IGdiawp4PQAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-56.py",
       "bytes": "IyBjb2Rpbmc6IHVua25vd24KeD0ACg==",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-57.py",
       "bytes": "IyBjb2Rpbmc6IGNwMTI1Mgp4PQAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-58.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgp4PQAK",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-59.py",
       "bytes": "IyBjb2Rpbmc6IGNwNDI0Cng9AAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-60.py",
       "bytes": "IyBjb2Rpbmc6IGNwODY0Cng9AAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     },
     {
       "path": "src/codec-nul-61.py",
       "bytes": "IyBjb2Rpbmc6IGFzY2lpCng9AAo=",
-      "valid": false
+      "valid": false,
+      "error": "source code string cannot contain null bytes"
     }
   ]
 }
