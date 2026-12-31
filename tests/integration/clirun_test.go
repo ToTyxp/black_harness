@@ -36,7 +36,7 @@ func TestCLIWriterLifetime(t *testing.T) {
 	}
 	t.Setenv("BBX_OUTPUT_PROFILE", "cli")
 	var output bytes.Buffer
-	code := cli.Run(t.Context(), []string{"bbx", "gc", root, "--apply"}, nil, &output, func(grammar.Namespace) (*container.RuntimeContainer, error) { return runtime, nil },
+	code := cli.Run(t.Context(), []string{"bbx", "gc", root, "--apply"}, nil, &output, func(context.Context, grammar.Namespace) (*container.RuntimeContainer, error) { return runtime, nil },
 		func(_ context.Context, rt *container.RuntimeContainer, args grammar.Namespace, _ io.Reader) (map[string]any, int, error) {
 			if rt != runtime || args.Values["apply"] != true || gate() != syscall.EWOULDBLOCK {
 				t.Fatal("missing writer ownership in handler")

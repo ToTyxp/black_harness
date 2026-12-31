@@ -44,7 +44,7 @@ func isolatedCLI(t *testing.T) *container.RuntimeContainer {
 func dispatchResult(t *testing.T, rt *container.RuntimeContainer, argv []string, h cli.Handler) (map[string]any, int) {
 	t.Helper()
 	var out bytes.Buffer
-	code := cli.Run(t.Context(), argv, strings.NewReader("input"), &out, func(grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }, h)
+	code := cli.Run(t.Context(), argv, strings.NewReader("input"), &out, func(context.Context, grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }, h)
 	var result map[string]any
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(argv, out.String(), err)
@@ -117,7 +117,7 @@ func TestCLIParseBeforeConstruction(t *testing.T) {
 		t.Fatal(code, out.String())
 	}
 	out.Reset()
-	if code := cli.Run(t.Context(), []string{"bbx", "review", ".", "--branch=feature"}, nil, &out, func(args grammar.Namespace) (*container.RuntimeContainer, error) {
+	if code := cli.Run(t.Context(), []string{"bbx", "review", ".", "--branch=feature"}, nil, &out, func(_ context.Context, args grammar.Namespace) (*container.RuntimeContainer, error) {
 		if args.Values["branch"] != "feature" {
 			t.Fatal(args)
 		}
@@ -157,7 +157,7 @@ func TestDispatchBrokenPipe(t *testing.T) {
 			t.Fatal(args, got)
 		}
 	}
-	build := func(grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }
+	build := func(context.Context, grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }
 	status := cli.Run(t.Context(), []string{"bbx", "status"}, nil, io.Discard, build, func(context.Context, *container.RuntimeContainer, grammar.Namespace, io.Reader) (map[string]any, int, error) {
 		return map[string]any{"invalid": make(chan int)}, 0, nil
 	})
@@ -195,7 +195,7 @@ func TestCancelScope(t *testing.T) {
 	rt := isolatedCLI(t)
 	run := func(argv []string) (int, string) {
 		var out bytes.Buffer
-		code := cli.Run(t.Context(), argv, nil, &out, func(grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }, func(ctx context.Context, _ *container.RuntimeContainer, args grammar.Namespace, _ io.Reader) (map[string]any, int, error) {
+		code := cli.Run(t.Context(), argv, nil, &out, func(context.Context, grammar.Namespace) (*container.RuntimeContainer, error) { return rt, nil }, func(ctx context.Context, _ *container.RuntimeContainer, args grammar.Namespace, _ io.Reader) (map[string]any, int, error) {
 			req := runner.NewTurnRequest(ctx, ".", ".", "fixed")
 			if req.CancelCheck == nil || req.CancelCheck() {
 				t.Fatal("unexpected initial cancellation")
@@ -223,7 +223,7 @@ func TestCLIConsumesProfileBeforeBuild(t *testing.T) {
 	rt := isolatedCLI(t)
 	t.Setenv("BBX_OUTPUT_PROFILE", "mcp")
 	var out bytes.Buffer
-	status := cli.Run(t.Context(), []string{"bbx", "wait", ".", "--branch=feat/test"}, nil, &out, func(args grammar.Namespace) (*container.RuntimeContainer, error) {
+	status := cli.Run(t.Context(), []string{"bbx", "wait", ".", "--branch=feat/test"}, nil, &out, func(_ context.Context, args grammar.Namespace) (*container.RuntimeContainer, error) {
 		if _, present := os.LookupEnv("BBX_OUTPUT_PROFILE"); present || args.Values["output_profile"] != "mcp" {
 			t.Fatal("output profile not scoped to dispatch")
 		}
@@ -234,4 +234,88 @@ func TestCLIConsumesProfileBeforeBuild(t *testing.T) {
 	if status != 0 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "feat/test") {
 		t.Fatal(status, out.String())
 	}
+}
+
+func TestCancellationThroughContainerClosures(t *testing.T) {
+	for _, argv := range [][]string{{"bbx", "review", ".", "--branch=feat/test"}, {"bbx", "run", ".", "r", "s"}} {
+		rt := isolatedCLI(t)
+		var bound func() runner.TurnRequest
+		var released bool
+		build := func(ctx context.Context, _ grammar.Namespace) (*container.RuntimeContainer, error) {
+			bound = func() runner.TurnRequest { return runner.NewTurnRequest(ctx, ".", ".", "request") }
+			if check := bound().CancelCheck; check == nil || check() {
+				t.Fatal("missing or already canceled at build")
+			}
+			return rt, nil
+		}
+		code := cli.Run(t.Context(), argv, nil, io.Discard, build, func(ctx context.Context, _ *container.RuntimeContainer, _ grammar.Namespace, _ io.Reader) (map[string]any, int, error) {
+			defer func() { released = bound().CancelCheck() }()
+			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			<-ctx.Done()
+			if !bound().CancelCheck() {
+				t.Fatal("container missed request cancellation")
+			}
+			return map[string]any{"ok": false, "reason": "turn_cancelled"}, 130, nil
+		})
+		if code != 130 || !released {
+			t.Fatal(argv, code, released)
+		}
+	}
+}
+
+func TestConstructionFailureRestoresCancellation(t *testing.T) {
+	isolatedCLI(t)
+	var observed context.Context
+	var out bytes.Buffer
+	status := cli.Run(t.Context(), []string{"bbx", "exec", ".", "--prompt-text=test"}, nil, &out, func(ctx context.Context, _ grammar.Namespace) (*container.RuntimeContainer, error) {
+		observed = ctx
+		return nil, errors.New("constructor failed")
+	}, nil)
+	if observed == nil || observed.Err() != context.Canceled || status != 1 || !strings.Contains(out.String(), "constructor failed") {
+		t.Fatal(observed, status, out.String())
+	}
+	parent := t.Context()
+	status = cli.Run(parent, []string{"bbx", "status"}, nil, io.Discard, func(ctx context.Context, _ grammar.Namespace) (*container.RuntimeContainer, error) {
+		if ctx != parent {
+			t.Fatal("signal context leaked to status")
+		}
+		return nil, errors.New("status failed")
+	}, nil)
+	if status != 1 {
+		t.Fatal(status)
+	}
+}
+
+func TestLeadCancellationReleasesBinding(t *testing.T) {
+	rt := isolatedCLI(t)
+	path := filepath.Join(rt.ConfigDir, "relay.lock")
+	lock := func() *os.File {
+		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		return file
+	}
+	var out bytes.Buffer
+	code := cli.Run(t.Context(), []string{"bbx", "lead", ".", "--tier=flash", "--branch=feat/demo"}, nil, &out, func(ctx context.Context, _ grammar.Namespace) (*container.RuntimeContainer, error) {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		<-ctx.Done()
+		return rt, nil
+	}, func(ctx context.Context, _ *container.RuntimeContainer, _ grammar.Namespace, _ io.Reader) (map[string]any, int, error) {
+		file := lock()
+		defer file.Close()
+		return nil, 1, ctx.Err()
+	})
+	if code != 143 || out.Len() != 0 {
+		t.Fatal(code, out.String())
+	}
+	lock().Close()
 }

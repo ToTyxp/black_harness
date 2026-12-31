@@ -50,18 +50,7 @@ func handle(ctx context.Context, rt *container.RuntimeContainer, args grammar.Na
 			defer lock.Close()
 		}
 	}
-	if !cancelOnTerm(args.Command) {
-		return dispatch(ctx, rt, args, in)
-	}
-	cancelCtx, restore := signal.NotifyContext(ctx, syscall.SIGTERM)
-	defer restore()
-	turnCtx := runner.WithTurnCancelCheck(cancelCtx, func() bool { return cancelCtx.Err() != nil })
-	payload, code, err := dispatch(turnCtx, rt, args, in)
-	if args.Command == "lead" && turnCtx.Err() != nil {
-		// Return only after the relay has unwound, while its binding is still owned.
-		return nil, 128 + int(syscall.SIGTERM), nil
-	}
-	return payload, code, err
+	return dispatch(ctx, rt, args, in)
 }
 
 func rejectionRequired(err *vocab.BbxError, decoded bool) bool {
@@ -143,7 +132,7 @@ func emit(out io.Writer, payload map[string]any, profile, command string, status
 
 // Run accepts a complete argv including the executable name. Help and invalid
 // options return before constructing the runtime or opening any writer lock.
-func Run(ctx context.Context, argv []string, in io.Reader, out io.Writer, build func(grammar.Namespace) (*container.RuntimeContainer, error), dispatch Handler) int {
+func Run(ctx context.Context, argv []string, in io.Reader, out io.Writer, build func(context.Context, grammar.Namespace) (*container.RuntimeContainer, error), dispatch Handler) int {
 	profile, err := runtimeenv.ConsumeOutputProfile(nil)
 	command := "error"
 	var args grammar.Namespace
@@ -171,13 +160,19 @@ func Run(ctx context.Context, argv []string, in io.Reader, out io.Writer, build 
 		}
 	}
 	if err == nil {
+		if cancelOnTerm(command) {
+			cancelCtx, restore := signal.NotifyContext(ctx, syscall.SIGTERM)
+			defer restore()
+			ctx = runner.WithTurnCancelCheck(cancelCtx, func() bool { return cancelCtx.Err() != nil })
+		}
 		args.Values["output_profile"] = profile
-		rt, err = build(args)
-	}
-	if err == nil {
-		payload, code, err = handle(ctx, rt, args, in, dispatch)
-		if command == "lead" && payload == nil && code == 128+int(syscall.SIGTERM) {
-			return code
+		rt, err = build(ctx, args)
+		if err == nil {
+			payload, code, err = handle(ctx, rt, args, in, dispatch)
+		}
+		// The relay unwinds its binding before the command exits on SIGTERM.
+		if command == "lead" && ctx.Err() != nil {
+			return 128 + int(syscall.SIGTERM)
 		}
 	}
 	if err != nil {
