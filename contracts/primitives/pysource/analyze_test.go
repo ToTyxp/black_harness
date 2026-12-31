@@ -1,11 +1,12 @@
 package pysource_test
 
 import (
-	"bbx-go/contracts/primitives/pysource"
 	"encoding/json"
 	"os"
 	"strings"
 	"testing"
+
+	"bbx-go/contracts/primitives/pysource"
 )
 
 func TestPythonSourceContract(t *testing.T) {
@@ -18,6 +19,12 @@ func TestPythonSourceContract(t *testing.T) {
 			Path, Source, Function string
 			Valid                  bool
 			Line, CC               int
+		}
+		Encodings []struct {
+			Path  string
+			Bytes []byte
+			Valid bool
+			Line  int
 		}
 	}
 	if err = json.Unmarshal(raw, &samples); err != nil || len(samples.Cases) == 0 {
@@ -41,11 +48,22 @@ func TestPythonSourceContract(t *testing.T) {
 			}
 		})
 	}
+	for _, c := range samples.Encodings {
+		t.Run(c.Path, func(t *testing.T) {
+			err := pysource.CheckPythonSyntaxBatch(map[string][]byte{c.Path: c.Bytes})
+			if (err == nil) != c.Valid {
+				t.Fatalf("expected valid=%t, got %v", c.Valid, err)
+			}
+			if err != nil && err.(*pysource.SyntaxError).Line != c.Line {
+				t.Fatalf("want line %d, got %v", c.Line, err)
+			}
+		})
+	}
 }
 
 func TestPythonStructuralFailures(t *testing.T) {
 	for _, source := range []string{
-		"\x00", "\xff", "x=\\a", "$", "'''no end", " unexpected", "if x:\n    y=\n", "def f(): if x: pass",
+		"\x00", "\xff", "\n\n#coding:latin1\nvalue='\xff'", "x=\\a", "$", "'''no end", " unexpected", "if x:\n    y=\n", "def f(): if x: pass",
 		"def f():\n    if True: return 1\n  return 2", "else: pass", "try: pass", "@x",
 		"if: pass", "try x: pass", "class: pass", "for x: pass", "def x: pass", "def f(,): pass",
 		"def f() ->: pass", "def f() 123: pass", "def f(1): pass", "x;;y", "a b", "f(=x)", "a = = 1",

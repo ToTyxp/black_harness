@@ -15,7 +15,11 @@ func CheckPythonSyntaxBatch(files map[string][]byte) error {
 		if !strings.HasSuffix(path, ".py") {
 			continue
 		}
-		if _, err := analyze(string(files[path]), true); err != nil {
+		source, err := decodeSource(files[path])
+		if err == nil {
+			_, err = analyze(source, true)
+		}
+		if err != nil {
 			err.Filename = path
 			return err
 		}

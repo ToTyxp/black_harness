@@ -99,11 +99,22 @@ func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError
 // Logical newlines inside brackets, strings, or explicit continuations must
 // not open a new suite. Token line numbers retain the original physical line.
 func scan(source string) ([]statement, *SyntaxError) {
-	if !utf8.ValidString(source) || strings.IndexByte(source, 0) >= 0 {
+	if strings.IndexByte(source, 0) >= 0 {
 		return nil, invalid(1, "expected UTF-8 source without NUL")
 	}
 	source = strings.TrimPrefix(source, "\uFEFF")
-	chars := []rune(strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n"))
+	source = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n")
+	if !utf8.ValidString(source) {
+		line := 1
+		for row := range strings.Lines(source) {
+			if !utf8.ValidString(row) {
+				break
+			}
+			line++
+		}
+		return nil, invalid(line, "invalid UTF-8 source")
+	}
+	chars := []rune(source)
 	var lines []statement
 	var current statement
 	var stack []token

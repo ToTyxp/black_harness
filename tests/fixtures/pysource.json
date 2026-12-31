@@ -1007,5 +1007,57 @@
   "oracle": [
     "contracts.primitives.batch_edits.check_python_syntax_batch",
     "contracts.primitives.source_metrics.collect_hotspot_advisories(max_file_lines=0, max_function_cc=1, max_items=1)"
+  ],
+  "encodings": [
+    {
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKdmFsdWU9IukiCg==",
+      "path": "src/encoding0.py",
+      "valid": true
+    },
+    {
+      "bytes": "IyBjb21tZW50CiMgZW5jb2Rpbmc9SVNPXzg4NTktMQp2YWx1ZT0n/ycK",
+      "path": "src/encoding1.py",
+      "valid": true
+    },
+    {
+      "bytes": "I2NvZGluZz1sYXRpbjEKd29yZD0n+CcK",
+      "path": "src/encoding2.py",
+      "valid": true
+    },
+    {
+      "bytes": "eD0xCiMgY29kaW5nOiBsYXRpbi0xCnZhbHVlPSfpJwo=",
+      "line": 3,
+      "path": "src/encoding3.py",
+      "valid": false
+    },
+    {
+      "bytes": "77u/I2NvZGluZz1sYXRpbi0xCng9MQo=",
+      "line": 1,
+      "path": "src/encoding4.py",
+      "valid": false
+    },
+    {
+      "bytes": "CiMgY29kaW5nOiB1dGYtOAp4PSf/Jwo=",
+      "line": 3,
+      "path": "src/encoding5.py",
+      "valid": false
+    },
+    {
+      "bytes": "IyBjb2Rpbmc9bGF0aW4xDQp5PSfhJw0K",
+      "path": "src/encoding6.py",
+      "valid": true
+    },
+    {
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKaWYgOiBicm9rZW4K",
+      "line": 2,
+      "path": "src/encoding7.py",
+      "valid": false
+    },
+    {
+      "bytes": "YSA9IDENcHJpbnQoJ/8nKQ0=",
+      "line": 2,
+      "path": "src/encoding8.py",
+      "valid": false
+    }
   ]
 }
