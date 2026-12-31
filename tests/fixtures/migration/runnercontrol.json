@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/runner.py"
+  ],
+  "fixture": "tests/fixtures/runnercontrol.json",
+  "contract": "TestRunnerControl",
+  "integration": "tests/integration/runnercontrol_test.go"
+}

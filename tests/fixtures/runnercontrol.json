@@ -1,0 +1,32 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "interrupt": {
+        "confirmed": false,
+        "reason": "binding_unknown",
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "unstarted": null
+      },
+      "confirm": {
+        "confirmed": false,
+        "reason": "pool_unavailable",
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "unstarted": null
+      },
+      "recorded": {
+        "confirmed": false,
+        "reason": "binding_unknown",
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null,
+        "unstarted": null
+      },
+      "drained": true
+    }
+  ]
+}
