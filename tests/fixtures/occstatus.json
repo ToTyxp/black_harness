@@ -1,0 +1,139 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "instance": {
+    "instance_id": "inst",
+    "target_ref": "refs/heads/feat/task",
+    "contract_version": 1,
+    "contract": {
+      "protect": [
+        "docs/**"
+      ]
+    },
+    "reviews": []
+  },
+  "merge": {
+    "verified_sha": "abc",
+    "target_ref": "refs/heads/feat/past",
+    "main_after": "after",
+    "merged_at": "2026-01-01",
+    "run_ids": [
+      "last"
+    ]
+  },
+  "cases": [
+    {
+      "branch": null,
+      "history": true,
+      "expected": {
+        "branches": [
+          {
+            "branch": "feat/task",
+            "target_ref": "refs/heads/feat/task",
+            "instance_id": "inst",
+            "contract_version": 1,
+            "coordinator": "agy",
+            "open_leases": [],
+            "delegations": [],
+            "frozen_model": null,
+            "max_effort": null,
+            "max_attempts": null,
+            "max_parallel": null,
+            "deadline_ts": null,
+            "head_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "main_base_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "configured": true,
+            "base_ref": "refs/heads/main",
+            "base_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "plan": null,
+            "goal": "",
+            "gate": "",
+            "protect": [
+              "docs/**"
+            ],
+            "review_status": "UNREVIEWED",
+            "latest_review": null
+          }
+        ],
+        "runs": [],
+        "total_runs": 0,
+        "merges": [
+          {
+            "verified_sha": "abc",
+            "target_ref": "refs/heads/feat/past",
+            "dest_ref": "refs/heads/main",
+            "main_after": "after",
+            "merged_at": "2026-01-01",
+            "runs": [
+              "last"
+            ]
+          }
+        ],
+        "total_merges": 1
+      }
+    },
+    {
+      "branch": "task",
+      "history": false,
+      "expected": {
+        "branches": [
+          {
+            "branch": "feat/task",
+            "target_ref": "refs/heads/feat/task",
+            "instance_id": "inst",
+            "contract_version": 1,
+            "coordinator": "agy",
+            "open_leases": [],
+            "delegations": [],
+            "frozen_model": null,
+            "max_effort": null,
+            "max_attempts": null,
+            "max_parallel": null,
+            "deadline_ts": null,
+            "head_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "main_base_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "configured": true,
+            "base_ref": "refs/heads/main",
+            "base_sha": "5ce00517da2eacd66aa60df8bcf760c60c2700e1",
+            "plan": null,
+            "goal": "",
+            "gate": "",
+            "protect": [
+              "docs/**"
+            ],
+            "review_status": "UNREVIEWED",
+            "latest_review": null
+          }
+        ]
+      }
+    },
+    {
+      "branch": "absent",
+      "history": false,
+      "expected": {
+        "branches": []
+      }
+    },
+    {
+      "branch": "absent",
+      "history": true,
+      "expected": {
+        "branches": [],
+        "runs": [],
+        "total_runs": 0,
+        "merges": [
+          {
+            "verified_sha": "abc",
+            "target_ref": "refs/heads/feat/past",
+            "dest_ref": "refs/heads/main",
+            "main_after": "after",
+            "merged_at": "2026-01-01",
+            "runs": [
+              "last"
+            ]
+          }
+        ],
+        "total_merges": 1
+      }
+    }
+  ]
+}
