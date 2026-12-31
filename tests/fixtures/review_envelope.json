@@ -1,0 +1,127 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "child",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "branch": "feat/tree",
+        "diff_stat": "2 files changed",
+        "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "multi_agent": true,
+        "objective": {
+          "branch_goal": "Deliver feature",
+          "objective_binding": "full_plan",
+          "plan": "/plan",
+          "plan_role": "primary"
+        },
+        "preflight_checks": {
+          "head_verified": true,
+          "ok": true
+        },
+        "review_mode": "trunk_final",
+        "scope": {
+          "changed_files": [
+            "a.py",
+            "b.py"
+          ],
+          "diff_range": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...cccccccccccccccccccccccccccccccccccccccc",
+          "diff_scope": "full_plan_grouped_by_children",
+          "merged_children": [
+            {
+              "changed_files": [
+                "a.py"
+              ],
+              "child_ref": "refs/heads/feat/tree--a",
+              "parent_after": "cccccccccccccccccccccccccccccccccccccccc",
+              "parent_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "changed_files": [
+                "b.py"
+              ],
+              "child_ref": "refs/heads/feat/tree--b",
+              "parent_after": "cccccccccccccccccccccccccccccccccccccccc",
+              "parent_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "prior_review": "/prior",
+          "trunk_direct_commit_files": []
+        }
+      }
+    },
+    {
+      "name": "sync",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "branch": "feat/tree",
+        "diff_stat": "2 files changed",
+        "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "multi_agent": false,
+        "objective": {
+          "branch_goal": "Deliver feature",
+          "objective_binding": "frozen",
+          "plan": "/plan",
+          "plan_role": "primary"
+        },
+        "preflight_checks": {
+          "head_verified": true,
+          "ok": true
+        },
+        "review_mode": "gate_only_skip",
+        "scope": {
+          "changed_files": [
+            "a.py",
+            "b.py"
+          ],
+          "diff_range": "dddddddddddddddddddddddddddddddddddddddd...cccccccccccccccccccccccccccccccccccccccc",
+          "diff_scope": "none",
+          "prior_review": "/prior"
+        }
+      }
+    },
+    {
+      "name": "focus",
+      "result": {
+        "base_ref": "refs/heads/main",
+        "base_refresh_only": false,
+        "base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "branch": "feat/tree",
+        "diff_stat": "2 files changed",
+        "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_base_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "multi_agent": false,
+        "objective": {
+          "branch_goal": "Deliver feature",
+          "focus": "全量复审",
+          "objective_binding": "prior_issues_and_delta",
+          "plan": "/plan",
+          "plan_role": "primary"
+        },
+        "preflight_checks": {
+          "head_verified": true,
+          "ok": true
+        },
+        "review_mode": "incremental",
+        "scope": {
+          "changed_files": [
+            "a.py"
+          ],
+          "diff_range": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccccccccccccccccccccccccccccccccccc",
+          "diff_scope": "prior_to_head",
+          "prior_review": "/prior",
+          "prior_reviewed_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      }
+    }
+  ],
+  "source": "boxes.review_engine.envelope.build_envelope"
+}

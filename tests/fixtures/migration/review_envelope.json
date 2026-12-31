@@ -1,0 +1,8 @@
+{
+  "package":"boxes/review_engine",
+  "suite":"review-engine",
+  "source":["boxes/review_engine/envelope.py"],
+  "fixture":"tests/fixtures/review_envelope.json",
+  "contract":"TestReviewEnvelope",
+  "integration":"tests/integration/review_envelope_test.go"
+}
