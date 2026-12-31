@@ -1,0 +1,33 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "repo",
+      "value": "repo"
+    },
+    {
+      "raw": "/folder name",
+      "value": "\"/folder name\""
+    },
+    {
+      "raw": "x'y",
+      "value": "\"x'y\""
+    },
+    {
+      "raw": "a\"b",
+      "value": "'a\"b'"
+    },
+    {
+      "raw": "[x]",
+      "value": "\"[x]\""
+    },
+    {
+      "raw": "a\"b'c",
+      "error": "INVALID_LOCK_VALUE"
+    },
+    {
+      "raw": "a\nb",
+      "error": "INVALID_LOCK_VALUE"
+    }
+  ]
+}
