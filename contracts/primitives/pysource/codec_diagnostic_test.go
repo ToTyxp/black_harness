@@ -24,3 +24,14 @@ func TestDeclarationDiagnostics(t *testing.T) {
 	checkSourceDiagnostic(t, "# coding: WINDOWS-1252\r\n# \x81\r\n", 0, "'charmap' codec can't decode byte 0x81 in position 25: character maps to <undefined>")
 	checkSourceDiagnostic(t, "# coding: cp424\nx=1", 0, "'charmap' codec can't decode byte 0x70 in position 11: character maps to <undefined>")
 }
+
+func TestChineseCodecDiagnostics(t *testing.T) {
+	checkSourceDiagnostic(t, "# coding: CP936\r\n# \x81", 0, "'gbk' codec can't decode byte 0x81 in position 18: illegal multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: GBK\n# \x81\x81\x81", 0, "'gbk' codec can't decode byte 0x81 in position 18: illegal multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: GB2312\n# \x80", 0, "'gb2312' codec can't decode byte 0x80 in position 19: illegal multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: BIG5\n# \xff", 0, "'big5' codec can't decode byte 0xff in position 17: illegal multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: cp950\n# \xff", 0, "'cp950' codec can't decode byte 0xff in position 18: illegal multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: gb18030_2000\r\n# \x810\r\n", 0, "'gb18030' codec can't decode bytes in position 25-27: incomplete multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: gb18030\n# \xff0", 0, "'gb18030' codec can't decode bytes in position 20-22: incomplete multibyte sequence")
+	checkSourceDiagnostic(t, "# coding: gb18030\n# \x810\x80", 0, "'gb18030' codec can't decode byte 0x81 in position 20: illegal multibyte sequence")
+}

@@ -98,7 +98,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			return decodeWide(raw, binary.BigEndian)
 		case "ascii":
 			if pos := strings.IndexFunc(text, func(r rune) bool { return r > 127 }); pos >= 0 {
-				return "", codecByteError(name, raw, pos, "ordinal not in range(128)")
+				return "", codecDecodeError(name, raw, pos, 1, "ordinal not in range(128)")
 			}
 			return text, nil
 		case "latin-1":
@@ -126,7 +126,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 				r = table[i]
 			}
 			if r == '\uFFFD' {
-				return "", codecByteError("charmap", raw, pos, "character maps to <undefined>")
+				return "", codecDecodeError("charmap", raw, pos, 1, "character maps to <undefined>")
 			}
 			decoded.WriteRune(r)
 		}

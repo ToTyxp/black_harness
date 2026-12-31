@@ -46,11 +46,15 @@ func gbPointer(data []byte) int {
 	return hi*1260 + lo
 }
 
+func (page chinesePage) quadPrefix(data []byte) bool {
+	return page.quads != nil && len(data) >= 2 && asciiDigit(rune(data[1]))
+}
+
 func (page chinesePage) multibyte(data []byte) (rune, int) {
 	if len(data) < 2 {
 		return -1, 0
 	}
-	if page.quads != nil && asciiDigit(rune(data[1])) {
+	if page.quadPrefix(data) {
 		if len(data) < 4 || !gbLead(data[0]) || !gbLead(data[2]) || !asciiDigit(rune(data[3])) {
 			return -1, 0
 		}
@@ -67,6 +71,7 @@ func (page chinesePage) multibyte(data []byte) (rune, int) {
 // Decode before tokenization. For example, the trail byte 0x5c can be
 // part of a character, not a backslash escape in the source text.
 func (page chinesePage) decode(raw []byte, name string) (string, *SyntaxError) {
+	source := raw
 	var out strings.Builder
 	for len(raw) > 0 {
 		if raw[0] < utf8.RuneSelf {
@@ -76,7 +81,13 @@ func (page chinesePage) decode(raw []byte, name string) (string, *SyntaxError) {
 		}
 		r, n := page.multibyte(raw)
 		if r < 0 {
-			return "", invalid(0, "invalid or incomplete "+name+" source")
+			index := len(source) - len(raw)
+			if page.quadPrefix(raw) {
+				if size := len(compilerBytes(raw)); size < 4 {
+					return "", codecDecodeError(name, source, index, size, "incomplete multibyte sequence")
+				}
+			}
+			return "", codecDecodeError(name, source, index, 1, "illegal multibyte sequence")
 		}
 		out.WriteRune(r)
 		raw = raw[n:]
