@@ -15,10 +15,20 @@ func publishOnce(path string, write func(string) error) error {
 	dir := filepath.Dir(path)
 	pending := filepath.Join(dir, "."+filepath.Base(path)+"-"+UUID4Hex())
 	if err := write(pending); err != nil {
-		return err
+		// The rename may have succeeded before directory sync failed.
+		// Remove only the private name allocated above and retain the original error.
+		return errors.Join(err, discardPublication(pending))
 	}
 	linkErr := os.Link(pending, path)
-	return cmp.Or(errors.Join(os.Remove(pending), atomicio.SyncDirectory(dir)), linkErr)
+	return cmp.Or(discardPublication(pending), linkErr)
+}
+
+func discardPublication(pending string) error {
+	err := os.Remove(pending)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return errors.Join(err, atomicio.SyncDirectory(filepath.Dir(pending)))
 }
 
 func publishWorkspaceID(state *State, key string) error {

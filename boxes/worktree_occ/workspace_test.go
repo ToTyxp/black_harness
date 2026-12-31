@@ -1,9 +1,11 @@
 package worktree_occ
 
 import (
+	"bbx-go/contracts/primitives/atomicio"
 	"bbx-go/contracts/primitives/runtimeenv"
 	"bbx-go/vocab"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -303,5 +305,43 @@ func TestWorkspaceOrdinaryLock(t *testing.T) {
 	}
 	if _, err := bad.Locks().PolicyLock(); err == nil {
 		t.Fatal("lock on invalid root")
+	}
+}
+
+func TestWorkspacePublishCleanupAfterSyncFailure(t *testing.T) {
+	dir := t.TempDir()
+	final := filepath.Join(dir, "workspace_id")
+	foreign := filepath.Join(dir, ".workspace_id-other")
+	for _, name := range []string{final, foreign} {
+		if err := os.WriteFile(name, []byte("prior"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	var published bool
+	var writeErr error
+	err := publishOnce(final, func(pending string) error {
+		writeErr = atomicio.WriteBytesAtomic(pending, []byte("next"), 0600)
+		_, statErr := os.Lstat(pending)
+		published = statErr == nil
+		return writeErr
+	})
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if !published || writeErr == nil || !errors.Is(err, writeErr) {
+		t.Fatalf("published=%v writeErr=%v result=%v", published, writeErr, err)
+	}
+	files, e := os.ReadDir(dir)
+	if e != nil || len(files) != 2 {
+		t.Fatalf("pending object leaked: %v, %v", files, e)
+	}
+	for _, name := range []string{final, foreign} {
+		data, e := os.ReadFile(name)
+		if e != nil || string(data) != "prior" {
+			t.Fatalf("unrelated file changed: %s bytes=%q err=%v", name, data, e)
+		}
 	}
 }
