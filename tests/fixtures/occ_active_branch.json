@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "check_active_branch, branch_configure",
+  "precondition": "No registered child worktree",
+  "cases": [
+    {
+      "target": "refs/heads/topic",
+      "op": "active",
+      "code": "CHILD_WORKTREE_REQUIRED"
+    },
+    {
+      "target": "refs/heads/topic--dep-k",
+      "op": "configure",
+      "code": "DELEGATION_MANAGED"
+    }
+  ]
+}
