@@ -1,0 +1,41 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "apply": false,
+      "applied": false,
+      "payload": {
+        "ok": true,
+        "removed": 2,
+        "archives": 1,
+        "sealed_instances": [],
+        "warnings": [],
+        "runner": {
+          "collected": "runner"
+        },
+        "relay": {
+          "collected": "relay"
+        }
+      },
+      "code": 0
+    },
+    {
+      "apply": true,
+      "applied": true,
+      "payload": {
+        "ok": true,
+        "removed": 2,
+        "archives": 1,
+        "sealed_instances": [],
+        "warnings": [],
+        "runner": {
+          "collected": "runner"
+        },
+        "relay": {
+          "collected": "relay"
+        }
+      },
+      "code": 0
+    }
+  ]
+}
