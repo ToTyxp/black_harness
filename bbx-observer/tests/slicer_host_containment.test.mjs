@@ -266,6 +266,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
             'ls -la packages && ls -R packages/sub && cat packages/sub/*.mjs',
             'test -f README.md && [ -d packages ] && echo EXISTS',
             'cat < README.md > /dev/null',
+            'rg local < README.md',
           ].join(' && '),
         } },
         { id: 'c2', name: 'run_command', arguments: {
@@ -337,6 +338,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "rg local <<< 'local'",
     'rg local <<EOF\nlocal\nEOF',
     'cd vendor || cat subrepo/nested-secret.txt',
+    "python3 <<< 'local'",
+    'cd vendor | cat subrepo/nested-secret.txt',
+    '(cd vendor); cat subrepo/nested-secret.txt',
   ];
   // Traversal and chained directory changes are indeterminate for these commands.
   const ambiguousCommands = [
@@ -360,6 +364,12 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'rg -f../foreign-repo/secret.txt README.md',
     "grep -n 'escape-link.txt' ../foreign-repo/secret.txt packages/*/*.mjs",
     'cd vendor || cat ../foreign-repo/secret.txt',
+    'grep -R SECRET < README.md',
+    'grep -fvendor/subrepo/nested-secret.txt README.md',
+    'rg -fvendor/subrepo/nested-secret.txt README.md',
+    "python3 <<< \"open('../foreign-repo/secret.txt')\"",
+    'cd vendor | cat ../foreign-repo/secret.txt',
+    '(cd vendor); cat ../foreign-repo/secret.txt',
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
