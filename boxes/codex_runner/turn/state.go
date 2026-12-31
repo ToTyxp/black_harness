@@ -66,6 +66,9 @@ type Turn struct {
 	resolved                 string
 	start                    *startCall
 	previous                 map[appserver.TurnKey]bool
+	fileChanges              map[[3]string][]any
+	completedSteps           map[[2]string]bool
+	denials                  int
 }
 
 func text(v any) string { s, _ := v.(string); return s }
@@ -148,6 +151,8 @@ func New(app RPC, request Message, options TurnOptions) (*Turn, error) {
 	}
 	t.usage = protocol.NewTurnUsage(effort, func() map[string]bool { return t.route.Snapshot().Children }, tier, optional(model), &policy.Sandbox, policy.PolicyID)
 	t.output.meta = make(map[string]messageInfo)
+	t.fileChanges = map[[3]string][]any{}
+	t.completedSteps = map[[2]string]bool{}
 	t.lastLiveness = t.usage.Started
 	return t, nil
 }
