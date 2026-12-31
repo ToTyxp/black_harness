@@ -226,3 +226,20 @@ func (t *Turn) Snapshot(public bool) Message {
 	maps.Copy(row, usage)
 	return row
 }
+
+// Budget returns the original reservation limits without sharing mutable fields.
+func (t *Turn) Budget() *runner.BudgetEnvelope {
+	if t.budget == nil {
+		return nil
+	}
+	copy := *t.budget
+	if copy.DeadlineTS != nil {
+		deadline := *copy.DeadlineTS
+		copy.DeadlineTS = &deadline
+	}
+	if copy.FrozenModel != nil {
+		model := *copy.FrozenModel
+		copy.FrozenModel = &model
+	}
+	return &copy
+}

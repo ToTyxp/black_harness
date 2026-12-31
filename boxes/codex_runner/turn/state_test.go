@@ -109,3 +109,19 @@ func TestEnvelopeIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestBudgetSnapshot(t *testing.T) {
+	if trial(t).Budget() != nil {
+		t.Fatal("invented reservation")
+	}
+	tr := withBudget(t)
+	deadline := 123.0
+	tr.budget.DeadlineTS = &deadline
+	copy := tr.Budget()
+	*copy.DeadlineTS = 0
+	*copy.FrozenModel = "changed"
+	copy.AttemptID = "changed"
+	if got := tr.Budget(); *got.DeadlineTS != 123 || *got.FrozenModel != "fixed" || got.AttemptID != "one" {
+		t.Fatal("budget mutation crossed handoff")
+	}
+}
