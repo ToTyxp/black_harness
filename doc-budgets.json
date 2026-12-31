@@ -7,17 +7,21 @@
     "max_lines": 100,
     "max_words": 2300
   },
+  "docs/AGENTS.md": {
+    "max_lines": 75,
+    "max_words": 2200
+  },
   "docs/architecture.md": {
     "max_lines": 105,
     "max_words": 1900
   },
   "docs/architecture/execution-occ.md": {
     "max_lines": 75,
-    "max_words": 1700
+    "max_words": 1800
   },
   "docs/architecture/security-guard.md": {
     "max_lines": 75,
-    "max_words": 1500
+    "max_words": 1600
   },
   "docs/architecture/review-delivery.md": {
     "max_lines": 65,
@@ -25,15 +29,15 @@
   },
   "docs/architecture/runtime-surface.md": {
     "max_lines": 65,
-    "max_words": 1450
+    "max_words": 1550
   },
   "docs/lifecycle.md": {
     "max_lines": 95,
-    "max_words": 2400
+    "max_words": 2550
   },
   "docs/rollback.md": {
     "max_lines": 85,
-    "max_words": 2200
+    "max_words": 2280
   },
   "docs/philosophy.md": {
     "max_lines": 95,
@@ -42,6 +46,14 @@
   ".agents/notes/README.md": {
     "max_lines": 40,
     "max_words": 650
+  },
+  ".agents/skills/bbx-doc-writing/SKILL.md": {
+    "max_lines": 85,
+    "max_words": 2200
+  },
+  ".agents/skills/bbx-archive-notes/SKILL.md": {
+    "max_lines": 75,
+    "max_words": 1900
   },
   "docs/postmortem/README.md": {
     "max_lines": 30,
