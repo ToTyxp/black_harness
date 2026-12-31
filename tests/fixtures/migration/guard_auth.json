@@ -1,0 +1,8 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": ["boxes/security_guard/_auth.py"],
+  "fixture": "tests/fixtures/guard_auth.json",
+  "contract": "TestGuardAuthContract",
+  "integration": "tests/integration/guard_auth_test.go"
+}
