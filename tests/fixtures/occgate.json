@@ -1,0 +1,7 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+   {"slots":2,"locks":["slot-0.lock","slot-1.lock"],"queue":"Gate queue timeout after 1s waiting for a host slot"},
+   {"slots":1,"locks":["slot-0.lock"],"queue":"Gate queue timeout after 1s waiting for a host slot"}
+ ]
+}

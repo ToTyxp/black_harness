@@ -1,0 +1,8 @@
+{
+ "package":"boxes/worktree_occ",
+ "suite":"occ-core",
+ "source":["boxes/worktree_occ/_gate_runtime.py"],
+ "fixture":"tests/fixtures/occgate.json",
+ "contract":"TestGateRuntimeContract",
+ "integration":"tests/integration/occgate_test.go"
+}
