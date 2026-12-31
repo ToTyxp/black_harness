@@ -1,0 +1,40 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "agents": [
+        "bbx-relay",
+        "bbx-squad-lead",
+        "bbx-deputy-lead"
+      ],
+      "tiers": [
+        "flash",
+        "inherit"
+      ],
+      "resume_actions": [
+        "sync",
+        "repair"
+      ],
+      "resume": {
+        "sync": "同步冻结基准并复验交卷，保留已用修复额度。",
+        "repair": "主控批准在原边界内续批一个修复窗口，按原规程复审交卷。"
+      },
+      "reply": {
+        "conversation": "task-1",
+        "recipient": "lead",
+        "report_json": "{}",
+        "usage": [
+          [
+            "input",
+            8
+          ],
+          [
+            "output",
+            3
+          ]
+        ],
+        "duration_ms": 24
+      }
+    }
+  ]
+}

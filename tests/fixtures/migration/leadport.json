@@ -1,0 +1,10 @@
+{
+  "package": "contracts/ports/lead",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/ports/lead_contract.py"
+  ],
+  "fixture": "tests/fixtures/leadport.json",
+  "contract": "TestLeadPortContract",
+  "integration": "tests/integration/leadport_test.go"
+}
