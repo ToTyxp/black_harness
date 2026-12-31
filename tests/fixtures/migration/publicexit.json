@@ -1,0 +1,8 @@
+{
+  "package": "assembly/runtimehook",
+  "suite": "assembly-mcp-and-hooks",
+  "source": ["assembly/runtime_hook.py"],
+  "fixture": "tests/fixtures/publicexit.json",
+  "contract": "TestPublicExitContract",
+  "integration": "tests/integration/publicexit_test.go"
+}

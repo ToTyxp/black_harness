@@ -1,0 +1,94 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "receipt": {
+        "ok": true,
+        "exit_code": 5
+      },
+      "process_exit": 7,
+      "result": 7
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "exit_code": -4
+      },
+      "process_exit": 0,
+      "result": -4
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "exit_code": 0
+      },
+      "process_exit": 0,
+      "result": 0
+    },
+    {
+      "receipt": {
+        "ok": true
+      },
+      "process_exit": 0,
+      "result": 0
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "exit_code": true
+      },
+      "process_exit": 0,
+      "result": 0
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "exit_code": 2.0
+      },
+      "process_exit": 0,
+      "result": 0
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "evidence_incomplete": 1
+      },
+      "process_exit": 0,
+      "result": 0
+    },
+    {
+      "receipt": {
+        "ok": true,
+        "evidence_incomplete": true
+      },
+      "process_exit": 0,
+      "result": 1
+    },
+    {
+      "receipt": {
+        "ok": false
+      },
+      "process_exit": 0,
+      "result": 1
+    },
+    {
+      "receipt": {
+        "ok": "true"
+      },
+      "process_exit": 0,
+      "result": 1
+    },
+    {
+      "receipt": {
+        "ok": 1
+      },
+      "process_exit": 0,
+      "result": 1
+    },
+    {
+      "receipt": {},
+      "process_exit": 0,
+      "result": 1
+    }
+  ]
+}
