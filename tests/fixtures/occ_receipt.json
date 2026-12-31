@@ -1,0 +1,51 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "record": {
+        "target_ref": "refs/heads/feat/topic",
+        "instance_id": "inst_first",
+        "main_before": "1111111111111111111111111111111111111111",
+        "main_after": "2222222222222222222222222222222222222222",
+        "verified_sha": "3333333333333333333333333333333333333333",
+        "run_ids": [
+          "run-a"
+        ],
+        "slice_dispositions": {
+          "run-a": {
+            "s": "engine_landed"
+          }
+        },
+        "dest_ref": "refs/heads/main",
+        "merged_child": {
+          "child_ref": "refs/heads/feat/topic",
+          "instance_id": "inst_first",
+          "verified_sha": "3333333333333333333333333333333333333333",
+          "parent_before": "1111111111111111111111111111111111111111",
+          "parent_after": "2222222222222222222222222222222222222222"
+        },
+        "timing": {
+          "child_gate_ms": 7,
+          "merge_construct_ms": 9,
+          "cas_checkout_ms": 3
+        }
+      },
+      "key": "3333333333333333333333333333333333333333.7b5561c4013f2f52da6a31a4",
+      "child": {
+        "child_ref": "refs/heads/feat/topic",
+        "instance_id": "inst_first",
+        "verified_sha": "3333333333333333333333333333333333333333",
+        "parent_before": "1111111111111111111111111111111111111111",
+        "parent_after": "2222222222222222222222222222222222222222",
+        "changed_files": [],
+        "merge_parents": []
+      },
+      "path": "3333333333333333333333333333333333333333.7b5561c4013f2f52da6a31a4.json",
+      "timing": {
+        "child_gate_ms": 7,
+        "merge_construct_ms": 9,
+        "cas_checkout_ms": 3
+      }
+    }
+  ]
+}
