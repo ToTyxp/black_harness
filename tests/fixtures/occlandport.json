@@ -1,0 +1,65 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "expected": {
+        "run_id": "run1",
+        "target_ref": "refs/heads/feat/task",
+        "current_tip": "$BASE",
+        "landed_oid": "$HEAD",
+        "mode": "full",
+        "commit_map": [
+          {
+            "slice_id": "first",
+            "source_oid": "$HEAD",
+            "landed_oid": "$HEAD"
+          }
+        ],
+        "slice_heads": {
+          "first": "$HEAD"
+        },
+        "shared_paths_merged": [],
+        "partial": false,
+        "advanced": true,
+        "pending_slices": [],
+        "conflicted_slices": [],
+        "staged_checks": [
+          [
+            "refs/bbx/v10/staged/run1/first",
+            "$HEAD"
+          ]
+        ]
+      }
+    },
+    {
+      "expected": {
+        "run_id": "run1",
+        "advanced": true,
+        "commit_map": [
+          {
+            "landed_oid": "$HEAD",
+            "slice_id": "first",
+            "source_oid": "$HEAD"
+          }
+        ],
+        "conflicted_slices": [],
+        "current_tip": "$BASE",
+        "landed_oid": "$HEAD",
+        "mode": "full",
+        "partial": false,
+        "pending_slices": [],
+        "shared_paths_merged": [],
+        "slice_heads": {
+          "first": "$HEAD"
+        },
+        "staged_checks": [
+          [
+            "refs/bbx/v10/staged/run1/first",
+            "$HEAD"
+          ]
+        ],
+        "target_ref": "refs/heads/feat/task"
+      }
+    }
+  ]
+}
