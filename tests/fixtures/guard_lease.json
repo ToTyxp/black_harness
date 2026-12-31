@@ -1,0 +1,170 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "lock": "[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/project protect=docs/**]",
+  "child": "/child",
+  "cases": [
+    {
+      "tool": "bbx_submit",
+      "args": {
+        "repo": "/project",
+        "branch": "topic",
+        "request_id": "id",
+        "verify_cmd": "true"
+      },
+      "action": "deny",
+      "reason": "BBX submit must retain all protected branch globs.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_submit",
+      "args": {
+        "repo": "/project",
+        "branch": "topic",
+        "request_id": "id",
+        "verify_cmd": "true",
+        "protect": [
+          "docs/**"
+        ]
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_submit",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/other",
+        "request_id": "id",
+        "verify_cmd": "true"
+      },
+      "action": "deny",
+      "reason": "BBX submit targets a different branch.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_wait",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/topic",
+        "lease_ids": [
+          "lease"
+        ]
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_wait",
+      "args": {
+        "repo": "/other",
+        "branch": "feat/topic",
+        "lease_ids": [
+          "lease"
+        ]
+      },
+      "action": "deny",
+      "reason": "BBX repository argument differs from the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_abort",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/topic",
+        "lease_id": "lease",
+        "reason": "cancel"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_review",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/topic"
+      },
+      "action": "deny",
+      "reason": "BBX review must retain all protected branch globs.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_review",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/topic",
+        "protect": [
+          "docs/**"
+        ]
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_exec",
+      "args": {
+        "repo": "/child",
+        "prompt_text": "Read public documents",
+        "out": "/child/result"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_exec",
+      "args": {
+        "repo": "/other",
+        "prompt_text": "Read public documents"
+      },
+      "action": "deny",
+      "reason": "BBX repository argument differs from the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_exec",
+      "args": {
+        "repo": "/project",
+        "prompt_text": "Read public documents",
+        "out": "/child/docs/frozen"
+      },
+      "action": "deny",
+      "reason": "BBX output touches a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_status",
+      "args": {
+        "repo": "/other"
+      },
+      "action": "deny",
+      "reason": "BBX repository argument differs from the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "bbx_status",
+      "args": {
+        "repo": "/project"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "bbx_submit",
+      "args": {
+        "repo": "/project",
+        "branch": "feat/topic--dep-x",
+        "request_id": "id",
+        "verify_cmd": "true"
+      },
+      "action": "deny",
+      "reason": "Reserved delegation branch.",
+      "rule": "guard:host.branch_protect"
+    }
+  ]
+}
