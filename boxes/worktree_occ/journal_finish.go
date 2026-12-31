@@ -213,7 +213,12 @@ func FinishIncludedMerges(repo string, state *State, pending []PendingMerge, ski
 // BranchPolicy locks every run in the publication set in stable order and
 // recovers the included merges before allowing the branch to be changed.
 func BranchPolicy(repo string, state *State, target, runID string) (func(), error) {
-	locks := state.Locks()
+	return BranchPolicyWithLocks(repo, state, target, runID, state.Locks())
+}
+
+// BranchPolicyWithLocks keeps one scope for a caller that must also retire a
+// previous run. Recovery can already hold that run's lock.
+func BranchPolicyWithLocks(repo string, state *State, target, runID string, locks *Locks) (func(), error) {
 	policy, err := locks.PolicyLock()
 	if err != nil {
 		return nil, err

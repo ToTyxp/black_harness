@@ -12,6 +12,7 @@ import (
 
 	"bbx-go/contracts/ports/worktree"
 	"bbx-go/contracts/ports/worktree/snapshot"
+	"bbx-go/contracts/primitives/atomicio"
 	"bbx-go/vocab"
 )
 
@@ -295,4 +296,38 @@ func TestJournalRegistrationError(t *testing.T) {
 	if removed, err := recoverRemovedChild(filepath.Join(repo, "absent"), state, target); err == nil || removed {
 		t.Fatalf("removed without registration evidence: %v %v", removed, err)
 	}
+}
+
+func TestJournalReentrantRun(t *testing.T) {
+	repo, state, j := journalScenario(t)
+	marker(t, j.PendingPath, j.Record)
+	locks := state.Locks()
+	release, err := BranchPolicyWithLocks(repo, state, j.Record["target_ref"].(string), "next", locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := locks.RunLock("job")
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	nested()
+	path, err := state.LockPath("job", nil, false)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		f, status, err := atomicio.TryLockExisting(path)
+		if f != nil {
+			f.Close()
+		}
+		if err != nil || status != want {
+			t.Errorf("job lock %q, want %q: %v", status, want, err)
+		}
+	}
+	check("busy")
+	release()
+	check("acquired")
 }
