@@ -70,6 +70,9 @@ func TestIdentifiers(t *testing.T) {
 }
 
 func TestDiagnostics(t *testing.T) {
+	if got := vocab.QuoteDiagnostic("\a\v\f"); got != `'\x07\x0b\x0c'` {
+		t.Errorf("control characters quoted as %q", got)
+	}
 	for _, tc := range []struct {
 		raw  any
 		want string

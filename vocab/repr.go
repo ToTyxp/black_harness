@@ -13,7 +13,7 @@ import (
 // The frozen public diagnostics use Python repr for malformed wire values.
 func repr(raw any) string {
 	if s, ok := textValue(raw); ok {
-		return quoted(s)
+		return QuoteDiagnostic(s)
 	}
 	switch v := raw.(type) {
 	case nil:
@@ -35,7 +35,7 @@ func repr(raw any) string {
 		// Go maps have no insertion order. Keep the diagnostic reproducible.
 		values := make([]string, 0, len(v))
 		for _, key := range slices.Sorted(maps.Keys(v)) {
-			values = append(values, quoted(key)+": "+repr(v[key]))
+			values = append(values, QuoteDiagnostic(key)+": "+repr(v[key]))
 		}
 		return "{" + strings.Join(values, ", ") + "}"
 	}
@@ -61,7 +61,8 @@ func floatRepr(v float64) string {
 	return value
 }
 
-func quoted(s string) string {
+// QuoteDiagnostic quotes a string as it appears in Python contract diagnostics.
+func QuoteDiagnostic(s string) string {
 	quote := '\''
 	if strings.ContainsRune(s, quote) && !strings.ContainsRune(s, '"') {
 		quote = '"'
