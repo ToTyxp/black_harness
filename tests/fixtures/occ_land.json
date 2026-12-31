@@ -1,0 +1,31 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "land",
+  "precondition": "One unverified slice in an active branch. current_tip equals the base.",
+  "cases": [
+    {
+      "handoff": false,
+      "error": "SLICES_NOT_STAGED",
+      "message": "one"
+    },
+    {
+      "handoff": true,
+      "expected": {
+        "target_ref": "refs/heads/feat/x",
+        "current_tip": "$BASE",
+        "landed_oid": null,
+        "mode": "handoff",
+        "commit_map": [],
+        "slice_heads": {},
+        "shared_paths_merged": [],
+        "partial": true,
+        "advanced": false,
+        "pending_slices": [
+          "one"
+        ],
+        "conflicted_slices": [],
+        "staged_checks": []
+      }
+    }
+  ]
+}
