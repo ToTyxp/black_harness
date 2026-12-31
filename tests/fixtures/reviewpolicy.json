@@ -1,0 +1,11 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "contracts.policies.review_policy.is_full_suite_gate, review-policy.json",
+  "cases": [
+    {"command":"\tmake\t check ", "full":true},
+    {"command":"make\ncheck", "full":false},
+    {"command":"make check all", "full":false},
+    {"command":"make check\u007f", "full":false},
+    {"command":"make\u2028check", "full":false}
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "package": "contracts/policies/reviewpolicy",
+  "suite": "review-engine",
+  "source": ["contracts/policies/review_policy.py"],
+  "fixture": "tests/fixtures/reviewpolicy.json",
+  "contract": "TestReviewPolicyContract",
+  "integration": "tests/integration/reviewpolicy_test.go"
+}
