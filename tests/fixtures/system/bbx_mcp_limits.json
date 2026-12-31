@@ -1,0 +1,8 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "limit":1048576,
+ "input":{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"MCP input frame exceeds the byte limit","data":{"preflight_event_id":"evt_20261231_1d52962bd742"}}},
+ "output":{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"MCP_OUTPUT_LIMIT_EXCEEDED\",\"evidence_incomplete\":true}\n"}],"isError":true}},
+ "recovery":{"jsonrpc":"2.0","id":3,"result":{}},
+ "event":{"event_id":"evt_20261231_1d52962bd742","ts":"2026-12-31T14:48:44.072892+00:00","ts_minute":"2026-12-31T14:48Z","repo_hash":"unknown","component":"bbx_cli","action":"cli_rejected","exit_code":2,"duration_ms":0,"is_anomaly":true,"anomaly_type":"TOOL_EXEC_ERROR","local_only":{"workspace":"","repo":"","conversation_id":"","transcript_path":"","raw_diag":"MCP_FRAME_TOO_LARGE"}}
+}
