@@ -1,0 +1,45 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "opening": {
+        "thread": {
+          "id": "s"
+        },
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "activePermissionProfile": "test",
+        "cwd": "/repo",
+        "sandbox": {
+          "networkAccess": false,
+          "type": "readOnly"
+        },
+        "model": "fixed"
+      },
+      "event": {
+        "method": "turn/completed",
+        "params": {
+          "threadId": "s",
+          "turnId": "t",
+          "turn": {
+            "id": "t",
+            "status": "completed",
+            "items": [
+              {
+                "type": "agentMessage",
+                "text": "complete"
+              }
+            ]
+          }
+        }
+      },
+      "outcome": {
+        "status": 0,
+        "reason": "",
+        "final": "complete",
+        "turn_id": "t",
+        "detail": ""
+      }
+    }
+  ]
+}
