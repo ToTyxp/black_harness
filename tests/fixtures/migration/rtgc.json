@@ -1,0 +1,8 @@
+{
+  "package":"assembly/container",
+  "suite":"assembly-occ-delivery",
+  "source":["assembly/container.py"],
+  "fixture":"tests/fixtures/rtgc.json",
+  "contract":"TestRuntimeGCContract",
+  "integration":"tests/integration/rtgc_test.go"
+}

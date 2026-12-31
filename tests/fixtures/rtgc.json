@@ -1,0 +1,64 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "reference_primary": "/fixture/repo",
+  "cases": [
+    {
+      "repo": "repo",
+      "apply": false,
+      "result": {
+        "sealed_instances": [
+          "inst_a",
+          "inst_b"
+        ],
+        "warnings": [
+          "keep"
+        ],
+        "runner": {
+          "released": 2
+        },
+        "relay": {
+          "closed": 3
+        }
+      },
+      "runner_apply": false,
+      "relay_apply": false,
+      "sealed": [
+        "c7ad84800fc2603b76d35f1c7dbb223083393d0149a2668fa3a062f9f6ca86b6",
+        "d11640493feddd331e4944dc22b34371e5d9774ec4b309a9823ca692209facd1"
+      ],
+      "primary": [
+        "c7ad84800fc2603b76d35f1c7dbb223083393d0149a2668fa3a062f9f6ca86b6",
+        "d11640493feddd331e4944dc22b34371e5d9774ec4b309a9823ca692209facd1"
+      ]
+    },
+    {
+      "repo": "child",
+      "apply": true,
+      "result": {
+        "sealed_instances": [
+          "inst_a",
+          "inst_b"
+        ],
+        "warnings": [
+          "keep"
+        ],
+        "runner": {
+          "released": 2
+        },
+        "relay": {
+          "closed": 3
+        }
+      },
+      "runner_apply": true,
+      "relay_apply": true,
+      "sealed": [
+        "c7ad84800fc2603b76d35f1c7dbb223083393d0149a2668fa3a062f9f6ca86b6",
+        "d11640493feddd331e4944dc22b34371e5d9774ec4b309a9823ca692209facd1"
+      ],
+      "primary": [
+        "c7ad84800fc2603b76d35f1c7dbb223083393d0149a2668fa3a062f9f6ca86b6",
+        "d11640493feddd331e4944dc22b34371e5d9774ec4b309a9823ca692209facd1"
+      ]
+    }
+  ]
+}
