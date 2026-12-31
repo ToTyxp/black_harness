@@ -180,6 +180,7 @@ func handle(event, repo, entry string, payload object, build func() (Runtime, er
 var flag = regexp.MustCompile(`^--(repo|event)(=(.*))?$`)
 
 func arguments(args []string) (event, repo string) {
+	repoPresent := false
 	for i := 0; i < len(args); i++ {
 		match := flag.FindStringSubmatch(args[i])
 		if match == nil {
@@ -194,6 +195,7 @@ func arguments(args []string) (event, repo string) {
 			value = args[i]
 		}
 		if match[1] == "repo" {
+			repoPresent = true
 			repo = value
 			continue
 		}
@@ -202,7 +204,7 @@ func arguments(args []string) (event, repo string) {
 		}
 		event = value
 	}
-	if repo == "" {
+	if !repoPresent {
 		return "", ""
 	}
 	return event, repo

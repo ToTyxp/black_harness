@@ -168,3 +168,12 @@ func TestCodexHookFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyProjectArgumentPreservesSessionEvent(t *testing.T) {
+	var out bytes.Buffer
+	raw := strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"A","cwd":"/tmp"}`)
+	must(t, Run([]string{"--repo", "", "--event", "SessionStart"}, raw, &out, "", nil))
+	if !strings.Contains(out.String(), "systemMessage") || strings.Contains(out.String(), "permissionDecision") {
+		t.Fatalf("misclassified session failure %s", out.String())
+	}
+}
