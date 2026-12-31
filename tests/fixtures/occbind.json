@@ -1,0 +1,66 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "before": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null
+      },
+      "pool": "pool",
+      "thread": "thread",
+      "turn": "turn",
+      "after": {
+        "pool_instance_id": "pool",
+        "thread_id": "thread",
+        "turn_id": "turn"
+      }
+    },
+    {
+      "before": {
+        "pool_instance_id": "pool",
+        "thread_id": null,
+        "turn_id": null
+      },
+      "pool": "pool",
+      "thread": "thread",
+      "turn": "turn",
+      "after": {
+        "pool_instance_id": "pool",
+        "thread_id": "thread",
+        "turn_id": "turn"
+      }
+    },
+    {
+      "before": {
+        "pool_instance_id": "first",
+        "thread_id": null,
+        "turn_id": null
+      },
+      "pool": "second",
+      "thread": "thread",
+      "turn": "turn",
+      "error": "POOL_BINDING_MISMATCH",
+      "after": {
+        "pool_instance_id": "first",
+        "thread_id": null,
+        "turn_id": null
+      }
+    },
+    {
+      "before": {
+        "pool_instance_id": null,
+        "thread_id": null,
+        "turn_id": null
+      },
+      "pool": "pool",
+      "thread": null,
+      "turn": null,
+      "after": {
+        "pool_instance_id": "pool",
+        "thread_id": null,
+        "turn_id": null
+      }
+    }
+  ]
+}
