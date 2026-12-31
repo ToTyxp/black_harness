@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_leases.py"
+  ],
+  "fixture": "tests/fixtures/occpark.json",
+  "contract": "TestOCCParkLost",
+  "integration": "tests/integration/occpark_test.go"
+}

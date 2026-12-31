@@ -1,0 +1,144 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "run_id": "run",
+    "instance_id": "I",
+    "target_ref": "refs/heads/topic",
+    "slices": {
+      "a": {
+        "slice_id": "a",
+        "generation": 1,
+        "lease": {
+          "lease_id": "a",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "a",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/a"
+          ],
+          "read_pins": [],
+          "job_pid": 0,
+          "attempt_id": "A"
+        },
+        "claimed": true,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/a"
+            ]
+          }
+        }
+      },
+      "b": {
+        "slice_id": "b",
+        "generation": 1,
+        "lease": {
+          "lease_id": "b",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "b",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/b"
+          ],
+          "read_pins": [],
+          "job_pid": 0,
+          "attempt_id": "A"
+        },
+        "claimed": true,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/b"
+            ]
+          }
+        }
+      },
+      "c": {
+        "slice_id": "c",
+        "generation": 1,
+        "lease": {
+          "lease_id": "c",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "c",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/c"
+          ],
+          "read_pins": [],
+          "job_pid": 0,
+          "attempt_id": "A"
+        },
+        "claimed": false,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/c"
+            ]
+          }
+        }
+      },
+      "d": {
+        "slice_id": "d",
+        "generation": 1,
+        "lease": {
+          "lease_id": "d",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "d",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/d"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "claimed": true,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/d"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "a",
+      "state": "UNKNOWN",
+      "detail": "JOB_HOST_LOST"
+    },
+    {
+      "id": "b",
+      "state": "UNKNOWN",
+      "detail": "JOB_HOST_LOST"
+    },
+    {
+      "id": "c",
+      "state": "ACTIVE",
+      "detail": ""
+    },
+    {
+      "id": "d",
+      "state": "ACTIVE",
+      "detail": ""
+    }
+  ]
+}
