@@ -1,0 +1,58 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "report": {
+        "branch": "feat/topic",
+        "base_ref": "refs/heads/main",
+        "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "review_verdict": "PASS",
+        "intent_aligned": true
+      },
+      "payload": {
+        "ok": true,
+        "branch": "feat/topic",
+        "instance_id": "i1",
+        "contract_version": 1,
+        "conversation": "chat",
+        "recipient": "recipient",
+        "tier": "flash",
+        "relay_usage": {
+          "input_tokens": 7
+        },
+        "relay_duration_ms": 32,
+        "report": {
+          "branch": "feat/topic",
+          "base_ref": "refs/heads/main",
+          "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "review_verdict": "PASS",
+          "intent_aligned": true
+        },
+        "verified_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "review": {
+          "round": 1,
+          "contract_version": 1,
+          "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "main_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "diff_stat": "diff",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": false,
+          "plan_sha256": null,
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": null,
+          "review_mode": null,
+          "merged_child_count": 0
+        }
+      },
+      "code": 0
+    }
+  ]
+}
