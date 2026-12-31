@@ -25,11 +25,13 @@ test('observer modules depend only on lower layers and form a closed acyclic gra
   const root = new URL('../', import.meta.url);
   const files = (await fs.readdir(root)).filter(name => name.endsWith('.mjs'));
   const graph = new Map(files.map(name => [name, new Set()]));
-  const layers = [['config'], ['projection'], ['lock', 'vault'], ['traces'], ['ingestors', 'correlator', 'reducer'],
+  const layers = [['config'], ['projection'], ['lock', 'vault'], ['trace_common', 'shell_scope'],
+    ['codex_traces', 'agy_traces'], ['traces'], ['ingestors', 'correlator', 'reducer'],
     ['reader'], ['server', 'cli']];
   const rank = new Map(layers.flatMap((names, i) => names.map(name => [name + '.mjs', i])));
   for (const name of ['source.mjs', 'repository.mjs', 'journal.mjs']) assert.ok(!graph.has(name), name);
-  for (const name of ['reader', 'ingestors', 'correlator', 'reducer', 'traces', 'vault', 'projection', 'lock', 'config']) {
+  for (const name of ['reader', 'ingestors', 'correlator', 'reducer', 'traces', 'agy_traces', 'codex_traces',
+    'trace_common', 'shell_scope', 'vault', 'projection', 'lock', 'config']) {
     assert.ok(graph.has(name + '.mjs'), name);
   }
   for (const [name, dependencies] of graph) {
