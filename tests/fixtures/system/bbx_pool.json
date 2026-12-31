@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args":["exec", ".", "--prompt-text=success", "--out=result.md"],
+      "receipt":{"ok":true,"exit_code":0,"sandbox":"readonly","session_id":"s1","reason":"","detail":"","raw_text":"固定回复","out":"result.md"}
+    },
+    {
+      "args":["exec", ".", "--prompt-text=fail", "--out=result.md"],
+      "receipt":{"ok":false,"exit_code":1,"sandbox":"readonly","session_id":"s2","reason":"turn_failed","detail":"fixed failure","raw_text":"partial","out":null,"partial_output_bytes":7,"partial_out":"result.md.partial"}
+    },
+    {
+      "args":["consult", ".", "--prompt-text=success"],
+      "receipt":{"ok":true,"exit_code":0,"sandbox":"readonly","session_id":"s3","reason":"","detail":"","raw_text":"固定回复","raw_text_truncated":false}
+    }
+  ]
+}
