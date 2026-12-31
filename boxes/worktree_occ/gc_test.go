@@ -44,6 +44,28 @@ func TestCollectContract(t *testing.T) {
 	}
 }
 
+func TestCollectIncompletePending(t *testing.T) {
+	repo, head := cowRepo(t, "main", "preserve")
+	s := gcTestState(t)
+	dir, err := s.Subdir(vocab.MergesSubdir, true)
+	cowOK(t, err)
+	path := filepath.Join(dir, ".incomplete.pending")
+	const ref = "refs/bbx/preserved"
+	cowOK(t, PublishRef(repo, ref, head))
+	cowOK(t, WriteJSON(path, map[string]any{"main_after": head}))
+	if _, err := Collect(repo, s, nil, false, nil); err == nil {
+		t.Fatal("accepted missing instance identity")
+	}
+	cowOK(t, WriteJSON(path, map[string]any{"instance_id": "id", "main_before": head, "main_after": head, "target_ref": "refs/heads/feat/x"}))
+	if _, err := Collect(repo, s, nil, true, nil); err == nil {
+		t.Fatal("handed off a record without verified_sha")
+	}
+	cowExistence(t, path, true)
+	if got, err := RefOID(repo, ref); err != nil || got != head {
+		t.Fatalf("collection changed ref: %s %v", got, err)
+	}
+}
+
 func TestCollectTargeted(t *testing.T) {
 	repo, s, v, runs := gcPlanInput(t)
 	ref := StagedRef("done", "s")

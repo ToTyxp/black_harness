@@ -26,7 +26,7 @@ func gcPendingTargets(repo string, s *State, apply bool) (map[string]bool, error
 	}
 	targets := map[string]bool{}
 	for _, path := range pending {
-		record, err := ReadJSON(path)
+		record, err := gcReadPending(path)
 		if err != nil {
 			return nil, err
 		}
@@ -39,6 +39,12 @@ func gcPendingTargets(repo string, s *State, apply bool) (map[string]bool, error
 		}
 		target, _ := record["target_ref"].(string)
 		if apply {
+			for _, field := range []string{"main_before", "main_after", "verified_sha"} {
+				oid, _ := record[field].(string)
+				if target == "" || !vocab.CommitOIDRE.MatchString(oid) {
+					return nil, vocab.NewError("gc", "MERGE_RECORD_CONFLICT", path)
+				}
+			}
 			tip, err := RefOID(repo, dest)
 			if err != nil {
 				return nil, err

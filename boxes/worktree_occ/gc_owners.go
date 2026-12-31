@@ -19,6 +19,19 @@ type gcOwnership struct {
 	delegations               []worktree.DelegationLease
 }
 
+// Read the identity before either branch discovery or the ownership recheck
+// can consume a pending merge. A vanished journal is a normal concurrent exit.
+func gcReadPending(path string) (map[string]any, error) {
+	row, err := ReadJSON(path)
+	if err != nil || len(row) == 0 {
+		return row, err
+	}
+	if id, _ := row["instance_id"].(string); id == "" {
+		return nil, vocab.NewError("gc", "MERGE_RECORD_CONFLICT", path)
+	}
+	return row, nil
+}
+
 func gcPending(state *State) (map[string]map[string]any, error) {
 	dir, err := state.Subdir(vocab.MergesSubdir, false)
 	if err != nil {
@@ -30,7 +43,7 @@ func gcPending(state *State) (map[string]map[string]any, error) {
 	}
 	pending := map[string]map[string]any{}
 	for _, path := range paths {
-		row, err := ReadJSON(path)
+		row, err := gcReadPending(path)
 		if err != nil {
 			return nil, err
 		}
