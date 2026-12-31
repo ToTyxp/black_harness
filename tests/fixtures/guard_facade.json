@@ -1,0 +1,193 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "review",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "auth": {
+        "kind": "coordinator",
+        "lock": null,
+        "reason": ""
+      },
+      "host": {
+        "action": "allow",
+        "reason": "",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": ""
+      },
+      "codex_request": {
+        "tool_name": "Read",
+        "args": {
+          "file_path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "review",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "codex": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "path": "/home/.netrc"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "review",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "auth": {
+        "kind": "coordinator",
+        "lock": null,
+        "reason": ""
+      },
+      "host": {
+        "action": "deny",
+        "reason": "Tool touches a protected path.",
+        "identity": {
+          "kind": "coordinator",
+          "lock": null,
+          "reason": ""
+        },
+        "rule": "guard:host.protected_path"
+      },
+      "codex_request": {
+        "tool_name": "Read",
+        "args": {
+          "file_path": "/home/.netrc"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "review",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "codex": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "auth": {
+        "kind": "untrusted",
+        "lock": null,
+        "reason": "Session identity is missing."
+      },
+      "host": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "untrusted",
+          "lock": null,
+          "reason": "Session identity is missing."
+        },
+        "rule": ""
+      },
+      "codex_request": {
+        "tool_name": "Read",
+        "args": {
+          "file_path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "codex": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    },
+    {
+      "request": {
+        "tool_name": "read_file",
+        "args": {
+          "path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "[SUBAGENT_LOCK invalid]",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "auth": {
+        "kind": "untrusted",
+        "lock": null,
+        "reason": "Subagent message lacks a valid lock."
+      },
+      "host": {
+        "action": "abstain",
+        "reason": "",
+        "identity": {
+          "kind": "untrusted",
+          "lock": null,
+          "reason": "Subagent message lacks a valid lock."
+        },
+        "rule": ""
+      },
+      "codex_request": {
+        "tool_name": "Read",
+        "args": {
+          "file_path": "docs/file"
+        },
+        "cwd": "/repo",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "[SUBAGENT_LOCK invalid]",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "codex": {
+        "action": "abstain",
+        "reason": "",
+        "identity": null,
+        "rule": ""
+      }
+    }
+  ]
+}
