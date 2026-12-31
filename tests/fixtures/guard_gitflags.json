@@ -1,0 +1,101 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git status",
+      "confirm": false
+    },
+    {
+      "command": "git clean -f",
+      "confirm": true
+    },
+    {
+      "command": "git clean -n",
+      "confirm": false
+    },
+    {
+      "command": "git clean -nf",
+      "confirm": true
+    },
+    {
+      "command": "git clean --dry-run --no-dry-run",
+      "confirm": true
+    },
+    {
+      "command": "git commit --amend",
+      "confirm": true
+    },
+    {
+      "command": "git commit --am",
+      "confirm": true
+    },
+    {
+      "command": "git commit -m --amend",
+      "confirm": false
+    },
+    {
+      "command": "git commit --message --amend",
+      "confirm": false
+    },
+    {
+      "command": "git branch -D topic",
+      "confirm": true
+    },
+    {
+      "command": "git branch -f --no-force topic",
+      "confirm": false
+    },
+    {
+      "command": "git checkout -b next",
+      "confirm": false
+    },
+    {
+      "command": "git checkout -- foo",
+      "confirm": true
+    },
+    {
+      "command": "git checkout -b foo a b",
+      "confirm": true
+    },
+    {
+      "command": "git switch -C x",
+      "confirm": true
+    },
+    {
+      "command": "git restore --staged file",
+      "confirm": false
+    },
+    {
+      "command": "git restore -WS file",
+      "confirm": true
+    },
+    {
+      "command": "git symbolic-ref HEAD refs/heads/x",
+      "confirm": true
+    },
+    {
+      "command": "git worktree prune",
+      "confirm": true
+    },
+    {
+      "command": "git worktree list",
+      "confirm": false
+    },
+    {
+      "command": "git stash drop",
+      "confirm": true
+    },
+    {
+      "command": "git stash list",
+      "confirm": false
+    },
+    {
+      "command": "git reset --hard",
+      "confirm": true
+    },
+    {
+      "command": "git add file",
+      "confirm": false
+    }
+  ]
+}
