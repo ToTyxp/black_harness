@@ -14,6 +14,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from assembly import egress
 from contracts.primitives import runtime_env
 from boxes.agy_relay import AgyRelay
 from boxes.codex_runner import DRAIN_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC, CodexRunner
@@ -390,6 +391,7 @@ def build_runtime(
                                    partial(record_worker_audit, ledger)),
         git_fence=guard.check_git_fence, hooks_dir=hooks,
         validate_verify_command=guard.validate_verify_command,
+        write_user_output=egress.write_output_file,
     )
     return RuntimeContainer(
         guard=guard,
