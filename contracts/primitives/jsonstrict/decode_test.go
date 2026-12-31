@@ -142,3 +142,38 @@ func TestDeferredUnicodeErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCompensatingDecimalExponent(t *testing.T) {
+	const span = 100000
+	zeros := strings.Repeat("0", span)
+	// Frozen Python loads_strict and dumps_strict results. A large exponent
+	// can be almost entirely cancelled by the mantissa's decimal position.
+	for _, tt := range []struct{ name, token, want string }{
+		{"integer mantissa", "1" + zeros + "e-100000", "1.0"},
+		{"fractional mantissa", "0." + zeros[:span-1] + "1e100000", "1.0"},
+		{"negative", "-0." + zeros + "125E+100002", "-12.5"},
+		{"ordinary fraction", "1200.001e-3", "1.200001"},
+		{"underflow", "-1" + zeros + "e-100400", "-0.0"},
+		{"zero", "-0.0e" + strings.Repeat("9", 32), "-0.0"},
+		{"huge underflow", "-1" + zeros + "e-" + strings.Repeat("9", 32), "-0.0"},
+		{"min subnormal", "5" + zeros + "e-100324", "5e-324"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			decoded, err := Decode([]byte(tt.token))
+			if _, ok := decoded.(float64); !ok || err != nil {
+				t.Fatalf("expected float64, got %T, %.90v", decoded, err)
+			}
+			for _, value := range []any{decoded, json.Number(tt.token)} {
+				got, err := Marshal(value)
+				if err != nil || string(got) != tt.want {
+					t.Errorf("%T got %.50q, %.90v, want %s", value, got, err, tt.want)
+				}
+			}
+		})
+	}
+	for _, token := range []string{"2" + zeros + "e-99692", "0." + zeros + "1e" + strings.Repeat("9", 32)} {
+		if _, err := Decode([]byte(token)); err == nil || err.Error() != "Non-finite JSON number: "+token {
+			t.Errorf("lost original overflow token for %.12s", token)
+		}
+	}
+}

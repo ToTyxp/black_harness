@@ -203,7 +203,7 @@ func (p *parser) digits() bool {
 
 func number(raw string) (any, error) {
 	if strings.ContainsAny(raw, ".Ee") {
-		v, err := strconv.ParseFloat(raw, 64)
+		v, err := strconv.ParseFloat(normalizeDecimalExponent(raw), 64)
 		if err != nil {
 			return nil, invalid("Non-finite JSON number: " + raw)
 		}
@@ -217,6 +217,36 @@ func number(raw string) (any, error) {
 		return v, nil
 	}
 	return json.Number(raw), nil
+}
+
+// ParseFloat can bound a very long exponent before applying the mantissa's
+// decimal shift. Combine opposing powers first, without rounding any digits.
+// The caller has already checked the JSON number grammar.
+func normalizeDecimalExponent(raw string) string {
+	i := strings.IndexAny(raw, "eE")
+	if i < 0 {
+		return raw
+	}
+	mantissa, power := raw[:i], raw[i+1:]
+	positive := strings.TrimPrefix(mantissa, "-")
+	sign := mantissa[:len(mantissa)-len(positive)]
+	whole, fraction, _ := strings.Cut(positive, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	shift := len(digits) - len(fraction) - 1
+	if digits == "" || shift == 0 || (shift > 0) != (power[0] == '-') {
+		return raw
+	}
+
+	// Opposite signs make the sum safe. A power outside int64 still
+	// dominates any representable mantissa, even after normalization.
+	if n, err := strconv.ParseInt(power, 10, 64); err == nil {
+		power = strconv.FormatInt(n+int64(shift), 10)
+	}
+	digits = strings.TrimRight(digits, "0")
+	if len(digits) > 1 {
+		digits = digits[:1] + "." + digits[1:]
+	}
+	return sign + digits + "e" + power
 }
 
 func (p *parser) container(depth int, end string) (any, error) {
