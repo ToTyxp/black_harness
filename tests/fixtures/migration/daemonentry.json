@@ -1,0 +1,8 @@
+{
+ "package":"assembly/cmd/bbx-pool-daemon",
+ "suite":"codex-runner",
+ "source":["boxes/codex_runner/daemon.py"],
+ "fixture":"tests/fixtures/daemonentry.json",
+ "contract":"TestDaemonEntry",
+ "integration":"tests/integration/daemonentry_test.go"
+}
