@@ -1,6 +1,7 @@
 """Stdio protocol and subprocess lifecycle tests for the BBX MCP bridge."""
 
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 import fcntl
 import json
 import os
@@ -14,8 +15,8 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
-from assembly import bbx_mcp
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, derive_mcp_timeouts
+from assembly import bbx_mcp, egress
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, OUTPUT_FAMILIES, RECEIPT_SPECS, derive_mcp_timeouts
 from contracts.primitives.text_budget import clip_utf8
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from tests.assembly._assembly_test_base import BRIDGE, REPO_ROOT, RuntimeTestBase, fake_runtime
@@ -85,10 +86,44 @@ class BridgeShutdownTests(unittest.TestCase):
 
     def test_broken_output_stops_reader(self):
         bridge = bbx_mcp._Bridge()
-        with patch.object(bbx_mcp.sys, "stdout") as stream:
-            stream.write.side_effect = BrokenPipeError
+        with patch.object(egress, "emit_mcp_frame", side_effect=BrokenPipeError) as emit:
             bridge._send({"id": 1})
+            bridge._send({"id": 2})
+        emit.assert_called_once_with({"id": 1})
         self.assertTrue(bridge.stopping.is_set())
+
+    def test_projected_frames_pass_through_unchanged(self):
+        cases = (
+            ("status", {"branches": [], "proxy_ok": False}, {"metrics": {}}),
+            ("branch", {"branch": "feat/a", "instance_id": "i"}, {"reviews": [1]}),
+            ("wait", {"state": "ABSORBED", "lease_id": "l"}, {"verify": {"ok": True}}),
+            ("exec", {"out": "result.txt"}, {"raw_text": "正文", "summary": "正文"}),
+            ("error", {"code": "INVALID_ARGUMENTS", "error": "参数错误"}, {"internal": 1}),
+        )
+        self.assertEqual(tuple(RECEIPT_SPECS[c].family for c, _, _ in cases), OUTPUT_FAMILIES)
+        for command, public, private in cases:
+            with self.subTest(command=command), redirect_stdout(StringIO()) as stream:
+                failed = command == "error"
+                code = 7 if failed else 0
+                payload = {"ok": not failed, **public, **private}
+                self.assertTrue(egress.emit_cli_receipt(payload, "mcp", command=command, exit_code=code))
+                frame = stream.getvalue()
+                expected = {"ok": not failed, **public}
+                if failed:
+                    expected["exit_code"] = code
+                self.assertEqual(json.loads(frame), expected)
+                self.assertTrue(frame.endswith("\n"))
+                result = bbx_mcp._output_result(code, frame, None)
+                self.assertIs(result["isError"], failed)
+                self.assertEqual(result["content"][0]["text"], frame)
+
+    def test_exit_mismatch_uses_error_projection_and_request_identity(self):
+        frame = '{"ok":true,"exit_code":3,"request_id":"spoof","metrics":42}'
+        result = bbx_mcp._output_result(7, frame, "req")
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"], egress.encode_mcp_error({
+            "ok": False, "exit_code": 7, "request_id": "req",
+        }))
 
     def test_full_worker_set_rejects_before_start(self):
         bridge = bbx_mcp._Bridge()
@@ -135,10 +170,12 @@ class DelegationStatusTests(RuntimeTestBase):
                             "--deputy-id", "one", "--allow", scope, "--goal", "Deliver", "--gate", "test -f README.md")
             cli = self._local_bbx(self.runtime, "status", str(repo))
         with mcp_session(BRIDGE, env) as session:
-            session.call("bbx_status", repo=str(repo))
+            session.call("bbx_status", repo=str(repo), branch=branch)
             result = session.receive()["result"]
         self.assertFalse(result["isError"], result)
-        for source, status in (("cli", cli), ("mcp", json.loads(result["content"][0]["text"]))):
+        mcp = json.loads(result["content"][0]["text"])
+        self.assertEqual([row["branch"] for row in mcp["branches"]], [branch])
+        for source, status in (("cli", cli), ("mcp", mcp)):
             with self.subTest(source=source):
                 self.assertIs(status["ok"], True)
                 parent = next(row for row in status["branches"] if row["branch"] == branch)
@@ -478,7 +515,7 @@ class StdioMcpTests(unittest.TestCase):
             self.assertIs(status["ok"], True)
             self.assertEqual(status["contract_version"], CLI_CONTRACT_VERSION)
 
-    def test_repository_status_returns_large_history_as_complete_mcp_json(self):
+    def test_repository_status_only_returns_large_history_on_request(self):
         home = self.root / "home"
         home.mkdir()
         repo = self.root / "repo"
@@ -510,6 +547,12 @@ class StdioMcpTests(unittest.TestCase):
             env["TMPDIR"] = os.environ["TMPDIR"]
         with mcp_session(BRIDGE, env) as session:
             session.call("bbx_status", repo=str(repo))
+            result = session.receive()["result"]
+            self.assertFalse(result["isError"], result)
+            current = json.loads(result["content"][0]["text"])
+            self.assertEqual(current["branches"], [])
+            self.assertTrue({"runs", "merges", "total_runs", "total_merges"}.isdisjoint(current))
+            session.call("bbx_status", repo=str(repo), history=True)
             result = session.receive()["result"]
         self.assertFalse(result["isError"], result)
         status = json.loads(result["content"][0]["text"])
@@ -574,12 +617,15 @@ class StdioMcpTests(unittest.TestCase):
         bridge = bbx_mcp._Bridge()
         with (patch.object(bbx_mcp, "_ROOT", initial.parents[1]),
               patch.object(bbx_mcp, "resolve_runtime_bin_override", return_value=None),
+              patch.object(egress, "flush_stdio") as flush,
               patch.object(bbx_mcp.os, "execv", side_effect=OSError) as execute):
             bridge._workers.add(Mock())
             bbx_mcp._try_handover(bridge)
             execute.assert_not_called()
+            flush.assert_not_called()
             bridge._workers.clear()
             bbx_mcp._try_handover(bridge)
+            flush.assert_called_once_with()
             execute.assert_called_once()
 
     def test_output_backpressure_does_not_block_next_frame(self):
