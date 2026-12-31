@@ -243,6 +243,13 @@ def _option_rules_error(
             return "status slice_id requires run_id"
         if run_id and not repo:
             return "status run_id requires repo"
+        if "--branch" in options:
+            if not repo:
+                return "status --branch requires repo"
+            if run_id or "--probe" in options or "--stats" in options:
+                return "status --branch conflicts with run_id, --probe, or --stats"
+        if "--history" in options and not repo and "--stats" not in options:
+            return "status --history requires repo or --stats"
 
     return None
 
