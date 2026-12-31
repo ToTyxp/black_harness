@@ -1,0 +1,57 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "worker": true,
+      "limit": 2,
+      "clean": false,
+      "dirty": [
+        [
+          "a",
+          "file"
+        ],
+        3
+      ]
+    },
+    {
+      "worker": true,
+      "limit": 10,
+      "clean": false,
+      "dirty": [
+        [
+          "a",
+          "file",
+          "new/"
+        ],
+        3
+      ]
+    },
+    {
+      "worker": false,
+      "limit": 2,
+      "clean": false,
+      "dirty": [
+        [
+          ".jj/",
+          ".task-tmp/"
+        ],
+        5
+      ]
+    },
+    {
+      "worker": false,
+      "limit": 10,
+      "clean": false,
+      "dirty": [
+        [
+          ".jj/",
+          ".task-tmp/",
+          "a",
+          "file",
+          "new/"
+        ],
+        5
+      ]
+    }
+  ]
+}
