@@ -1,0 +1,19 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "pending_export, interrupted_import, rebase_source, recast_source",
+  "precondition": "No imported or staged refs",
+  "cases": [
+    {
+      "head": "a",
+      "base": "a",
+      "export": null,
+      "imported": null,
+      "staged": null
+    },
+    {
+      "head": "b",
+      "base": "a",
+      "error": "STAGED_CHAIN_MISMATCH"
+    }
+  ]
+}
