@@ -3,9 +3,11 @@ package worktree_occ
 import (
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/vocab"
 )
 
 func inlineRound(t *testing.T) (*WorktreeOccEngine, string, string, map[string]any, map[string]any) {
@@ -21,7 +23,7 @@ func inlineRound(t *testing.T) (*WorktreeOccEngine, string, string, map[string]a
 		}},
 	})
 	stateMust(t, err)
-	attempts := worktree.DefaultSliceMaxAttempts
+	attempts := vocab.IntegerOf(worktree.DefaultSliceMaxAttempts)
 	first, err := e.RunSlice(repo, runID, "first", worktree.RunSliceOptions{MaxAttempts: &attempts})
 	stateMust(t, err)
 	if first["ok"] != true {
@@ -81,5 +83,38 @@ func TestOCCRoundRequestErrors(t *testing.T) {
 	finding := "review"
 	if !shouldRetryWork(worktree.RunSliceOptions{ContinueTurn: true}) || shouldRetryWork(worktree.RunSliceOptions{ContinueTurn: true, Findings: &finding}) || shouldRetryWork(worktree.RunSliceOptions{ContinueTurn: true, FreshSession: true}) {
 		t.Fatal("incorrect retry classification")
+	}
+}
+
+// A very large limit authorizes one inline operation. The envelope records
+// the exact requested integer without driving any loop or allocating per try.
+func TestRoundPortWideLimit(t *testing.T) {
+	init, repo := engineRepo(t)
+	e := NewWorktreeOccEngine(nil, EngineOptions{ConfigDir: init.ConfigDir})
+	runID := "limit"
+	_, err := e.BatchInit(repo, worktree.BatchInitOptions{
+		Branch: "task", RunID: &runID, Slices: []map[string]any{{
+			"slice_id": "first", "intent": "edit", "verify_cmd": "git ls-files",
+			"scope": map[string]any{"allowed": []string{"src/**"}},
+			"edits": []any{map[string]any{"op": "create", "path": "src/f", "new": "inline\n"}},
+		}},
+	})
+	stateMust(t, err)
+	raw := strings.Repeat("9", vocab.MaxIntegerDigits)
+	wide, err := vocab.ParseInteger(raw)
+	stateMust(t, err)
+	result, err := e.RunSlice(repo, runID, "first", worktree.RunSliceOptions{MaxAttempts: &wide})
+	stateMust(t, err)
+	if result["ok"] != true || result["round_id"] != "r1" || rowMap(result["budget"])["max_attempts"] != json.Number(raw) ||
+		len(rowMap(result["attempt_states"])) != 0 {
+		t.Fatalf("incorrectly applied wide limit: %+v", result)
+	}
+	_, state, err := Repository(repo, e.ConfigDir)
+	stateMust(t, err)
+	stored, err := state.Run(runID, true)
+	stateMust(t, err)
+	item := rowMap(rowMap(stored["slices"])["first"])
+	if item["attempts_used"] != 0 || rowMap(Latest(item)["budget"])["max_attempts"] != json.Number(raw) {
+		t.Fatal("persisted budget lost precision or charged an inline edit")
 	}
 }

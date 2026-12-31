@@ -46,13 +46,15 @@ func decimal(raw any) string {
 }
 func asciiDigit(c byte) bool { return '0' <= c && c <= '9' }
 
-func PositiveLimit(raw any, flag string) (*int, error) {
+// Count digits before discarding leading zeros. The command syntax accepts
+// a leading plus and digit separators, while the port carries one exact value.
+func PositiveLimit(raw any, flag string) (*vocab.Integer, error) {
 	if raw == nil {
 		return nil, nil
 	}
-	s := decimal(raw)
-	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 || len(strings.TrimPrefix(s, "+")) > vocab.MaxIntegerDigits {
+	s := strings.TrimPrefix(decimal(raw), "+")
+	n, err := vocab.ParseInteger(strings.TrimLeft(s, "0"))
+	if err != nil || n.Compare(vocab.Integer{}) <= 0 || len(s) > vocab.MaxIntegerDigits {
 		e := vocab.NewError("cli", "INVALID_ARGUMENTS", flag+" requires a positive integer")
 		e.ExitCode = 2
 		return nil, e
@@ -72,12 +74,12 @@ func Deadline(raw any) (*float64, error) {
 	}
 	return &value, nil
 }
-func AttemptLimit(rt *container.RuntimeContainer, args grammar.Namespace, contract worktree.BranchContract, requested *int, fallback int) (int, error) {
-	limit := fallback
+func AttemptLimit(rt *container.RuntimeContainer, args grammar.Namespace, contract worktree.BranchContract, requested *vocab.Integer, fallback int) (vocab.Integer, error) {
+	limit := vocab.IntegerOf(fallback)
 	if requested != nil {
 		limit = *requested
 	} else if contract.MaxAttempts != nil {
-		limit = min(limit, *contract.MaxAttempts)
+		limit = limit.Min(*contract.MaxAttempts)
 	}
 	return limit, rt.OCC.CheckBudget(contract, OptionalText(args, "model"), OptionalText(args, "effort"), limit)
 }

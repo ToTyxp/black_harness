@@ -7,6 +7,7 @@ import (
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -25,13 +26,16 @@ func optionalJobString(v any) *string {
 
 // Freeze only the identifiers and budget needed by the child round. The live
 // run and reservation maps remain in the authorizing transaction.
-func freezeJob(repo string, state *State, run, item map[string]any) campJob {
+func freezeJob(repo string, state *State, run, item map[string]any) (campJob, error) {
 	budget := leaseObject(item["reservation"])
 	leaseID := leaseText(leaseObject(item["lease"])["lease_id"])
-	count, _ := budget["max_attempts"].(int)
+	count, ok := jsonstrict.IntegerValue(budget["max_attempts"])
+	if !ok {
+		return campJob{}, vocab.NewError("state", "BAD_STATE_RECORD", "reservation.max_attempts")
+	}
 	request := RoundRequest{Repo: repo, State: state, RunID: leaseText(run["run_id"]), SID: leaseText(item["slice_id"]),
 		LeaseID: &leaseID, Model: optionalJobString(budget["frozen_model"]), Effort: optionalJobString(item["reserved_effort"]), MaxAttempts: count}
-	return campJob{request, leaseText(budget["attempt_id"]), leaseHas(leaseObject(item["spec"]), "edits")}
+	return campJob{request, leaseText(budget["attempt_id"]), leaseHas(leaseObject(item["spec"]), "edits")}, nil
 }
 
 func claimJob(repo string, s *State, id string, generation int) (campJob, error) {
@@ -51,11 +55,15 @@ func claimJob(repo string, s *State, id string, generation int) (campJob, error)
 	if !leaseHas(run, "request") || !leaseHas(item, "reservation") || row["state"] != "ACTIVE" || item["claimed"] == true || row["generation"] != generation {
 		return campJob{}, vocab.NewError("lease", "LEASE_MISMATCH", sid)
 	}
+	job, err := freezeJob(repo, s, run, item)
+	if err != nil {
+		return campJob{}, err
+	}
 	item["claimed"], row["job_pid"] = true, os.Getpid()
 	if _, err := SaveRun(s, run); err != nil {
 		return campJob{}, err
 	}
-	return freezeJob(repo, s, run, item), nil
+	return job, nil
 }
 
 func (j campJob) finishFailure(events *worktree.WorkerEvents, started time.Time, reason string) error {

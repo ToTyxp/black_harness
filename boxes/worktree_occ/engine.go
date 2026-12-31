@@ -31,7 +31,7 @@ func (e *WorktreeOccEngine) repository(repo string) (string, *State, error) {
 	return Repository(repo, e.ConfigDir)
 }
 
-func (e *WorktreeOccEngine) CheckBudget(contract worktree.BranchContract, model, effort *string, attempts int) error {
+func (e *WorktreeOccEngine) CheckBudget(contract worktree.BranchContract, model, effort *string, attempts vocab.Integer) error {
 	return CheckBudget(contract, model, effort, attempts)
 }
 

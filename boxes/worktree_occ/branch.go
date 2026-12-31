@@ -99,8 +99,8 @@ func ValidateContract(contract worktree.BranchContract) error {
 	if contract.MaxEffort != nil && !slices.Contains(worker.AllowedEfforts, *contract.MaxEffort) {
 		return fmt.Errorf("Invalid max_effort")
 	}
-	for _, limit := range []*int{contract.MaxAttempts, contract.MaxParallel} {
-		if limit != nil && *limit < 1 {
+	for _, limit := range []*vocab.Integer{contract.MaxAttempts, contract.MaxParallel} {
+		if limit != nil && limit.Compare(vocab.IntegerOf(1)) < 0 {
 			return fmt.Errorf("Attempt and parallel limits must be positive integers")
 		}
 	}

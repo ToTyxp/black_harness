@@ -8,7 +8,66 @@ import (
 
 	"bbx-go/contracts/ports/worktree"
 	"bbx-go/contracts/ports/worktree/snapshot"
+	"bbx-go/contracts/primitives/jsonstrict"
+	"bbx-go/vocab"
 )
+
+func TestOCCWideDelegationLimits(t *testing.T) {
+	e, repo := engineRepo(t)
+	parent := snapshot.DefaultBranchContract()
+	parent.Goal, parent.Gate = "parent", "true"
+	// The same three adjacent values are distinguishable in both original
+	// budget checks, even at the decimal conversion boundary.
+	prefix := "1" + strings.Repeat("0", vocab.MaxIntegerDigits-2)
+	base, err := vocab.ParseInteger(prefix + "1")
+	stateMust(t, err)
+	low, err := vocab.ParseInteger(prefix + "0")
+	stateMust(t, err)
+	high, err := vocab.ParseInteger(prefix + "2")
+	stateMust(t, err)
+	parent.MaxAttempts, parent.MaxParallel = &base, &base
+	_, err = e.BranchConfigure(repo, "limits", parent, worktree.BranchConfigureOptions{})
+	stateMust(t, err)
+	saved, err := e.ActiveBranch(repo, "limits")
+	stateMust(t, err)
+	if saved.Contract.MaxAttempts == nil || *saved.Contract.MaxAttempts != base || saved.Contract.MaxParallel == nil || *saved.Contract.MaxParallel != base {
+		t.Fatal("branch limits changed on reload")
+	}
+	ordinary := snapshot.DefaultBranchContract()
+	ordinary.Goal, ordinary.Gate, ordinary.BaseRef = "ordinary", "true", string(saved.TargetRef)
+	specified := true
+	b, err := e.BranchConfigure(repo, "ordinary", ordinary, worktree.BranchConfigureOptions{BaseSpecified: &specified})
+	stateMust(t, err)
+	if b.Contract.MaxAttempts != nil || b.Contract.MaxParallel != nil {
+		t.Fatal("ordinary branch inherited deputy limits")
+	}
+	opts := worktree.OpenDelegationOptions{Branch: "feat/limits", DeputyID: "lower", Allow: []string{"src/**"}, Goal: "child", Gate: "true"}
+	for _, field := range []string{"max_attempts", "max_parallel"} {
+		tooHigh := opts
+		exit := 1
+		if field == "max_attempts" {
+			tooHigh.MaxAttempts = &high
+			exit = 2
+		} else {
+			tooHigh.MaxParallel = &high
+		}
+		_, err = e.OpenDelegation(repo, tooHigh)
+		failure := leaseCode(t, err, "BUDGET_REJECTED")
+		if failure.Phase != "budget" || failure.ExitCode != exit {
+			t.Fatalf("wrong refusal for %s: %+v", field, failure)
+		}
+	}
+	opts.MaxAttempts = &low
+	child, err := e.OpenDelegation(repo, opts)
+	stateMust(t, err)
+	branch := child["child_branch"].(string)
+	status, err := e.Status(repo, worktree.StatusOptions{Branch: &branch})
+	stateMust(t, err)
+	row := rowMap(status["branches"].([]any)[0])
+	if row["max_attempts"] != jsonstrict.WireInteger(low) || row["max_parallel"] != jsonstrict.WireInteger(base) {
+		t.Fatal("deputy lost the narrowed attempts limit or the inherited parallelism limit")
+	}
+}
 
 func TestOCCDelegationContract(t *testing.T) {
 	f, err := ReadJSON("../../tests/fixtures/occdelegatecontract.json")
@@ -18,17 +77,19 @@ func TestOCCDelegationContract(t *testing.T) {
 		t.Fatal("missing delegation contracts")
 	}
 	parent := snapshot.NewBranchInstanceSnapshot("refs/heads/feat/task", "P")
-	attempts, parallel := 3, 2
+	attempts, parallel := vocab.IntegerOf(3), vocab.IntegerOf(2)
 	parent.Contract.Goal = "parent"
 	parent.Contract.Protect = []string{"secret"}
 	parent.Contract.MaxAttempts, parent.Contract.MaxParallel = &attempts, &parallel
 	for _, example := range cases {
 		row := leaseObject(example)
 		opts := worktree.OpenDelegationOptions{Goal: "child", Gate: "go test ./..."}
-		if attempts, ok := row["attempts"].(int); ok {
+		if n, ok := row["attempts"].(int); ok {
+			attempts := vocab.IntegerOf(n)
 			opts.MaxAttempts = &attempts
 		}
-		if limit, ok := row["parallel"].(int); ok {
+		if n, ok := row["parallel"].(int); ok {
+			limit := vocab.IntegerOf(n)
 			opts.MaxParallel = &limit
 		}
 		contract, err := delegationContract(parent, strings.Repeat("a", 32), []string{"src/**"}, leaseScope(row["protect"]), opts)
@@ -45,7 +106,7 @@ func TestOCCDelegationContract(t *testing.T) {
 			t.Errorf("got %+v want %+v", got, row["result"])
 		}
 	}
-	invalid := 0
+	invalid := vocab.IntegerOf(0)
 	if _, err := delegationContract(parent, "key", []string{"x"}, nil, worktree.OpenDelegationOptions{MaxAttempts: &invalid}); err == nil {
 		t.Fatal("invalid contract accepted")
 	}

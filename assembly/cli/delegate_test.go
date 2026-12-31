@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/vocab"
 )
 
 type delegatePort struct {
@@ -57,7 +58,7 @@ func TestDelegateContract(t *testing.T) {
 		t.Fatal(payload, code, err)
 	}
 	p := port.open
-	if !slices.Equal(p.Allow, tc.Allow) || !slices.Equal(p.Protect, tc.Protect) || p.Branch != tc.Branch || *p.MaxAttempts != 2 || *p.MaxParallel != 1 || *p.DeadlineTS != 2e9 {
+	if !slices.Equal(p.Allow, tc.Allow) || !slices.Equal(p.Protect, tc.Protect) || p.Branch != tc.Branch || *p.MaxAttempts != vocab.IntegerOf(2) || *p.MaxParallel != vocab.IntegerOf(1) || *p.DeadlineTS != 2e9 {
 		t.Fatal(p)
 	}
 	log := rt.Ledger.(*dispatchLedger)

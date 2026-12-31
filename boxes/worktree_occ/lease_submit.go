@@ -7,6 +7,7 @@ import (
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/contracts/primitives/pathrules"
 	"bbx-go/vocab"
 )
@@ -23,6 +24,14 @@ func blankLeaseField(value string) bool {
 	return strings.TrimFunc(value, func(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }) == ""
 }
 
+// An omitted limit and an explicit default have different request identities.
+func requestedAttempts(limit *vocab.Integer) any {
+	if limit == nil {
+		return nil
+	}
+	return jsonstrict.WireInteger(*limit)
+}
+
 func submitFingerprint(target string, options worktree.SubmitOptions) (string, error) {
 	if blankLeaseField(options.RequestID) {
 		return "", vocab.NewError("lease", "BAD_REQUEST_ID", "")
@@ -32,7 +41,7 @@ func submitFingerprint(target string, options worktree.SubmitOptions) (string, e
 			return "", vocab.NewError("lease", "INVALID_SLICES", "")
 		}
 	}
-	digest, err := Digest([]any{target, leaseOptional(options.RunID), options.Slices, leaseOptional(options.Model), leaseOptional(options.Effort), leaseOptional(options.MaxAttempts), leaseOptional(options.DefaultVerifyCmd), leaseOptional(options.AgySessionDir)})
+	digest, err := Digest([]any{target, leaseOptional(options.RunID), options.Slices, leaseOptional(options.Model), leaseOptional(options.Effort), requestedAttempts(options.MaxAttempts), leaseOptional(options.DefaultVerifyCmd), leaseOptional(options.AgySessionDir)})
 	if err != nil {
 		return "", vocab.NewError("lease", "INVALID_REQUEST", err.Error())
 	}
@@ -67,7 +76,7 @@ func submitInputs(repo, runID string, options worktree.SubmitOptions) (SliceMani
 
 func reservationRecord(b runner.BudgetEnvelope) map[string]any {
 	return map[string]any{
-		"frozen_model": leaseOptional(b.FrozenModel), "max_effort": b.MaxEffort, "max_attempts": b.MaxAttempts,
+		"frozen_model": leaseOptional(b.FrozenModel), "max_effort": b.MaxEffort, "max_attempts": jsonstrict.WireInteger(b.MaxAttempts),
 		"max_parallel": b.MaxParallel, "deadline_ts": leaseOptional(b.DeadlineTS), "attempt_id": b.AttemptID,
 	}
 }
@@ -82,7 +91,7 @@ func newTicket(row map[string]any) worktree.LeaseTicket {
 		InstanceID: binding.InstanceID, RunID: binding.RunID, SliceID: binding.SliceID, Generation: binding.Generation, State: worktree.LeaseActive, AttemptID: binding.AttemptID}
 }
 
-func reserveTicket(request RoundRequest, run, item map[string]any, pins any, contract worktree.BranchContract, requestID string, maximum int) (worktree.LeaseTicket, error) {
+func reserveTicket(request RoundRequest, run, item map[string]any, pins any, contract worktree.BranchContract, requestID string, maximum vocab.Integer) (worktree.LeaseTicket, error) {
 	readPins, err := ReadPins(request.Repo, leaseText(run["base_sha"]), pins)
 	if err != nil {
 		return worktree.LeaseTicket{}, err
@@ -115,7 +124,7 @@ func initialScopes(s *State, run map[string]any, count int) ([]pathrules.Scope, 
 	return OccupiedScopes(s, leaseText(run["target_ref"]), nil)
 }
 
-func (e *WorktreeOccEngine) register(repo string, s *State, run map[string]any, inputs map[string]any, options worktree.SubmitOptions, maximum int) ([]worktree.LeaseTicket, error) {
+func (e *WorktreeOccEngine) register(repo string, s *State, run map[string]any, inputs map[string]any, options worktree.SubmitOptions, maximum vocab.Integer) ([]worktree.LeaseTicket, error) {
 	instance, err := CheckInstance(s, leaseText(run["target_ref"]), leaseText(run["instance_id"]))
 	if err != nil {
 		return nil, err
@@ -213,11 +222,11 @@ func (e *WorktreeOccEngine) Submit(repo string, options worktree.SubmitOptions) 
 	if replay != nil {
 		return *replay, nil
 	}
-	maximum := worktree.DefaultSliceMaxAttempts
+	maximum := vocab.IntegerOf(worktree.DefaultSliceMaxAttempts)
 	if options.MaxAttempts != nil {
 		maximum = *options.MaxAttempts
 	}
-	if maximum < 1 {
+	if maximum.Compare(vocab.Integer{}) <= 0 {
 		return worktree.SubmitResult{}, vocab.NewError("lease", "INVALID_MAX_ATTEMPTS", "")
 	}
 	manifest, inputs, err := submitInputs(repo, runID, options)

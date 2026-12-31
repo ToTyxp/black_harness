@@ -58,7 +58,7 @@ func (x *roundExecution) activeRun() (map[string]any, error) {
 }
 
 func (x *roundExecution) execute() (map[string]any, error) {
-	if x.MaxAttempts < 1 {
+	if x.MaxAttempts.Compare(vocab.IntegerOf(1)) < 0 {
 		return nil, vocab.NewError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
 	}
 	if !x.Reverify && x.Model != nil {

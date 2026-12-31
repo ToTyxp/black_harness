@@ -24,7 +24,7 @@ type RoundRequest struct {
 	ExpectRound                           *json.Number
 	Note                                  string
 	Findings                              *string
-	MaxAttempts                           int
+	MaxAttempts                           vocab.Integer
 	FreshSession, RebaseTarget, WorkRetry bool
 	LeaseID                               *string
 }

@@ -1,6 +1,9 @@
 package worktree_occ
 
-import "bbx-go/contracts/ports/worktree"
+import (
+	"bbx-go/contracts/ports/worktree"
+	"bbx-go/vocab"
+)
 
 func (e *WorktreeOccEngine) roundRequest(repo, runID, sliceID string) (RoundRequest, error) {
 	if err := validateSliceIDs(runID, sliceID); err != nil {
@@ -10,7 +13,7 @@ func (e *WorktreeOccEngine) roundRequest(repo, runID, sliceID string) (RoundRequ
 	if err != nil {
 		return RoundRequest{}, err
 	}
-	return RoundRequest{Repo: repo, State: state, RunID: runID, SID: sliceID, MaxAttempts: worktree.DefaultSliceMaxAttempts}, nil
+	return RoundRequest{Repo: repo, State: state, RunID: runID, SID: sliceID, MaxAttempts: vocab.IntegerOf(worktree.DefaultSliceMaxAttempts)}, nil
 }
 
 func shouldRetryWork(opts worktree.RunSliceOptions) bool {

@@ -80,7 +80,7 @@ func TestOpenDelegationChecks(t *testing.T) {
 		func(o *worktree.OpenDelegationOptions) { o.Protect = []string{"../x"} },
 		func(o *worktree.OpenDelegationOptions) { o.Protect = []string{"a'\"b"} },
 		func(o *worktree.OpenDelegationOptions) { o.ReadPins = []string{"../bad"} },
-		func(o *worktree.OpenDelegationOptions) { zero := 0; o.MaxAttempts = &zero },
+		func(o *worktree.OpenDelegationOptions) { zero := vocab.IntegerOf(0); o.MaxAttempts = &zero },
 	} {
 		v := opts
 		change(&v)

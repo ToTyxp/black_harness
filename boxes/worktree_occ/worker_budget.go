@@ -53,7 +53,7 @@ func (q *WorkerBudget) acceptsPrevious(previous *string) bool {
 func (q *WorkerBudget) ReserveAttempt(previous *string) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed || q.failure != nil || !q.acceptsPrevious(previous) || len(q.order) >= q.budget.MaxAttempts {
+	if q.closed || q.failure != nil || !q.acceptsPrevious(previous) || q.budget.MaxAttempts.Compare(vocab.IntegerOf(len(q.order))) <= 0 {
 		return "", vocab.NewError("budget", "BUDGET_REJECTED", "")
 	}
 	key, err := runner.NextAttemptID(q.budget.AttemptID, len(q.order))

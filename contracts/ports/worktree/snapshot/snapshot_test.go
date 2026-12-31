@@ -5,8 +5,39 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+
+	"bbx-go/vocab"
 )
+
+func TestBranchLimitWirePrecision(t *testing.T) {
+	for _, digits := range []string{
+		"9223372036854775808", "9223372036854775809", "18446744073709551616",
+		"1" + strings.Repeat("0", 309), strings.Repeat("9", vocab.MaxIntegerDigits),
+	} {
+		var contract BranchContract
+		payload := []byte(`{"max_attempts":` + digits + `,"max_parallel":` + digits + `}`)
+		if err := json.Unmarshal(payload, &contract); err != nil {
+			t.Fatal(err)
+		}
+		if !contract.Configured() || contract.MaxAttempts == nil || contract.MaxParallel == nil ||
+			contract.MaxAttempts.String() != digits || contract.MaxParallel.String() != digits {
+			t.Fatalf("lost %d-digit branch limit", len(digits))
+		}
+		wire, err := json.Marshal(contract)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(wire, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if string(fields["max_attempts"]) != digits || string(fields["max_parallel"]) != digits {
+			t.Fatalf("limits were rounded or quoted: %s", wire)
+		}
+	}
+}
 
 func TestBranchSnapshotContract(t *testing.T) {
 	data, err := os.ReadFile("../../../../tests/fixtures/branchsnapshot.json")

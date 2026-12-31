@@ -2,6 +2,7 @@ package worktree_occ
 
 import (
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -14,22 +15,27 @@ func RequireIdle(item map[string]any) error {
 	return nil
 }
 
-func parallelSlotsExceeded(rows []worktree.ScopeLease, limit, count int) bool {
+func parallelSlotsExceeded(rows []worktree.ScopeLease, limit vocab.Integer, count int) bool {
 	active := 0
 	for _, row := range rows {
 		if row.State == "ACTIVE" || row.State == "UNKNOWN" {
 			active++
 		}
 	}
-	return active+count > limit
+	// Compare against remaining capacity without overflowing the machine sum.
+	return limit.Compare(vocab.IntegerOf(active)) < 0 || limit.SubInt(active).Compare(vocab.IntegerOf(count)) < 0
 }
 
 // ParallelLimitReached counts uncertain starts as occupied, including queued
 // reservations on the same branch in a different run.
 func ParallelLimitReached(state *State, run map[string]any, count int) (bool, error) {
-	limit, ok := run["branch_contract"].(map[string]any)["max_parallel"].(int)
-	if !ok {
+	raw := run["branch_contract"].(map[string]any)["max_parallel"]
+	if raw == nil {
 		return false, nil
+	}
+	limit, ok := jsonstrict.IntegerValue(raw)
+	if !ok {
+		return false, vocab.NewError("state", "BAD_STATE_RECORD", "max_parallel")
 	}
 	rows, err := OpenFor(state, run["target_ref"].(string), nil)
 	return parallelSlotsExceeded(rows, limit, count), err

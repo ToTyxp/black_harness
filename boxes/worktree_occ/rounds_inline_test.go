@@ -44,7 +44,7 @@ func TestInlineRoundUsesActualGitCandidate(t *testing.T) {
 		t.Fatal("inline edits reached worker")
 		return runner.TurnResult{}, nil
 	}, nil, nil, state.ConfigDir, nil)
-	result, err := rounds.Run(RoundRequest{Repo: repo, State: state, RunID: "R", SID: "S", MaxAttempts: 1})
+	result, err := rounds.Run(RoundRequest{Repo: repo, State: state, RunID: "R", SID: "S", MaxAttempts: vocab.IntegerOf(1)})
 	if err != nil || result["ok"] != true || result["fence_ok"] != true {
 		t.Fatalf("inline outcome %+v %#v", result, err)
 	}
@@ -64,7 +64,7 @@ func TestInlineRoundUsesActualGitCandidate(t *testing.T) {
 		t.Fatalf("unexpected publication or model usage: %v", current)
 	}
 	expected := json.Number("1")
-	replayed, err := rounds.Run(RoundRequest{Repo: repo, State: state, RunID: "R", SID: "S", MaxAttempts: 1, Reverify: true, AutoStage: true, ExpectRound: &expected})
+	replayed, err := rounds.Run(RoundRequest{Repo: repo, State: state, RunID: "R", SID: "S", MaxAttempts: vocab.IntegerOf(1), Reverify: true, AutoStage: true, ExpectRound: &expected})
 	if err != nil || replayed["ok"] != true || replayed["staged"] != true || replayed["pinned_oid"] != oid || replayed["round_id"] != "r2" || replayed["candidate_round_id"] != "r1" {
 		t.Fatalf("reverify: %+v %#v", replayed, err)
 	}

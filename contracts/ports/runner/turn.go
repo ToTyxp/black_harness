@@ -7,6 +7,7 @@ import (
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/guard"
 	"bbx-go/contracts/primitives/batchedits"
+	"bbx-go/vocab"
 )
 
 type ApprovalHandler func(guard.RPCApprovalRequest) (guard.RPCApprovalDecision, error)
@@ -22,16 +23,16 @@ func WithTurnCancelCheck(ctx context.Context, check CancelCheck) context.Context
 }
 
 type BudgetEnvelope struct {
-	FrozenModel *string  `json:"frozen_model"`
-	MaxEffort   string   `json:"max_effort"`
-	MaxAttempts int      `json:"max_attempts"`
-	MaxParallel int      `json:"max_parallel"`
-	DeadlineTS  *float64 `json:"deadline_ts"`
-	AttemptID   string   `json:"attempt_id"`
+	FrozenModel *string       `json:"frozen_model"`
+	MaxEffort   string        `json:"max_effort"`
+	MaxAttempts vocab.Integer `json:"max_attempts"`
+	MaxParallel int           `json:"max_parallel"`
+	DeadlineTS  *float64      `json:"deadline_ts"`
+	AttemptID   string        `json:"attempt_id"`
 }
 
 func NewBudgetEnvelope() BudgetEnvelope {
-	return BudgetEnvelope{MaxEffort: modelpolicy.AutoEscalateMaxEffort(), MaxAttempts: 1, MaxParallel: 1}
+	return BudgetEnvelope{MaxEffort: modelpolicy.AutoEscalateMaxEffort(), MaxAttempts: vocab.IntegerOf(1), MaxParallel: 1}
 }
 
 type TurnRequest struct {

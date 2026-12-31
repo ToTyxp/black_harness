@@ -63,7 +63,7 @@ type sliceExecution struct {
 	options                            worktree.RunSliceOptions
 	retry                              worktree.ReverifySliceOptions
 	budget                             worktree.BranchContract
-	attempts                           int
+	attempts                           vocab.Integer
 }
 
 func (s *sliceExecution) Status(repo string, options worktree.StatusOptions) (sliceRecord, error) {
@@ -73,7 +73,7 @@ func (s *sliceExecution) Status(repo string, options worktree.StatusOptions) (sl
 	}
 	return sliceRecord{"run": sliceRecord{"branch_contract": s.contract}}, s.statusErr
 }
-func (s *sliceExecution) CheckBudget(c worktree.BranchContract, model, effort *string, attempts int) error {
+func (s *sliceExecution) CheckBudget(c worktree.BranchContract, model, effort *string, attempts vocab.Integer) error {
 	s.calls = append(s.calls, "budget")
 	s.budget, s.attempts = c, attempts
 	return s.budgetErr
@@ -115,7 +115,7 @@ func TestSliceRunContract(t *testing.T) {
 			t.Fatal("mutated OCC evidence")
 		}
 		opt := port.options
-		actual := sliceRecord{"model": *opt.Model, "effort": *opt.Effort, "auto_stage": opt.AutoStage, "continue_turn": opt.ContinueTurn, "note": opt.Note, "findings": *opt.Findings, "expect_round": roundJSONValue(t, opt.ExpectRound), "max_attempts": *opt.MaxAttempts, "fresh_session": opt.FreshSession, "rebase_target": opt.RebaseTarget}
+		actual := sliceRecord{"model": *opt.Model, "effort": *opt.Effort, "auto_stage": opt.AutoStage, "continue_turn": opt.ContinueTurn, "note": opt.Note, "findings": *opt.Findings, "expect_round": roundJSONValue(t, opt.ExpectRound), "max_attempts": jsonstrict.WireInteger(*opt.MaxAttempts), "fresh_session": opt.FreshSession, "rebase_target": opt.RebaseTarget}
 		if !reflect.DeepEqual(actual, row["options"]) {
 			t.Errorf("options %v, want %v", actual, row["options"])
 		}
@@ -142,7 +142,7 @@ func TestSliceRunHandoff(t *testing.T) {
 	if err != nil || status != 0 || !slices.Equal(port.calls, []string{"status", "budget", "run"}) {
 		t.Fatalf("calls %v status %d: %v", port.calls, status, err)
 	}
-	if port.budget.Goal != "frozen" || *port.budget.MaxAttempts != 2 || port.attempts != min(worktree.DefaultSliceMaxAttempts, 2) || port.attempts != *port.options.MaxAttempts || !port.options.FreshSession || port.options.ExpectRound != nil || port.runID != "batch" || port.sliceID != "one" || port.repo != args.Values["repo"] {
+	if port.budget.Goal != "frozen" || *port.budget.MaxAttempts != vocab.IntegerOf(2) || port.attempts != vocab.IntegerOf(min(worktree.DefaultSliceMaxAttempts, 2)) || port.attempts != *port.options.MaxAttempts || !port.options.FreshSession || port.options.ExpectRound != nil || port.runID != "batch" || port.sliceID != "one" || port.repo != args.Values["repo"] {
 		t.Fatalf("bad run handoff %+v", port)
 	}
 	for _, tt := range []struct{ key, raw, code string }{{"expect_round", "r-3", "INVALID_EXPECT_ROUND"}, {"max_attempts", "0", "INVALID_ARGUMENTS"}} {

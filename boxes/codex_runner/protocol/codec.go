@@ -51,7 +51,11 @@ func Request(req runner.TurnRequest) (Message, error) {
 		if model == nil {
 			model = b.FrozenModel
 		}
-		budget = Message{"frozen_model": optional(b.FrozenModel), "max_effort": b.MaxEffort, "max_attempts": b.MaxAttempts, "max_parallel": b.MaxParallel, "deadline_ts": optional(b.DeadlineTS), "attempt_id": b.AttemptID}
+		budget = Message{
+			"frozen_model": optional(b.FrozenModel), "max_effort": b.MaxEffort,
+			"max_attempts": jsonstrict.WireInteger(b.MaxAttempts), "max_parallel": b.MaxParallel,
+			"deadline_ts": optional(b.DeadlineTS), "attempt_id": b.AttemptID,
+		}
 	}
 	policy, err := modelpolicy.ResolveRoleTurnPolicy(req.Role, modelpolicy.Overrides{Model: model, Effort: req.Effort, ServiceTier: req.ServiceTier})
 	if err != nil {

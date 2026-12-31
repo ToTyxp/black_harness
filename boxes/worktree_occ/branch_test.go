@@ -92,7 +92,7 @@ func TestOCCContractLimits(t *testing.T) {
 	c := snapshot.DefaultBranchContract()
 	stateMust(t, ValidateContract(c))
 	bad := " "
-	zero := 0
+	zero := vocab.IntegerOf(0)
 	nan := math.NaN()
 	for _, invalid := range []worktree.BranchContract{
 		{FrozenModel: &bad}, {MaxEffort: &bad}, {MaxAttempts: &zero}, {MaxParallel: &zero}, {DeadlineTS: &nan},

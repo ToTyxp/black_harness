@@ -30,8 +30,9 @@ func inheritedLimit[T any](override, parent *T) *T {
 	return override
 }
 
-func exceedsParentLimit[T int | float64](limit, parent *T) bool {
-	return parent != nil && limit != nil && *limit > *parent
+func exceedsParentLimits(child, parent worktree.BranchContract) bool {
+	return parent.DeadlineTS != nil && child.DeadlineTS != nil && *child.DeadlineTS > *parent.DeadlineTS ||
+		parent.MaxParallel != nil && child.MaxParallel != nil && child.MaxParallel.Compare(*parent.MaxParallel) > 0
 }
 
 func delegationContract(parent worktree.BranchInstanceSnapshot, key string, scope, protect []string, opts worktree.OpenDelegationOptions) (worktree.BranchContract, error) {
@@ -52,14 +53,14 @@ func delegationContract(parent worktree.BranchInstanceSnapshot, key string, scop
 	if err := ValidateContract(contract); err != nil {
 		return worktree.BranchContract{}, vocab.NewError("delegate", "BAD_BRANCH_CONTRACT", err.Error())
 	}
-	count := 1
+	count := vocab.IntegerOf(worktree.DefaultSliceMaxAttempts)
 	if contract.MaxAttempts != nil {
 		count = *contract.MaxAttempts
 	}
 	if err := CheckBudget(inherited, contract.FrozenModel, contract.MaxEffort, count); err != nil {
 		return worktree.BranchContract{}, err
 	}
-	if exceedsParentLimit(contract.DeadlineTS, inherited.DeadlineTS) || exceedsParentLimit(contract.MaxParallel, inherited.MaxParallel) ||
+	if exceedsParentLimits(contract, inherited) ||
 		contract.DeadlineTS != nil && *contract.DeadlineTS <= leaseTime() {
 		return worktree.BranchContract{}, vocab.NewError("budget", "BUDGET_REJECTED", "")
 	}

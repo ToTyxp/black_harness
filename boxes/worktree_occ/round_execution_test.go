@@ -82,7 +82,7 @@ func TestOCCRoundExecutionContract(t *testing.T) {
 	for _, raw := range cases {
 		tc := roundObject(raw)
 		invalid := *x
-		invalid.MaxAttempts = tc["max_attempts"].(int)
+		invalid.MaxAttempts = vocab.IntegerOf(tc["max_attempts"].(int))
 		invalid.Model = roundOption(tc["model"])
 		_, err := invalid.execute()
 		var e *vocab.BbxError

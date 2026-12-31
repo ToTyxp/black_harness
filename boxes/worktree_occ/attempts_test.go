@@ -1,10 +1,12 @@
 package worktree_occ
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"bbx-go/contracts/ports/runner"
@@ -91,7 +93,7 @@ func attemptBudget(t *testing.T, save func() error, events *worktree.WorkerEvent
 	t.Helper()
 	item := map[string]any{"generation": 1, "attempts_used": 2}
 	attempt := map[string]any{"dispatch_kind": "worker", "preflight_reserved": preflight}
-	budget := runner.BudgetEnvelope{AttemptID: "test:1", MaxAttempts: 2, MaxParallel: 1, MaxEffort: "medium"}
+	budget := runner.BudgetEnvelope{AttemptID: "test:1", MaxAttempts: vocab.IntegerOf(2), MaxParallel: 1, MaxEffort: "medium"}
 	if err := PrepareBudget(item, attempt, budget); err != nil {
 		t.Fatal(err)
 	}
@@ -233,5 +235,33 @@ func TestMalformedAttempt(t *testing.T) {
 	}
 	if _, err = q.ReserveAttempt(nil); err == nil {
 		t.Fatal("malformed new identity")
+	}
+}
+
+func TestOCCReservationRoundTrip(t *testing.T) {
+	for _, decimal := range []string{"1", "9223372036854775808", "1" + strings.Repeat("0", 309)} {
+		value, err := vocab.ParseInteger(decimal)
+		leaseOK(t, err)
+		budget := runner.BudgetEnvelope{AttemptID: "worker", MaxAttempts: value, MaxParallel: 1, MaxEffort: "medium"}
+		attempt := map[string]any{"dispatch_kind": "worker"}
+		leaseOK(t, PrepareBudget(map[string]any{"generation": 1, "attempts_used": 0}, attempt, budget))
+		var want any = json.Number(decimal)
+		if decimal == "1" {
+			want = 1
+		}
+		if raw := leaseObject(attempt["budget"])["max_attempts"]; raw != want {
+			t.Fatalf("wire budget %T %v, want %T %v", raw, raw, want, want)
+		}
+		saves := 0
+		quota, err := NewWorkerBudget("", attempt, func() error { saves++; return nil }, nil)
+		leaseOK(t, err)
+		if quota.budget.MaxAttempts != value {
+			t.Fatal("lost budget", quota.budget)
+		}
+		// Reserve metadata once. No worker call is issued by this test.
+		key, err := quota.ReserveAttempt(nil)
+		if err != nil || key != "worker" || saves != 1 || len(quota.order) != 1 {
+			t.Fatal(key, err, saves)
+		}
 	}
 }

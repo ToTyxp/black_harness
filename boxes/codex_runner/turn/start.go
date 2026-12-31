@@ -17,6 +17,7 @@ import (
 	"bbx-go/boxes/codex_runner/settings"
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/runner"
+	"bbx-go/vocab"
 )
 
 type BudgetRejected string
@@ -113,13 +114,13 @@ func (t *Turn) checkBudget(params Message) error {
 	if b == nil {
 		return nil
 	}
-	if b.MaxParallel < 1 || b.MaxAttempts < 1 {
+	if b.MaxParallel < 1 || b.MaxAttempts.Compare(vocab.Integer{}) <= 0 {
 		return BudgetRejected("Invalid budget limits")
 	}
 	if strings.TrimSpace(t.AttemptID()) == "" {
 		return BudgetRejected("Missing attempt reservation")
 	}
-	if len(t.StartedAttemptIDs()) >= b.MaxAttempts {
+	if b.MaxAttempts.Compare(vocab.IntegerOf(len(t.StartedAttemptIDs()))) <= 0 {
 		return BudgetRejected("Attempt limit reached")
 	}
 	if d := b.DeadlineTS; d != nil && !(*d > float64(time.Now().UnixNano())/1e9 && *d <= math.MaxFloat64) {

@@ -27,14 +27,14 @@ func TestOCCRoundsContract(t *testing.T) {
 	req := occ.RoundRequest{State: state, RunID: "R", SID: "S"}
 	for _, raw := range cases {
 		tc := raw.(map[string]any)
-		req.MaxAttempts = tc["max_attempts"].(int)
+		req.MaxAttempts = vocab.IntegerOf(tc["max_attempts"].(int))
 		got, err := rounds.Run(req)
 		var domain *vocab.BbxError
 		if got != nil || !errors.As(err, &domain) || domain.Code != tc["code"] || domain.Message != tc["message"] {
 			t.Fatalf("bad request: %+v %v", got, err)
 		}
 	}
-	req.MaxAttempts = 1
+	req.MaxAttempts = vocab.IntegerOf(1)
 	stale := "stale"
 	req.LeaseID = &stale
 	item := map[string]any{"slice_id": "S", "generation": 1, "rounds": []any{}, "attempts_used": 0}

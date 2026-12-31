@@ -11,20 +11,20 @@ func BranchCoordinators() []string {
 }
 
 type BranchContract struct {
-	Protect         []string `json:"protect"`
-	Plan            *string  `json:"plan"`
-	Goal            string   `json:"goal"`
-	Gate            string   `json:"gate"`
-	AgySessionDir   *string  `json:"agy_session_dir"`
-	BaseRef         string   `json:"base_ref"`
-	FrozenModel     *string  `json:"frozen_model"`
-	MaxEffort       *string  `json:"max_effort"`
-	MaxAttempts     *int     `json:"max_attempts"`
-	MaxParallel     *int     `json:"max_parallel"`
-	DeadlineTS      *float64 `json:"deadline_ts"`
-	DelegationID    *string  `json:"delegation_id"`
-	DelegationDepth int      `json:"delegation_depth"`
-	AllowedScope    []string `json:"allowed_scope"`
+	Protect         []string       `json:"protect"`
+	Plan            *string        `json:"plan"`
+	Goal            string         `json:"goal"`
+	Gate            string         `json:"gate"`
+	AgySessionDir   *string        `json:"agy_session_dir"`
+	BaseRef         string         `json:"base_ref"`
+	FrozenModel     *string        `json:"frozen_model"`
+	MaxEffort       *string        `json:"max_effort"`
+	MaxAttempts     *vocab.Integer `json:"max_attempts"`
+	MaxParallel     *vocab.Integer `json:"max_parallel"`
+	DeadlineTS      *float64       `json:"deadline_ts"`
+	DelegationID    *string        `json:"delegation_id"`
+	DelegationDepth int            `json:"delegation_depth"`
+	AllowedScope    []string       `json:"allowed_scope"`
 }
 
 func DefaultBranchContract() BranchContract {

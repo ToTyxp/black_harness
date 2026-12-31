@@ -67,7 +67,9 @@ func TestRunTurn(t *testing.T) {
 	if !got.OK || got.RawText != "fixed" || *got.SessionID != "s" {
 		t.Fatalf("fixed turn %+v", got)
 	}
-	req.Budget = &runner.BudgetEnvelope{MaxEffort: "high", MaxAttempts: 1, MaxParallel: 1, AttemptID: "attempt"}
+	budget := runner.NewBudgetEnvelope()
+	budget.AttemptID = "attempt"
+	req.Budget = &budget
 	got, err = port.RunTurn(req, nil)
 	must(t, err)
 	if !got.OK || !got.StartUnknown {

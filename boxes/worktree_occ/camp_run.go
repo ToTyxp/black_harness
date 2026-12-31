@@ -41,7 +41,10 @@ func (e *WorktreeOccEngine) RunCamp(repo string, receipt worktree.SubmitResult) 
 	}
 	jobs := make([]campJob, len(items))
 	for i, item := range items {
-		jobs[i] = freezeJob(repo, s, run, item)
+		jobs[i], err = freezeJob(repo, s, run, item)
+		if err != nil {
+			return err
+		}
 	}
 	return runCampJobs(jobs, func(job campJob) error {
 		_, err := job.execute(e.Rounds.Run, e.Rounds.workerEvents)

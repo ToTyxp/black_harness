@@ -76,7 +76,7 @@ func TestSubmitContract(t *testing.T) {
 	job := port.orders[0]
 	item := job.Slices[0]
 	scope := item["scope"].(map[string]any)
-	if job.RequestID != tc.Port.RequestID || *job.MaxAttempts != 2 || *job.DefaultVerifyCmd != "go test" || item["slice_id"] != "s1" || item["intent"] != "task" ||
+	if job.RequestID != tc.Port.RequestID || *job.MaxAttempts != vocab.IntegerOf(2) || *job.DefaultVerifyCmd != "go test" || item["slice_id"] != "s1" || item["intent"] != "task" ||
 		!reflect.DeepEqual(scope["allowed"], tc.Allow) || !reflect.DeepEqual(scope["protected"], tc.Protect) || !reflect.DeepEqual(item["context_refs"], tc.Context) || !reflect.DeepEqual(item["read_pins"], tc.ReadPins) {
 		t.Fatalf("incorrect single-slice transfer %+v", job)
 	}

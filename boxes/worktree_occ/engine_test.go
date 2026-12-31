@@ -7,6 +7,7 @@ import (
 
 	"bbx-go/contracts/ports/worktree"
 	"bbx-go/contracts/ports/worktree/snapshot"
+	"bbx-go/vocab"
 )
 
 func engineRepo(t *testing.T) (*WorktreeOccEngine, string) {
@@ -34,7 +35,7 @@ func TestOCCEngineContract(t *testing.T) {
 		}
 	}
 	contract := snapshot.DefaultBranchContract()
-	stateMust(t, e.CheckBudget(contract, nil, nil, 1))
+	stateMust(t, e.CheckBudget(contract, nil, nil, vocab.IntegerOf(1)))
 	child, err := e.ResolveChildWorktree(repo, "task")
 	if err != nil || child == nil || child.Registered {
 		t.Fatal(child, err)

@@ -10,6 +10,7 @@ import (
 
 	"bbx-go/boxes/codex_runner/appserver"
 	"bbx-go/contracts/ports/runner"
+	"bbx-go/vocab"
 )
 
 type fixedRPC struct {
@@ -100,6 +101,8 @@ func TestBudgetLimits(t *testing.T) {
 		reason string
 	}{
 		{func(tr *Turn) { tr.budget.MaxParallel = 0 }, "limits"},
+		{func(tr *Turn) { tr.budget.MaxAttempts = vocab.Integer{} }, "limits"},
+		{func(tr *Turn) { tr.budget.MaxAttempts = vocab.IntegerOf(-1) }, "limits"},
 		{func(tr *Turn) { tr.attemptID = " " }, "reservation"},
 		{func(tr *Turn) { tr.started = []string{"x", "y"} }, "limit reached"},
 		{func(tr *Turn) { d := 0.0; tr.budget.DeadlineTS = &d }, "deadline"},

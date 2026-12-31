@@ -13,9 +13,30 @@ import (
 
 	"bbx-go/contracts/primitives/batchedits"
 	"bbx-go/contracts/primitives/jsonstrict"
+	"bbx-go/vocab"
 )
 
 func ptr[T any](v T) *T { return &v }
+
+func TestBudgetEnvelopeIntegers(t *testing.T) {
+	for _, digits := range []string{"9007199254740993", "9223372036854775808", strings.Repeat("9", vocab.MaxIntegerDigits)} {
+		var envelope BudgetEnvelope
+		must(t, json.Unmarshal([]byte(`{"max_attempts":`+digits+`,"max_parallel":3}`), &envelope))
+		data, err := json.Marshal(envelope)
+		must(t, err)
+		var fields map[string]json.RawMessage
+		must(t, json.Unmarshal(data, &fields))
+		if envelope.MaxAttempts.String() != digits || string(fields["max_attempts"]) != digits || envelope.MaxParallel != 3 {
+			t.Fatalf("budget changed in transit: %s", data)
+		}
+	}
+	for _, bad := range []string{`"2"`, "false", "1.5", strings.Repeat("1", vocab.MaxIntegerDigits+1)} {
+		var envelope BudgetEnvelope
+		if err := json.Unmarshal([]byte(`{"max_attempts":`+bad+`}`), &envelope); err == nil {
+			t.Fatal("accepted invalid max_attempts")
+		}
+	}
+}
 
 func must(t *testing.T, err error) {
 	t.Helper()

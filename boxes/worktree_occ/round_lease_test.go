@@ -8,12 +8,14 @@ import (
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
+	"bbx-go/vocab"
 )
 
 func roundLeaseInput(t *testing.T) (RoundRequest, map[string]any, map[string]any, map[string]any, worktree.BranchInstanceSnapshot) {
 	t.Helper()
 	state := NewState(t.TempDir(), t.TempDir())
-	request := RoundRequest{State: state, RunID: "R", SID: "S", MaxAttempts: 2}
+	request := RoundRequest{State: state, RunID: "R", SID: "S", MaxAttempts: vocab.IntegerOf(2)}
 	spec := map[string]any{"scope": map[string]any{"allowed": []any{"src/**"}, "protected": []any{}}}
 	item := map[string]any{"slice_id": "S", "generation": 2, "attempts_used": 0, "spec": spec, "rounds": []any{}}
 	run := map[string]any{"run_id": "R", "instance_id": "I", "contract_version": 1, "target_ref": "refs/heads/topic", "branch_contract": map[string]any{}, "slices": map[string]any{"S": item}}
@@ -94,7 +96,7 @@ func TestRoundLeaseReservation(t *testing.T) {
 	if err := authorizeRound(req, run, item, attempt, 0, nil, snapshot); err != nil || attempt["preflight_reserved"] != true {
 		t.Fatalf("submitted %v %+v", err, attempt)
 	}
-	req.MaxAttempts = 1
+	req.MaxAttempts = vocab.IntegerOf(1)
 	roundFailure(t, authorizeRound(req, run, item, attempt, 0, nil, snapshot), "LEASE_MISMATCH")
 	snapshot.ContractVersion++
 	roundFailure(t, authorizeRound(req, run, item, attempt, 0, nil, snapshot), "BRANCH_CONTRACT_CHANGED")
@@ -140,9 +142,9 @@ func TestRoundAdmissionErrors(t *testing.T) {
 		t.Fatal("accepted infinite stored budget")
 	}
 	req, run, item, attempt, snapshot = roundLeaseInput(t)
-	limit := 1
+	limit := vocab.IntegerOf(1)
 	snapshot.Contract.MaxParallel = &limit
-	roundObject(run["branch_contract"])["max_parallel"] = limit
+	roundObject(run["branch_contract"])["max_parallel"] = jsonstrict.WireInteger(limit)
 	if err := os.Symlink(req.State.Common, req.State.Root); err != nil {
 		t.Fatal(err)
 	}
@@ -159,9 +161,9 @@ func TestRoundParallelSlots(t *testing.T) {
 	if _, err := SaveRun(req.State, run); err != nil {
 		t.Fatal(err)
 	}
-	limit := 1
+	limit := vocab.IntegerOf(1)
 	snapshot.Contract.MaxParallel = &limit
-	roundObject(run["branch_contract"])["max_parallel"] = limit
+	roundObject(run["branch_contract"])["max_parallel"] = jsonstrict.WireInteger(limit)
 	second := map[string]any{"spec": item["spec"]}
 	if err := authorizeRound(req, run, item, second, 1, nil, snapshot); err != nil || second["reason"] != "BUDGET_PARALLEL_EXCEEDED" || second["lease_id"] != nil {
 		t.Fatalf("parallel admission %+v %v", second, err)

@@ -47,7 +47,7 @@ func TestActiveBranchContract(t *testing.T) {
 	_, err = ordinaryContract("topic", c)
 	journalError(t, err, "BAD_BRANCH_CONTRACT")
 	c = snapshot.DefaultBranchContract()
-	n := -1
+	n := vocab.IntegerOf(-1)
 	c.MaxAttempts = &n
 	_, err = ordinaryContract("topic", c)
 	journalError(t, err, "BAD_BRANCH_CONTRACT")

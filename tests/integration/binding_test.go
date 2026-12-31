@@ -6,6 +6,7 @@ import (
 
 	"bbx-go/assembly/container"
 	"bbx-go/contracts/ports/worktree/snapshot"
+	"bbx-go/vocab"
 )
 
 func TestRuntimeBindsIsolatedPorts(t *testing.T) {
@@ -17,7 +18,7 @@ func TestRuntimeBindsIsolatedPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.OCC.CheckBudget(snapshot.DefaultBranchContract(), nil, nil, 1); err != nil {
+	if err := rt.OCC.CheckBudget(snapshot.DefaultBranchContract(), nil, nil, vocab.IntegerOf(1)); err != nil {
 		t.Fatal(err)
 	}
 	id := container.RecordRejectionAt(rt.Ledger, "INVALID_ARGUMENTS", root, false, 2)

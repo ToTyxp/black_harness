@@ -65,7 +65,7 @@ type RunSliceOptions struct {
 	Note         string
 	Findings     *string
 	ExpectRound  *json.Number // Canonical nonnegative decimal, nil when omitted.
-	MaxAttempts  *int
+	MaxAttempts  *vocab.Integer
 	FreshSession bool
 	RebaseTarget bool
 }
@@ -93,8 +93,8 @@ type OpenDelegationOptions struct {
 	Gate        string
 	ReadPins    []string
 	Protect     []string
-	MaxAttempts *int
-	MaxParallel *int
+	MaxAttempts *vocab.Integer
+	MaxParallel *vocab.Integer
 	DeadlineTS  *float64
 	MaxEffort   *string
 }
@@ -106,7 +106,7 @@ type SubmitOptions struct {
 	RunID            *string
 	Model            *string
 	Effort           *string
-	MaxAttempts      *int
+	MaxAttempts      *vocab.Integer
 	DefaultVerifyCmd *string
 	AgySessionDir    *string
 }
@@ -128,7 +128,7 @@ type AbortLeaseOptions struct {
 // Callers must invoke the release function returned by each successful OpenBranchReview
 // or CreateCowSandbox. A sandbox must also be marked stopped once all writers exit.
 type WorktreeOccPort interface {
-	CheckBudget(contract BranchContract, model, effort *string, attempts int) error
+	CheckBudget(contract BranchContract, model, effort *string, attempts vocab.Integer) error
 	BranchConfigure(repo, branch string, contract BranchContract, options BranchConfigureOptions) (BranchInstanceSnapshot, error)
 	ActiveBranch(repo, branch string) (BranchInstanceSnapshot, error)
 	VerifiedDelivery(repo string, snapshot BranchInstanceSnapshot, verifiedSHA string) (*BranchReviewRecord, error)

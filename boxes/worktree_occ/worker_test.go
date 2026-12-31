@@ -21,7 +21,7 @@ func workerFixture(t *testing.T, repo string) *workerDispatch {
 	item := map[string]any{"slice_id": "S", "generation": 2, "attempts_used": 0}
 	spec := map[string]any{"intent": "task", "verify_cmd": "go test", "scope": map[string]any{"allowed": []any{"src/**"}, "protected": []any{}}, "context_refs": []any{"src/code"}, "plan": "src/delete"}
 	attempt := map[string]any{"lease_id": "L", "base_sha": "HEAD", "round_id": "r1", "spec_version": 1, "spec": spec, "dynamic_read_pins": []any{}, "note": "note", "effort": "medium"}
-	budget := runner.BudgetEnvelope{MaxAttempts: 2, MaxParallel: 1, MaxEffort: "high", AttemptID: "A"}
+	budget := runner.BudgetEnvelope{MaxAttempts: vocab.IntegerOf(2), MaxParallel: 1, MaxEffort: "high", AttemptID: "A"}
 	if err := PrepareBudget(item, attempt, budget); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestOCCWorkerContract(t *testing.T) {
 			}
 			return runner.TurnResult{OK: true, SessionID: workerString("thread"), WorkerState: workerString("need_context"), Reads: []batchedits.ContextRead{{Path: "src/delete", StartLine: 1, EndLine: 2}}}, nil
 		}
-		if calls != 2 || req.Budget.AttemptID != "A:ctx1" || req.Budget.MaxAttempts != 1 || *req.SessionID != "thread" || *req.ExpectedPoolInstanceID != "pool" ||
+		if calls != 2 || req.Budget.AttemptID != "A:ctx1" || req.Budget.MaxAttempts != vocab.IntegerOf(1) || *req.SessionID != "thread" || *req.ExpectedPoolInstanceID != "pool" ||
 			!strings.Contains(req.Prompt, `"text":"1: clear"`) || !strings.Contains(req.Prompt, `"intent":"task"`) {
 			t.Fatalf("continuation %+v", req)
 		}
@@ -210,7 +210,7 @@ func TestWorkerFailureBoundaries(t *testing.T) {
 	w = workerFixture(t, repo)
 	w.rounds.bindLease = func(string, runner.PoolBinding, string) error { return os.ErrPermission }
 	w.rounds.workerTurn = func(req runner.TurnRequest) (runner.TurnResult, error) {
-		req.Budget.MaxAttempts = 99
+		req.Budget.MaxAttempts = vocab.IntegerOf(99)
 		if key, err := req.ReserveAttempt("A"); err != nil || key != "A:2" {
 			t.Fatalf("tier two %q %v", key, err)
 		}

@@ -1,10 +1,12 @@
 package worktree_occ
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"bbx-go/contracts/ports/worktree"
@@ -51,7 +53,8 @@ func TestOCCSubmit(t *testing.T) {
 			example.Effort = &x
 		}
 		if x, ok := c["budget"].(int); ok {
-			example.MaxAttempts = &x
+			limit := vocab.IntegerOf(x)
+			example.MaxAttempts = &limit
 		}
 		got, err := submitFingerprint("refs/heads/feat/topic", example)
 		if err != nil || got != c["digest"] {
@@ -109,7 +112,7 @@ func TestOCCSubmitRejections(t *testing.T) {
 	opts.RunID = &id
 	fail(opts)
 	opts = defaults
-	zero := 0
+	zero := vocab.IntegerOf(0)
 	opts.MaxAttempts = &zero
 	fail(opts)
 	opts = defaults
@@ -149,7 +152,7 @@ func TestOCCRegistration(t *testing.T) {
 	run, err := e.initRun(repo, s, "run", "refs/heads/feat/topic", "", manifest, false)
 	leaseOK(t, err)
 	run["instance_id"] = "wrong"
-	if _, err := e.register(repo, s, run, inputs, opts, 1); err == nil {
+	if _, err := e.register(repo, s, run, inputs, opts, vocab.IntegerOf(1)); err == nil {
 		t.Fatal("wrong instance")
 	}
 	run["instance_id"] = "inst_live"
@@ -157,32 +160,32 @@ func TestOCCRegistration(t *testing.T) {
 	spec := leaseObject(item["spec"])
 	verify := spec["verify_cmd"]
 	spec["verify_cmd"] = ""
-	_, err = e.register(repo, s, run, inputs, opts, 1)
+	_, err = e.register(repo, s, run, inputs, opts, vocab.IntegerOf(1))
 	leaseCode(t, err, "SPEC_INCOMPLETE")
 	spec["verify_cmd"] = verify
 	scope := leaseObject(spec["scope"])
 	patterns := scope["allowed"]
 	scope["allowed"] = []any{"../bad"}
-	_, err = e.register(repo, s, run, inputs, opts, 1)
+	_, err = e.register(repo, s, run, inputs, opts, vocab.IntegerOf(1))
 	leaseCode(t, err, "INVALID_SCOPE")
 	scope["allowed"] = patterns
 	req := RoundRequest{State: s, Repo: repo, RunID: "run", SID: "one"}
-	maximum := 1
+	maximum := vocab.IntegerOf(1)
 	contract := snapshot.DefaultBranchContract()
 	contract.MaxAttempts = &maximum
-	_, err = reserveTicket(req, run, item, inputs["one"], contract, "R", 2)
+	_, err = reserveTicket(req, run, item, inputs["one"], contract, "R", vocab.IntegerOf(2))
 	leaseCode(t, err, "BUDGET_REJECTED")
 	effort := "invalid"
 	req.Effort = &effort
-	if _, err := reserveTicket(req, run, item, inputs["one"], contract, "R", 1); err == nil {
+	if _, err := reserveTicket(req, run, item, inputs["one"], contract, "R", vocab.IntegerOf(1)); err == nil {
 		t.Fatal("bad effort accepted")
 	}
 	req.Effort = nil
 	// The recorded branch had no attempt cap when the run was prepared.
-	_, err = reserveTicket(req, run, item, inputs["one"], contract, "R", 1)
+	_, err = reserveTicket(req, run, item, inputs["one"], contract, "R", vocab.IntegerOf(1))
 	leaseCode(t, err, "BRANCH_BUDGET_CHANGED")
 	spec["edits"] = []any{map[string]any{"op": "create", "path": "src/one.txt", "new": "x"}}
-	if _, err := e.register(repo, s, run, inputs, opts, 1); err != nil || item["preflight_reserved"] != false {
+	if _, err := e.register(repo, s, run, inputs, opts, vocab.IntegerOf(1)); err != nil || item["preflight_reserved"] != false {
 		t.Fatalf("inline reserved preflight: %#v", err)
 	}
 	opts.Branch = "topic--dep-x"
@@ -190,7 +193,7 @@ func TestOCCRegistration(t *testing.T) {
 		t.Fatal("missing delegation accepted")
 	}
 	leaseOK(t, os.Symlink(s.Common, s.Root+"/"+vocab.RunLocksSubdir))
-	if _, err := e.register(repo, s, run, inputs, opts, 1); err == nil {
+	if _, err := e.register(repo, s, run, inputs, opts, vocab.IntegerOf(1)); err == nil {
 		t.Fatal("bad lease state accepted")
 	}
 	if _, err := e.Submit(repo, opts); err == nil {
@@ -211,4 +214,71 @@ func TestOCCParallelLimit(t *testing.T) {
 	leaseOK(t, os.Symlink(s.Common, s.Root))
 	_, err = initialScopes(s, run, 1)
 	leaseCode(t, err, "BAD_STATE_PATH")
+}
+
+// Inputs and digests are from the fixed reference's public submit/status
+// methods. The request, including a wide numeric value, is frozen before the
+// host receives a ticket. These calls stop at admission and never run a worker.
+func TestOCCWideInlineSubmit(t *testing.T) {
+	for _, tc := range []struct{ decimal, changed, digest string }{
+		{"9223372036854775807", "9223372036854775808", "54e448b6b1868fdd8c11e8eb2ac5565130ce32b0220f5ac8f9629869af911bad"},
+		{"9223372036854775808", "9223372036854775809", "f8263f1300fbcbe708efe71e7197d674e084b4fe843e8fd236197699101f08b5"},
+		{"1" + strings.Repeat("0", 309), "1" + strings.Repeat("0", 308) + "1", "99de05bd99ae6cdc3a8eb04906fced5483b4d307722fc18b3eb4f52627a389e2"},
+	} {
+		repo, _ := delegationRepo(t)
+		// The primary ref is explicit so local Git defaults cannot change the fixture.
+		if current, err := Line(repo, "branch", "--show-current"); err != nil {
+			t.Fatal(err)
+		} else if current != "main" {
+			_, err = Git(repo, "branch", "-m", "main")
+			leaseOK(t, err)
+		}
+		e := NewWorktreeOccEngine(nil, EngineOptions{ConfigDir: t.TempDir()})
+		limit, err := vocab.ParseInteger(tc.decimal)
+		leaseOK(t, err)
+		contract := snapshot.DefaultBranchContract()
+		contract.Goal, contract.Gate = "one", "true"
+		contract.MaxAttempts, contract.MaxParallel = &limit, &limit
+		const branch = "feat/task"
+		_, err = e.BranchConfigure(repo, branch, contract, worktree.BranchConfigureOptions{})
+		leaseOK(t, err)
+		id := "job"
+		opts := worktree.SubmitOptions{Branch: branch, RequestID: "exact", RunID: &id, MaxAttempts: &limit, Slices: []map[string]any{{
+			"slice_id": "direct", "scope": map[string]any{"allowed": []any{"result"}}, "verify_cmd": "test -s result", "intent": "Create result",
+			"edits": []any{map[string]any{"op": "create", "path": "result", "new": "done\n"}},
+		}}}
+		first, err := e.Submit(repo, opts)
+		leaseOK(t, err)
+		if !first.OK || first.Replayed || len(first.Tickets) != 1 || first.Tickets[0].State != "ACTIVE" {
+			t.Fatal(first)
+		}
+		replay, err := e.Submit(repo, opts)
+		leaseOK(t, err)
+		if !replay.Replayed || !reflect.DeepEqual(first.Tickets, replay.Tickets) {
+			t.Fatal("replay changed ticket")
+		}
+		different, err := vocab.ParseInteger(tc.changed)
+		leaseOK(t, err)
+		opts.MaxAttempts = &different
+		_, err = e.Submit(repo, opts)
+		leaseCode(t, err, "REQUEST_CONFLICT")
+		view, err := e.Status(repo, worktree.StatusOptions{RunID: &id})
+		leaseOK(t, err)
+		run := leaseObject(view["run"])
+		item := leaseObject(leaseObject(run["slices"])["direct"])
+		reservation := leaseObject(item["reservation"])
+		var want any = json.Number(tc.decimal)
+		if tc.decimal == "9223372036854775807" {
+			want = int(9223372036854775807)
+		}
+		if leaseObject(run["request"])["sha256"] != tc.digest || reservation["max_attempts"] != want ||
+			reservation["max_parallel"] != worktree.F3MaxParallelSlots || item["attempts_used"] != 0 {
+			t.Fatalf("incorrect reservation, digest or usage: %v %v", run["request"], reservation)
+		}
+		job, err := freezeJob(repo, nil, run, item)
+		leaseOK(t, err)
+		if !job.inline || job.request.MaxAttempts != limit {
+			t.Fatal("wide limit lost at handoff")
+		}
+	}
 }

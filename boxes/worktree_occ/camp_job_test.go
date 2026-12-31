@@ -84,7 +84,9 @@ func TestOCCJobEvents(t *testing.T) {
 	item, row := abortItem(run)
 	row["job_pid"] = os.Getpid()
 	leaseOK(t, s.SaveRun(run))
-	job := freezeJob("repo", s, run, item)
+	leaseObject(item["reservation"])["max_attempts"] = 1
+	job, err := freezeJob("repo", s, run, item)
+	leaseOK(t, err)
 	failed := func(RoundRequest) (map[string]any, error) { return nil, vocab.NewError("dispatch", "FAILED", "reason") }
 	finishCount := 0
 	events := &worktree.WorkerEvents{Finish: func(repo string, result runner.TurnResult, started float64, key *string) (string, error) {
@@ -94,7 +96,7 @@ func TestOCCJobEvents(t *testing.T) {
 		finishCount++
 		return "event", nil
 	}}
-	_, err := job.execute(failed, events)
+	_, err = job.execute(failed, events)
 	leaseCode(t, err, "FAILED")
 	if finishCount != 1 {
 		t.Fatal("missing finish")
@@ -150,4 +152,29 @@ func TestOCCBlankLeaseIdentifiers(t *testing.T) {
 			t.Errorf("nonempty ID rejected at %U", r)
 		}
 	}
+}
+
+// A malformed stored limit must not turn into a zero-attempt claim.
+func TestOCCInvalidJobReservation(t *testing.T) {
+	e, repo, s, options := submitExample(t)
+	receipt, err := e.Submit(repo, options)
+	leaseOK(t, err)
+	run, err := s.Run(receipt.RunID, true)
+	leaseOK(t, err)
+	item, _ := abortItem(run)
+	budget := leaseObject(item["reservation"])
+	budget["max_attempts"] = "2"
+	leaseOK(t, s.SaveRun(run))
+	ticket := receipt.Tickets[0]
+	_, err = e.RunJob(repo, ticket.LeaseID, ticket.Generation)
+	leaseCode(t, err, "BAD_STATE_RECORD")
+	after, err := s.Run(receipt.RunID, true)
+	leaseOK(t, err)
+	unchanged, _ := abortItem(after)
+	if unchanged["claimed"] == true {
+		t.Fatal("invalid ticket claimed")
+	}
+	pid := os.Getpid()
+	leaseOK(t, e.HandoffCamp(repo, receipt, &pid, nil))
+	leaseCode(t, e.RunCamp(repo, receipt), "BAD_STATE_RECORD")
 }

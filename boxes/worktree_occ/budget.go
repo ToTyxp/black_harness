@@ -8,6 +8,7 @@ import (
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -22,12 +23,12 @@ func deadlineReached(deadline *float64) bool {
 }
 
 // CheckBudget checks explicit overrides only. The spec may set the effort later.
-func CheckBudget(contract worktree.BranchContract, model, effort *string, attempts int) error {
+func CheckBudget(contract worktree.BranchContract, model, effort *string, attempts vocab.Integer) error {
 	policy, err := modelpolicy.ResolveRoleTurnPolicy("worker", modelpolicy.Overrides{Model: model, Effort: effort})
 	if err != nil {
 		return budgetRejected(err.Error())
 	}
-	if attempts < 1 || contract.MaxAttempts != nil && attempts > *contract.MaxAttempts ||
+	if attempts.Compare(vocab.Integer{}) <= 0 || contract.MaxAttempts != nil && attempts.Compare(*contract.MaxAttempts) > 0 ||
 		deadlineReached(contract.DeadlineTS) ||
 		model != nil && contract.FrozenModel != nil && *model != *contract.FrozenModel ||
 		effort != nil && contract.MaxEffort != nil && slices.Index(policy.AllowedEfforts, *policy.Effort) > slices.Index(policy.AllowedEfforts, *contract.MaxEffort) {
@@ -43,6 +44,14 @@ func budgetValue[T any](value *T) any {
 	return *value
 }
 
+func sameBudgetLimit(raw any, limit *vocab.Integer) bool {
+	if limit == nil {
+		return raw == nil
+	}
+	n, ok := jsonstrict.IntegerValue(raw)
+	return ok && n.Compare(*limit) == 0
+}
+
 func sameBudget(limits map[string]any, contract worktree.BranchContract) bool {
 	deadline := limits["deadline_ts"]
 	if ts, ok := deadline.(int); ok {
@@ -50,8 +59,8 @@ func sameBudget(limits map[string]any, contract worktree.BranchContract) bool {
 	}
 	return limits["frozen_model"] == budgetValue(contract.FrozenModel) &&
 		limits["max_effort"] == budgetValue(contract.MaxEffort) &&
-		limits["max_attempts"] == budgetValue(contract.MaxAttempts) &&
-		limits["max_parallel"] == budgetValue(contract.MaxParallel) &&
+		sameBudgetLimit(limits["max_attempts"], contract.MaxAttempts) &&
+		sameBudgetLimit(limits["max_parallel"], contract.MaxParallel) &&
 		deadline == budgetValue(contract.DeadlineTS)
 }
 
@@ -87,13 +96,13 @@ func CheckDispatch(run, item map[string]any, contract worktree.BranchContract, d
 	if deadlineReached(contract.DeadlineTS) {
 		return nil, "", vocab.NewError("budget", "BUDGET_DEADLINE_EXCEEDED", "")
 	}
-	if !deterministic && contract.MaxAttempts != nil && item["attempts_used"].(int) >= *contract.MaxAttempts {
+	if !deterministic && contract.MaxAttempts != nil && contract.MaxAttempts.Compare(vocab.IntegerOf(item["attempts_used"].(int))) <= 0 {
 		return nil, "", vocab.NewError("budget", "BUDGET_ATTEMPTS_EXHAUSTED", "")
 	}
 	return limits, cap, nil
 }
 
-func Envelope(run, item map[string]any, model, effort *string, requested int, contract worktree.BranchContract, deterministic bool) (runner.BudgetEnvelope, error) {
+func Envelope(run, item map[string]any, model, effort *string, requested vocab.Integer, contract worktree.BranchContract, deterministic bool) (runner.BudgetEnvelope, error) {
 	_, cap, err := CheckDispatch(run, item, contract, deterministic, model, effort)
 	if err != nil {
 		return runner.BudgetEnvelope{}, err
@@ -102,11 +111,15 @@ func Envelope(run, item map[string]any, model, effort *string, requested int, co
 		model = contract.FrozenModel
 	}
 	if contract.MaxAttempts != nil && !deterministic {
-		requested = min(requested, *contract.MaxAttempts-item["attempts_used"].(int))
+		requested = requested.Min(contract.MaxAttempts.SubInt(item["attempts_used"].(int)))
 	}
 	parallel := worktree.F3MaxParallelSlots
 	if contract.MaxParallel != nil {
-		parallel = min(parallel, *contract.MaxParallel)
+		var ok bool
+		parallel, ok = contract.MaxParallel.Min(vocab.IntegerOf(parallel)).Int()
+		if !ok {
+			return runner.BudgetEnvelope{}, budgetRejected("")
+		}
 	}
 	rounds := item["rounds"].([]any)
 	key := fmt.Sprintf("%s:%s:%s:%d:%d", run["instance_id"], run["run_id"], item["slice_id"], item["generation"], len(rounds)+1)

@@ -47,12 +47,12 @@ func TestOCCBudgetContract(t *testing.T) {
 	if f.Baseline != "34b70c13aa33e8052f001f2d97695b91aea87f88" || len(f.Cases) != 3 {
 		t.Fatal("missing budget baseline")
 	}
-	contract := worktree.BranchContract{FrozenModel: budgetPtr("fixed"), MaxEffort: budgetPtr("medium"), MaxAttempts: budgetPtr(3), MaxParallel: budgetPtr(2)}
+	contract := worktree.BranchContract{FrozenModel: budgetPtr("fixed"), MaxEffort: budgetPtr("medium"), MaxAttempts: budgetPtr(vocab.IntegerOf(3)), MaxParallel: budgetPtr(vocab.IntegerOf(2))}
 	limits := map[string]any{"frozen_model": "fixed", "max_effort": "medium", "max_attempts": 3, "max_parallel": 2, "deadline_ts": nil}
 	run := map[string]any{"branch_contract": limits, "instance_id": "I", "run_id": "R", "target_ref": "refs/heads/test"}
 	for _, tc := range f.Cases {
 		item := map[string]any{"attempts_used": tc.Used, "generation": 4, "slice_id": "S", "rounds": []any{map[string]any{}}}
-		got, err := occ.Envelope(run, item, &tc.Model, contract.MaxEffort, tc.Requested, contract, tc.Deterministic)
+		got, err := occ.Envelope(run, item, &tc.Model, contract.MaxEffort, vocab.IntegerOf(tc.Requested), contract, tc.Deterministic)
 		if tc.Error != "" {
 			requireBudgetError(t, err, tc.Error)
 		} else if err != nil || !reflect.DeepEqual(got, tc.Want) {
@@ -70,7 +70,7 @@ func TestOCCBudgetHandoff(t *testing.T) {
 	contract := worktree.BranchContract{FrozenModel: &model, DeadlineTS: &deadline}
 	run := map[string]any{"branch_contract": map[string]any{"frozen_model": model, "deadline_ts": deadline}, "instance_id": "I", "run_id": "R"}
 	item := map[string]any{"rounds": []any{}, "slice_id": "S", "generation": 1}
-	got, err := occ.Envelope(run, item, nil, nil, 1, contract, false)
+	got, err := occ.Envelope(run, item, nil, nil, vocab.IntegerOf(1), contract, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,17 +84,17 @@ func TestOCCBudgetHandoff(t *testing.T) {
 func TestOCCBudgetPreflight(t *testing.T) {
 	levels := modelpolicy.Default().Roles["worker"].AllowedEfforts
 	minimum, maximum := levels[0], levels[len(levels)-1]
-	c := worktree.BranchContract{MaxEffort: &minimum, MaxAttempts: budgetPtr(2), FrozenModel: budgetPtr("fixed")}
+	c := worktree.BranchContract{MaxEffort: &minimum, MaxAttempts: budgetPtr(vocab.IntegerOf(2)), FrozenModel: budgetPtr("fixed")}
 	for _, effort := range []*string{nil, budgetPtr(strings.ToUpper(minimum))} {
-		if err := occ.CheckBudget(c, nil, effort, 1); err != nil {
+		if err := occ.CheckBudget(c, nil, effort, vocab.IntegerOf(1)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, err := range []error{
-		occ.CheckBudget(c, budgetPtr(""), nil, 1), occ.CheckBudget(c, nil, budgetPtr("invalid"), 1),
-		occ.CheckBudget(c, nil, nil, 0), occ.CheckBudget(c, nil, nil, 3), occ.CheckBudget(c, budgetPtr("other"), nil, 1),
-		occ.CheckBudget(c, nil, &maximum, 1),
-		occ.CheckBudget(worktree.BranchContract{DeadlineTS: budgetPtr(1.0)}, nil, nil, 1),
+		occ.CheckBudget(c, budgetPtr(""), nil, vocab.IntegerOf(1)), occ.CheckBudget(c, nil, budgetPtr("invalid"), vocab.IntegerOf(1)),
+		occ.CheckBudget(c, nil, nil, vocab.IntegerOf(0)), occ.CheckBudget(c, nil, nil, vocab.IntegerOf(3)), occ.CheckBudget(c, budgetPtr("other"), nil, vocab.IntegerOf(1)),
+		occ.CheckBudget(c, nil, &maximum, vocab.IntegerOf(1)),
+		occ.CheckBudget(worktree.BranchContract{DeadlineTS: budgetPtr(1.0)}, nil, nil, vocab.IntegerOf(1)),
 	} {
 		requireBudgetError(t, err, "BUDGET_REJECTED")
 	}
@@ -105,12 +105,12 @@ func TestOCCDispatchBounds(t *testing.T) {
 	run := map[string]any{"branch_contract": limits, "target_ref": "test", "instance_id": "I", "run_id": "R"}
 	item := map[string]any{"attempts_used": 2, "rounds": []any{}, "generation": 2, "slice_id": "S"}
 	c := worktree.BranchContract{}
-	got, err := occ.Envelope(run, item, nil, nil, 2, c, false)
-	if err != nil || got.MaxParallel != worktree.F3MaxParallelSlots || got.MaxAttempts != 2 ||
+	got, err := occ.Envelope(run, item, nil, nil, vocab.IntegerOf(2), c, false)
+	if err != nil || got.MaxParallel != worktree.F3MaxParallelSlots || got.MaxAttempts != vocab.IntegerOf(2) ||
 		got.MaxEffort != modelpolicy.AutoEscalateMaxEffort() || got.AttemptID != "I:R:S:2:1" {
 		t.Fatalf("unexpected default envelope %+v %v", got, err)
 	}
-	c.MaxAttempts = budgetPtr(2)
+	c.MaxAttempts = budgetPtr(vocab.IntegerOf(2))
 	_, _, err = occ.CheckDispatch(run, item, c, false, nil, nil)
 	requireBudgetError(t, err, "BRANCH_BUDGET_CHANGED")
 	limits["max_attempts"] = 2
@@ -125,4 +125,59 @@ func TestOCCDispatchBounds(t *testing.T) {
 	limits["deadline_ts"] = 1
 	_, _, err = occ.CheckDispatch(run, item, c, true, nil, nil)
 	requireBudgetError(t, err, "BUDGET_DEADLINE_EXCEEDED")
+}
+
+// Original _budget.envelope keeps the request for deterministic replay;
+// worker reservations subtract previously charged attempts without rounding.
+func TestOCCExactBudgetRemainders(t *testing.T) {
+	for _, tc := range []struct {
+		limit     string
+		used      int
+		remaining string
+	}{
+		{"9223372036854775808", 1, "9223372036854775807"},
+		{"9223372036854775808", 9223372036854775807, "1"},
+		{"1" + strings.Repeat("0", 309), 1, strings.Repeat("9", 309)},
+	} {
+		limit, err := vocab.ParseInteger(tc.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contract := worktree.BranchContract{MaxAttempts: &limit, MaxParallel: &limit}
+		limits := map[string]any{"max_attempts": json.Number(tc.limit), "max_parallel": json.Number(tc.limit)}
+		run := map[string]any{"branch_contract": limits, "target_ref": "refs/heads/feat/topic", "instance_id": "I", "run_id": "R"}
+		item := map[string]any{"slice_id": "s", "generation": 1, "rounds": []any{}, "attempts_used": tc.used}
+		for _, deterministic := range []bool{false, true} {
+			got, err := occ.Envelope(run, item, nil, nil, limit, contract, deterministic)
+			want := tc.remaining
+			if deterministic {
+				want = tc.limit
+			}
+			if err != nil || got.MaxAttempts.String() != want || got.MaxParallel != worktree.F3MaxParallelSlots || item["attempts_used"] != tc.used {
+				t.Fatalf("deterministic=%v got %+v %v, want %s", deterministic, got, err, want)
+			}
+		}
+		if err := occ.CheckBudget(contract, nil, nil, limit); err != nil {
+			t.Fatal(err)
+		}
+		greater, err := vocab.ParseInteger(tc.limit + "0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireBudgetError(t, occ.CheckBudget(contract, nil, nil, greater), "BUDGET_REJECTED")
+		limits["max_parallel"] = json.Number(greater.String())
+		_, _, err = occ.CheckDispatch(run, item, contract, false, nil, nil)
+		requireBudgetError(t, err, "BRANCH_BUDGET_CHANGED")
+	}
+}
+
+func TestOCCInvalidSlotLimit(t *testing.T) {
+	invalid, err := vocab.ParseInteger("-9223372036854775809")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contract := worktree.BranchContract{MaxParallel: &invalid}
+	run := map[string]any{"branch_contract": map[string]any{"max_parallel": json.Number(invalid.String())}}
+	_, err = occ.Envelope(run, nil, nil, nil, vocab.IntegerOf(1), contract, false)
+	requireBudgetError(t, err, "BUDGET_REJECTED")
 }
