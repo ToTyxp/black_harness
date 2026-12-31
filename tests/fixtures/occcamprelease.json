@@ -1,0 +1,174 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "mode": "before",
+      "lease": "L",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        },
+        "rounds": []
+      },
+      "released": true,
+      "state": "ESCALATED",
+      "detail": "error"
+    },
+    {
+      "mode": "active",
+      "lease": "L",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": "pool"
+        },
+        "rounds": []
+      },
+      "released": true,
+      "state": "UNKNOWN",
+      "detail": "JOB_INTERRUPTED"
+    },
+    {
+      "mode": "pending",
+      "lease": "L",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        },
+        "rounds": [
+          {
+            "lease_id": "L",
+            "attempt_states": {
+              "A": "authorized"
+            }
+          }
+        ]
+      },
+      "released": true,
+      "state": "UNKNOWN",
+      "detail": "JOB_INTERRUPTED"
+    },
+    {
+      "mode": "other",
+      "lease": "other",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        },
+        "rounds": []
+      },
+      "released": null,
+      "state": "ACTIVE",
+      "detail": null
+    },
+    {
+      "mode": "moved",
+      "lease": "L",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": 0,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        },
+        "rounds": []
+      },
+      "released": null,
+      "state": "ACTIVE",
+      "detail": null
+    },
+    {
+      "mode": "complete",
+      "lease": "L",
+      "item": {
+        "lease": {
+          "lease_id": "L",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "SUBMITTED",
+          "write_scope": [
+            "src/**"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A",
+          "pool_instance_id": null
+        },
+        "rounds": []
+      },
+      "released": true,
+      "state": "SUBMITTED",
+      "detail": null
+    }
+  ]
+}
