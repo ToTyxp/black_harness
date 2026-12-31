@@ -1,0 +1,367 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "event": {},
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "other_tool",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "anomaly_type": "TURN_EXEC_ERROR",
+        "is_anomaly": true,
+        "provider": "codex",
+        "duration_ms": 17,
+        "event_id": "evt_20261231_012345abcdef",
+        "ts_minute": "2026-12-31T01:02Z",
+        "repo_hash": "repo_012345abcdef",
+        "metrics": {
+          "tok_per_sec": 3.5,
+          "cache_hit_rate": 0.75,
+          "input_tokens": 30,
+          "resolved_tier": "fast",
+          "requested_tier": "private",
+          "effort": "xhigh",
+          "last_tool_kind": "commandExecution",
+          "raw_diag": "private"
+        },
+        "local_only": {
+          "workspace": "private"
+        }
+      },
+      "want": {
+        "event_id": "evt_20261231_012345abcdef",
+        "ts_minute": "2026-12-31T01:02Z",
+        "repo_hash": "repo_012345abcdef",
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "duration_ms": 17,
+        "anomaly_type": "TURN_EXEC_ERROR",
+        "provider": "codex",
+        "metrics": {
+          "input_tokens": 30,
+          "tok_per_sec": 3.5,
+          "cache_hit_rate": 0.75,
+          "resolved_tier": "fast",
+          "effort": "xhigh",
+          "last_tool_kind": "commandExecution"
+        }
+      }
+    },
+    {
+      "event": {
+        "component": {},
+        "action": "bad",
+        "exit_code": true,
+        "is_anomaly": true,
+        "duration_ms": -1,
+        "event_id": "bad",
+        "repo_hash": "bad",
+        "metrics": {
+          "tok_per_sec": 9223372036854775808,
+          "cache_hit_rate": 2,
+          "elapsed_sec": -1,
+          "step_count": true,
+          "effort": []
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "other_tool",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "TOOL_EXEC_ERROR",
+        "metrics": {}
+      }
+    },
+    {
+      "event": {
+        "component": "other",
+        "action": "agy_response",
+        "provider": "agy",
+        "metrics": {
+          "input_tokens": null,
+          "output_tokens": 4,
+          "cached_input_tokens": 0,
+          "reasoning_tokens": null,
+          "response_duration_ms": 12,
+          "created_at": "2020-01-01"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "agy_response",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "provider": "agy",
+        "metrics": {
+          "output_tokens": 4,
+          "cached_input_tokens": 0,
+          "response_duration_ms": 12,
+          "input_tokens": null,
+          "reasoning_tokens": null
+        }
+      }
+    },
+    {
+      "event": {
+        "component": "other",
+        "action": "agy_response",
+        "provider": "agy",
+        "metrics": {
+          "reasoning_tokens": 4,
+          "response_duration_ms": null
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "agy_response",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "provider": "agy",
+        "metrics": {
+          "reasoning_tokens": 4,
+          "response_duration_ms": null
+        }
+      }
+    },
+    {
+      "event": {
+        "component": "worktree_occ",
+        "action": "merge_main",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "worktree_occ",
+        "action": "merge_main",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "merge_telemetry": {
+          "verified_sha": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "event": {
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb",
+          "subcommand": "merge-main",
+          "raw_diag": "private"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "merge_telemetry": {
+          "verified_sha": "abababababababababababababababababababab",
+          "subcommand": "merge-main"
+        }
+      }
+    },
+    {
+      "event": {
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "abababababababababababababababababababab"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE"
+      }
+    },
+    {
+      "event": {
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "bad"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE"
+      }
+    },
+    {
+      "event": {
+        "component": "other",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb",
+          "subcommand": "merge-main",
+          "raw_diag": "private"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE"
+      }
+    },
+    {
+      "event": {
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": false,
+        "merge_telemetry": {
+          "verified_sha": "AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb",
+          "subcommand": "merge-main",
+          "raw_diag": "private"
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE"
+      }
+    },
+    {
+      "event": {
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "merge_telemetry": {
+          "verified_sha": "AbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAbAb",
+          "subcommand": "merge-main",
+          "raw_diag": "private"
+        },
+        "is_anomaly": true
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "runtime_hook",
+        "action": "post_tool_bbx",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "TOOL_EXEC_ERROR"
+      }
+    },
+    {
+      "event": {
+        "component": "bbx_cli",
+        "action": "run_batch",
+        "metrics": {
+          "batch_wall_ms": 1500,
+          "critical_path_ms": 1000,
+          "coordinator_wakeups": 2,
+          "auto_healed_slices": 0,
+          "loop_breakers_tripped": 1,
+          "parallel_speedup_ratio": 1.25
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "bbx_cli",
+        "action": "run_batch",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "metrics": {
+          "batch_wall_ms": 1500,
+          "critical_path_ms": 1000,
+          "coordinator_wakeups": 2,
+          "auto_healed_slices": 0,
+          "loop_breakers_tripped": 1,
+          "parallel_speedup_ratio": 1.25
+        }
+      }
+    },
+    {
+      "event": {
+        "is_anomaly": false,
+        "anomaly_type": "TURN_FAILED",
+        "metrics": {
+          "input_tokens": -1,
+          "cache_hit_rate": 1,
+          "elapsed_sec": 0,
+          "step_count": 9223372036854775807
+        }
+      },
+      "want": {
+        "event_id": "",
+        "ts_minute": "",
+        "repo_hash": "unknown",
+        "component": "other",
+        "action": "other_tool",
+        "exit_code": 0,
+        "duration_ms": 0,
+        "anomaly_type": "NONE",
+        "metrics": {
+          "step_count": 9223372036854775807,
+          "cache_hit_rate": 1,
+          "elapsed_sec": 0
+        }
+      }
+    }
+  ]
+}

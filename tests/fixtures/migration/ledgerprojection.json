@@ -1,0 +1,10 @@
+{
+  "package": "boxes/fact_ledger",
+  "suite": "cli-and-protocol",
+  "source": [
+    "boxes/fact_ledger/projection.py"
+  ],
+  "fixture": "tests/fixtures/ledgerprojection.json",
+  "contract": "TestLedgerProjectionContract",
+  "integration": "tests/integration/ledgerprojection_test.go"
+}
