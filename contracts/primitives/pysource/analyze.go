@@ -299,8 +299,13 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 	line := head[0].line
 	async := head[0].text == "async"
 	if async {
-		if kind != "def" && (kind != "for" && kind != "with" || p.compile && !s.async) {
-			return s, invalid(line, "invalid async statement")
+		if kind != "def" {
+			if kind != "for" && kind != "with" {
+				return s, invalid(line, "invalid syntax")
+			}
+			if p.compile && !s.async {
+				return s, invalid(line, "'async "+kind+"' outside async function")
+			}
 		}
 		head = head[1:]
 	}
@@ -536,7 +541,7 @@ func (p *analyzer) simple(s scope, tokens []token) *SyntaxError {
 			n = len(tokens)
 		}
 		if n == 0 {
-			return invalid(tokens[0].line, "empty statement")
+			return invalid(tokens[0].line, "invalid syntax")
 		}
 		stmt := tokens[:n]
 		if err := checkSimple(stmt, s, p.compile); err != nil {
@@ -560,41 +565,69 @@ func (p *analyzer) simple(s scope, tokens []token) *SyntaxError {
 
 func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 	first, last := stmt[0], stmt[len(stmt)-1]
-	if compile && !s.async {
+	switch first.text {
+	case "=", ":", "async", "if", "def", "class", "else", "for", "while":
+		return invalid(first.line, "invalid syntax")
+	case "pass", "break", "continue":
+		if len(stmt) > 1 {
+			return invalid(first.line, "invalid syntax")
+		}
+	case "from":
+		if last.text == "*" {
+			return nil
+		}
+		if last.text == "," {
+			return invalid(last.line, "trailing comma not allowed without surrounding parentheses")
+		}
+	case "import":
+		if last.text == "," {
+			return invalid(last.line, "invalid syntax")
+		}
+	}
+	// Target and operand syntax errors precede compile-time scope errors.
+	if err := checkUnpacking(stmt, compile); err != nil {
+		return err
+	}
+	if err := expression(stmt); err != nil || !compile {
+		return err
+	}
+	return checkStatementScope(stmt, s)
+}
+
+func checkStatementScope(stmt []token, s scope) *SyntaxError {
+	first := stmt[0]
+	if !s.async {
 		for _, t := range stmt {
 			if t.text == "await" {
+				if !s.inFunction {
+					return invalid(t.line, "'await' outside function")
+				}
 				return invalid(t.line, "'await' outside async function")
 			}
 		}
 	}
-	if compile && s.inExceptionGroup && (first.text == "return" || !s.loop && (first.text == "break" || first.text == "continue")) {
-		return invalid(first.line, "control flow cannot leave an except* handler")
+	if s.inExceptionGroup && (first.text == "return" || !s.loop && (first.text == "break" || first.text == "continue")) {
+		return invalid(first.line, "'break', 'continue' and 'return' cannot appear in an except* block")
 	}
 	switch first.text {
+	case "nonlocal":
+		if !s.nested {
+			return invalid(first.line, "nonlocal declaration not allowed at module level")
+		}
 	case "return", "yield":
-		if compile && !s.inFunction {
+		if !s.inFunction {
 			return invalid(first.line, "'"+first.text+"' outside function")
 		}
-	case "break", "continue":
-		if compile && !s.loop {
-			return invalid(first.line, "'"+first.text+"' outside loop")
+	case "break":
+		if !s.loop {
+			return invalid(first.line, "'break' outside loop")
 		}
-	case "=", ":", "async", "if", "def", "class", "else", "for", "while":
-		return invalid(first.line, "invalid statement")
+	case "continue":
+		if !s.loop {
+			return invalid(first.line, "'continue' not properly in loop")
+		}
 	}
-	if (first.text == "pass" || first.text == "break" || first.text == "continue") && len(stmt) > 1 {
-		return invalid(first.line, "unexpected operand")
-	}
-	if last.text == "*" && first.text == "from" {
-		return nil
-	}
-	if last.text == "," && (first.text == "from" || first.text == "import") {
-		return invalid(last.line, "trailing comma requires parenthesized import")
-	}
-	if err := checkUnpacking(stmt, compile); err != nil {
-		return err
-	}
-	return expression(stmt)
+	return nil
 }
 
 func needsOperand(text string) bool {
@@ -616,6 +649,12 @@ func expression(stmt []token) *SyntaxError {
 	}
 	for i := 1; i < len(stmt); i++ {
 		t, prev := stmt[i], stmt[i-1]
+		if statementInExpression(prev.text, t.text) {
+			if prev.text == "else" {
+				return invalid(t.line, "expected expression after 'else', but statement is given")
+			}
+			return invalid(t.line, "invalid syntax")
+		}
 		if badPair(prev.text, t.text) || stmt[0].text != "from" && brokenAttribute(prev.text, t.text) {
 			return invalid(t.line, "expected expression")
 		}
@@ -630,6 +669,18 @@ func expression(stmt []token) *SyntaxError {
 		return err
 	}
 	return nestedElements(stmt)
+}
+
+func statementInExpression(prev, next string) bool {
+	switch next {
+	case "return", "pass", "break", "continue", "raise", "assert", "del", "global", "nonlocal":
+		return true
+	case "for":
+		// A comprehension may follow an expression, but cannot replace
+		// the required operand of a conditional expression.
+		return prev == "else"
+	}
+	return false
 }
 
 func brokenAttribute(previous, next string) bool {
