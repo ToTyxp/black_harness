@@ -1,0 +1,12 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {
+   "max_turns":2,
+   "max_workers":1,
+   "initial":"OPEN",
+   "pending_detach":"DRAINING",
+   "after_stop":"DRAINING"
+  }
+ ]
+}

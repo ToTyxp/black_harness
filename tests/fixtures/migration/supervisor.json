@@ -1,0 +1,8 @@
+{
+ "package":"boxes/codex_runner/daemon",
+ "suite":"codex-runner",
+ "source":["boxes/codex_runner/_supervisor.py"],
+ "fixture":"tests/fixtures/supervisor.json",
+ "contract":"TestSupervisorContract",
+ "integration":"tests/integration/supervisor_test.go"
+}
