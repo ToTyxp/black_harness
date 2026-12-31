@@ -1,10 +1,12 @@
 package worktree_occ
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"bbx-go/contracts/policies/modelpolicy"
@@ -19,7 +21,7 @@ type RoundRequest struct {
 	RunID, SID                            string
 	Model, Effort                         *string
 	AutoStage, Continuation, Reverify     bool
-	ExpectRound                           *int
+	ExpectRound                           *json.Number
 	Note                                  string
 	Findings                              *string
 	MaxAttempts                           int
@@ -59,14 +61,14 @@ func stopAttempt(attempt map[string]any) {
 	}
 }
 
-func validateRoundPreflight(run, item map[string]any, expected *int, continuation bool) (int, error) {
+func validateRoundPreflight(run, item map[string]any, expected *json.Number, continuation bool) (int, error) {
 	number := len(item["rounds"].([]any))
-	if expected != nil && (number == 0 || *expected != number) {
+	if expected != nil && (number == 0 || expected.String() != strconv.Itoa(number)) {
 		found := "None"
 		if number != 0 {
 			found = fmt.Sprint(number)
 		}
-		return 0, vocab.NewError("round", "ROUND_CONFLICT", fmt.Sprintf("Expected %d, found %s", *expected, found))
+		return 0, vocab.NewError("round", "ROUND_CONFLICT", fmt.Sprintf("Expected %s, found %s", *expected, found))
 	}
 	if continuation && number == 0 {
 		return 0, vocab.NewError("round", "NO_ROUND_TO_CONTINUE", roundText(item["slice_id"]))

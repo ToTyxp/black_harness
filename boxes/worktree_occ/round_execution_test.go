@@ -3,6 +3,7 @@ package worktree_occ
 import (
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/vocab"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -119,7 +120,7 @@ func TestOCCRoundExecStartFailures(t *testing.T) {
 		}},
 		{"effort", func(x *roundExecution) { x.Effort = workerString("bad") }},
 		{"invalid rebase", func(x *roundExecution) { x.item["pending_f3_rebase"] = map[string]any{}; roundSaveFixture(t, x) }},
-		{"expected round", func(x *roundExecution) { x.ExpectRound = budgetPtrForRound(1) }},
+		{"expected round", func(x *roundExecution) { x.ExpectRound = requestedRound("1") }},
 		{"interrupted", func(x *roundExecution) {
 			delete(x.attempt, "owner_pid")
 			x.item["rounds"] = []any{x.attempt}
@@ -168,7 +169,7 @@ func TestOCCRoundExecStartFailures(t *testing.T) {
 	}
 }
 
-func budgetPtrForRound(n int) *int { return &n }
+func requestedRound(n json.Number) *json.Number { return &n }
 
 func TestOCCRoundExecPendingStage(t *testing.T) {
 	x := roundTestExecution(t)
@@ -178,10 +179,10 @@ func TestOCCRoundExecPendingStage(t *testing.T) {
 	x.item["pending_stage"] = "pending"
 	x.item["rounds"] = []any{x.attempt}
 	roundSaveFixture(t, x)
-	x.ExpectRound = budgetPtrForRound(2)
+	x.ExpectRound = requestedRound("2")
 	_, err := x.execute()
 	roundFailure(t, err, "ROUND_CONFLICT")
-	x.ExpectRound = budgetPtrForRound(1)
+	x.ExpectRound = requestedRound("1")
 	if _, err = x.resumeStage("wrong"); err == nil || !strings.Contains(err.Error(), "Pending stage") {
 		t.Fatalf("stage mismatch %v", err)
 	}

@@ -1,6 +1,8 @@
 package worktree
 
 import (
+	"encoding/json"
+
 	"bbx-go/contracts/policies/reviewpolicy"
 	"bbx-go/contracts/ports/guard"
 	"bbx-go/contracts/ports/runner"
@@ -62,7 +64,7 @@ type RunSliceOptions struct {
 	ContinueTurn bool
 	Note         string
 	Findings     *string
-	ExpectRound  *int
+	ExpectRound  *json.Number // Canonical nonnegative decimal, nil when omitted.
 	MaxAttempts  *int
 	FreshSession bool
 	RebaseTarget bool
@@ -70,7 +72,7 @@ type RunSliceOptions struct {
 
 type ReverifySliceOptions struct {
 	AutoStage   bool
-	ExpectRound *int
+	ExpectRound *json.Number // Same expectation as RunSliceOptions.
 	Note        string
 }
 

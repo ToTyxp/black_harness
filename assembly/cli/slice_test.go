@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"reflect"
@@ -92,11 +94,11 @@ func TestSliceRunContract(t *testing.T) {
 	for _, value := range fixture["numbers"].([]any) {
 		pair := value.([]any)
 		got, err := ParseExpectRound(pair[0])
-		if err != nil || got == nil && pair[1] != nil || got != nil && *got != pair[1] {
+		if err != nil || roundJSONValue(t, got) != pair[1] {
 			t.Errorf("parse %v -> %v %v", pair, got, err)
 		}
 	}
-	for _, raw := range []string{" ", "r", "R1", "+1", "-1", "r 1", "1_2", "１２", strings.Repeat("1", decimalDigitLimit+1), "18446744073709551616"} {
+	for _, raw := range []string{" ", "r", "R1", "+1", "-1", "r 1", "1_2", "１２", strings.Repeat("1", decimalDigitLimit+1)} {
 		_, err := ParseExpectRound(raw)
 		assertSliceError(t, err, "cli", "INVALID_EXPECT_ROUND")
 	}
@@ -113,7 +115,7 @@ func TestSliceRunContract(t *testing.T) {
 			t.Fatal("mutated OCC evidence")
 		}
 		opt := port.options
-		actual := sliceRecord{"model": *opt.Model, "effort": *opt.Effort, "auto_stage": opt.AutoStage, "continue_turn": opt.ContinueTurn, "note": opt.Note, "findings": *opt.Findings, "expect_round": *opt.ExpectRound, "max_attempts": *opt.MaxAttempts, "fresh_session": opt.FreshSession, "rebase_target": opt.RebaseTarget}
+		actual := sliceRecord{"model": *opt.Model, "effort": *opt.Effort, "auto_stage": opt.AutoStage, "continue_turn": opt.ContinueTurn, "note": opt.Note, "findings": *opt.Findings, "expect_round": roundJSONValue(t, opt.ExpectRound), "max_attempts": *opt.MaxAttempts, "fresh_session": opt.FreshSession, "rebase_target": opt.RebaseTarget}
 		if !reflect.DeepEqual(actual, row["options"]) {
 			t.Errorf("options %v, want %v", actual, row["options"])
 		}
@@ -127,7 +129,7 @@ func TestSliceRunContract(t *testing.T) {
 			t.Fatalf("reverify %v %d: %v", payload, code, err)
 		}
 		opt := port.retry
-		if !slices.Equal(port.calls, []string{"reverify"}) || !reflect.DeepEqual(row["options"], sliceRecord{"auto_stage": opt.AutoStage, "note": opt.Note, "expect_round": *opt.ExpectRound}) {
+		if !slices.Equal(port.calls, []string{"reverify"}) || !reflect.DeepEqual(row["options"], sliceRecord{"auto_stage": opt.AutoStage, "note": opt.Note, "expect_round": roundJSONValue(t, opt.ExpectRound)}) {
 			t.Fatalf("unexpected reverify %v %+v", port.calls, opt)
 		}
 	}
@@ -193,5 +195,69 @@ func TestSliceWorkerAudit(t *testing.T) {
 	event := log.events[0]
 	if event.Component != "worktree_occ" || event.Action != "verify_failed" || event.AnomalyType != "GIT_FENCE_DENY" || event.CorrelationID == nil || *event.CorrelationID != "l" || event.ExitCode != 1 {
 		t.Fatalf("wrong audit event %+v", event)
+	}
+}
+
+// Use the same numeric representation as the frozen JSON samples.
+func roundJSONValue(t *testing.T, n *json.Number) any {
+	t.Helper()
+	if n == nil {
+		return nil
+	}
+	value, err := jsonstrict.Decode([]byte(n.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func TestExpectRoundDecimalBoundary(t *testing.T) {
+	const large = "9223372036854775808"
+	full := strings.Repeat("9", decimalDigitLimit)
+	for _, tc := range []struct{ raw, want string }{
+		{large, large}, {"r000" + large, large}, {"18446744073709551616", "18446744073709551616"},
+		{"r" + full, full}, {strings.Repeat("0", decimalDigitLimit), "0"},
+		{"\x1cr" + strings.Repeat("0", decimalDigitLimit-1) + "1\x1f", "1"},
+	} {
+		n, err := ParseExpectRound(tc.raw)
+		if err != nil || n == nil || n.String() != tc.want {
+			t.Fatalf("expect %q got %v (%v)", tc.want, n, err)
+		}
+	}
+	over := "r" + strings.Repeat("0", decimalDigitLimit) + "1"
+	_, err := ParseExpectRound(over)
+	assertSliceError(t, err, "cli", "INVALID_EXPECT_ROUND")
+	want := fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", decimalDigitLimit, decimalDigitLimit+1)
+	if err.Error() != want {
+		t.Fatalf("digit limit: %v", err)
+	}
+	for _, raw := range []string{"1_0", "١", "r 2", "R3"} {
+		_, err := ParseExpectRound(raw)
+		assertSliceError(t, err, "cli", "INVALID_EXPECT_ROUND")
+		if err.Error() != "Invalid --expect-round value: "+vocab.QuoteDiagnostic(raw) {
+			t.Fatalf("invalid format: %v", err)
+		}
+	}
+}
+
+func TestExpectRoundPortHandoff(t *testing.T) {
+	const large = "9223372036854775808"
+	port := &sliceExecution{contract: sliceRecord{}, result: sliceRecord{"ok": true}}
+	rt := &container.RuntimeContainer{OCC: port}
+	args := sliceArgs(t, "run", "--expect-round", "r000"+large)
+	if _, _, err := HandleRun(rt, args); err != nil || port.options.ExpectRound == nil || port.options.ExpectRound.String() != large {
+		t.Fatalf("run: %+v %v", port.options, err)
+	}
+	if _, _, err := HandleReverify(rt, sliceArgs(t, "reverify", "--expect-round", large)); err != nil || port.retry.ExpectRound == nil || port.retry.ExpectRound.String() != large {
+		t.Fatalf("reverify: %+v %v", port.retry, err)
+	}
+	port.statusErr = errors.New("status unavailable")
+	if _, _, err := HandleRun(rt, args); !errors.Is(err, port.statusErr) {
+		t.Fatalf("round preempted status: %v", err)
+	}
+	port.statusErr = nil
+	port.budgetErr = errors.New("budget unavailable")
+	if _, _, err := HandleRun(rt, args); !errors.Is(err, port.budgetErr) {
+		t.Fatalf("round preempted budget: %v", err)
 	}
 }

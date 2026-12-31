@@ -1,6 +1,7 @@
 package worktree_occ
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -64,7 +65,7 @@ func TestRoundPolicyAndPreflight(t *testing.T) {
 	effort := "invalid"
 	_, err = workerPolicy(RoundRequest{Effort: &effort}, run, item)
 	roundFailure(t, err, "INVALID_EFFORT")
-	number := 2
+	number := json.Number("2")
 	_, err = validateRoundPreflight(run, item, &number, false)
 	roundFailure(t, err, "ROUND_CONFLICT")
 	_, err = validateRoundPreflight(run, item, nil, true)
@@ -153,4 +154,23 @@ func TestRoundReverification(t *testing.T) {
 	}
 	worker["base_sha"] = "different"
 	deny("no successful blocked")
+}
+
+func TestRoundConflictPreservesDecimal(t *testing.T) {
+	for _, tc := range []struct {
+		expected json.Number
+		rounds   int
+		found    string
+	}{
+		{"0", 0, "None"}, {"9223372036854775808", 0, "None"}, {"9223372036854775808", 2, "2"},
+		{json.Number(strings.Repeat("9", 4300)), 1, "1"},
+	} {
+		item := map[string]any{"rounds": make([]any, tc.rounds)}
+		_, err := validateRoundPreflight(nil, item, &tc.expected, true)
+		var domain *vocab.BbxError
+		want := "Expected " + tc.expected.String() + ", found " + tc.found
+		if !errors.As(err, &domain) || domain.Phase != "round" || domain.Code != "ROUND_CONFLICT" || domain.Message != want || domain.ExitCode != 1 {
+			t.Fatalf("expected %q, got %v", want, err)
+		}
+	}
 }

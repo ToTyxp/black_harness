@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -34,7 +33,9 @@ func decimalRound(s string) bool {
 	return s != ""
 }
 
-func ParseExpectRound(raw any) (*int, error) {
+// ParseExpectRound counts every supplied digit before removing leading zeros.
+// An oversized machine integer is still a valid round expectation.
+func ParseExpectRound(raw any) (*json.Number, error) {
 	if raw == nil || raw == "" {
 		return nil, nil
 	}
@@ -44,9 +45,12 @@ func ParseExpectRound(raw any) (*int, error) {
 		if len(digits) > decimalDigitLimit {
 			return nil, sliceArgumentError("INVALID_EXPECT_ROUND", fmt.Sprintf("Exceeds the limit (%d digits) for integer string conversion: value has %d digits; use sys.set_int_max_str_digits() to increase the limit", decimalDigitLimit, len(digits)))
 		}
-		if n, err := strconv.Atoi(digits); err == nil {
-			return &n, nil
+		digits = strings.TrimLeft(digits, "0")
+		if digits == "" {
+			digits = "0"
 		}
+		n := json.Number(digits)
+		return &n, nil
 	}
 	return nil, sliceArgumentError("INVALID_EXPECT_ROUND", "Invalid --expect-round value: "+vocab.QuoteDiagnostic(text))
 }
