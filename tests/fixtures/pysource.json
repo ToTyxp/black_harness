@@ -3440,6 +3440,158 @@
       "valid": true,
       "cc": 1,
       "function": "build"
+    },
+    {
+      "path": "nestedexpression00.py",
+      "source": "def build():\n    return outer(inner(1, 2), fallback(), enabled=True)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression01.py",
+      "source": "def build():\n    return outer(inner(k=1), k=2, alt=other(k=3))\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression02.py",
+      "source": "def build():\n    return outer(inner(k=1), k=2, k=3)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression03.py",
+      "source": "def build():\n    return outer(inner(k=1, k=2))\n",
+      "valid": false,
+      "line": 2,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression07.py",
+      "source": "def build():\n    return outer(key=1, 3)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression08.py",
+      "source": "def build():\n    return outer(key=1, *items, **attrs)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression09.py",
+      "source": "def build():\n    return outer(**attrs, *items)\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression10.py",
+      "source": "def build():\n    return dict(**old, key=2, **more)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression11.py",
+      "source": "def build():\n    return outer(key=1, inner(2, key=3))\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression12.py",
+      "source": "def build():\n    return outer(lambda a, b=1: a+b, b=2)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression38.py",
+      "source": "def build():\n    return outer(1, key=2, *rest, more=3)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression39.py",
+      "source": "def build():\n    return outer(a if cond else b, key=lambda x=1: x)\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression104.py",
+      "source": "def build():\n    return outer(k=1,\n x\n )\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression105.py",
+      "source": "def build():\n    return outer(k=1,\n x\n , y=2\n )\n",
+      "valid": false,
+      "line": 5,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression106.py",
+      "source": "def build():\n    return outer(**opts,\n x\n )\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression107.py",
+      "source": "def build():\n    return outer(**opts,\n *[\n   2\n ]\n )\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression108.py",
+      "source": "def build():\n    return outer(\n   **opts,\n  *items)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression109.py",
+      "source": "def build():\n    return outer(**opts,\n key=2,\n *items)\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression110.py",
+      "source": "def build():\n    return outer(\n   **build(\n     k=1),\n   *other)\n",
+      "valid": false,
+      "line": 4,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression111.py",
+      "source": "def build():\n    return outer(k=1,\n *items,\n **more)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
     }
   ],
   "oracle": [

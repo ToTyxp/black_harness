@@ -27,3 +27,36 @@ func TestMissingOperandLine(t *testing.T) {
 		}
 	}
 }
+func TestArgumentOrderInNestedCalls(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"outer(inner(k=1), k=2, alt=other(k=3))", true},
+		{"outer(key=1, inner(2, key=3))", false},
+		{"outer(key=1, *items, **attrs)", true},
+		{"outer(**attrs, *items)", false},
+	} {
+		src := "def build():\n    return " + tc.value + "\n"
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"calls.py": []byte(src)})
+		if (err == nil) != tc.valid {
+			t.Errorf("%s valid=%t got %v", tc.value, tc.valid, err)
+		}
+	}
+}
+
+func TestArgumentOrderLine(t *testing.T) {
+	for _, tc := range []struct {
+		src  string
+		line int
+	}{
+		{"outer(k=1,\n x\n , y=2\n )", 5},
+		{"outer(**opts,\n *[\n   2\n ]\n )", 2},
+		{"outer(\n   **build(\n     k=1),\n   *other)", 4},
+	} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src.py": []byte("def build():\n    return " + tc.src + "\n")})
+		if syntax, ok := err.(*pysource.SyntaxError); !ok || syntax.Line != tc.line {
+			t.Fatalf("want line %d for %q, got %v", tc.line, tc.src, err)
+		}
+	}
+}
