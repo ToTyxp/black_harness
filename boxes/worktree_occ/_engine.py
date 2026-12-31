@@ -1,9 +1,9 @@
 """The WorktreeOccPort implementation and scope of each OCC lock."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 from uuid import uuid4
 
 from contracts.policies.review_policy import GateExecutionPolicy
@@ -74,12 +74,14 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
         validate_verify_command=None, active_cow_paths=None, config_dir: Path | None = None,
+        write_user_output: Optional[Callable[..., None]] = None,
     ):
         self._config_dir = (config_dir or resolve_config_dir()).resolve()
         self._rounds = SliceRounds(worker_turn, worker_events, self.bind_lease, self._config_dir, git_fence)
         self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
+        self._write_user_output = write_user_output
 
     def _repository(self, repo):
         return g.repository(repo, config_dir=self._config_dir)
@@ -122,7 +124,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                                              frozen_objective_reviewed=frozen_objective_reviewed,
                                              plan_sha256=plan_sha256, prior_reviewed_sha=prior_reviewed_sha,
                                              review_mode=review_mode, preflight_gate_ms=preflight_gate_ms,
-                                             review_llm_ms=review_llm_ms)
+                                             review_llm_ms=review_llm_ms, write_user_output=self._write_user_output)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = self._repository(repo)
@@ -269,16 +271,20 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         repo, state = self._repository(repo)
         return _merge.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
 
-    def status(self, repo: Path, run_id=None, slice_id=None):
+    def status(self, repo: Path, run_id: Optional[str] = None, slice_id: Optional[str] = None, *,
+               branch: Optional[str] = None, include_history: bool = True) -> Mapping[str, Any]:
         repo, state = self._repository(repo)
         if run_id is None:
             if slice_id is not None:
                 raise BbxError("status", "RUN_REQUIRED", "A slice ID requires a run ID")
-            return _repository_status(repo, state)
+            return _repository_status(repo, state, branch=branch, include_history=include_history)
         run = state.run(parse_run_id(run_id, phase="status"))
         if slice_id is not None:
             slice_id = parse_slice_id(slice_id, phase="status")
             run["slices"] = {slice_id: item_for(run, slice_id)}
+        if not include_history:
+            for item in run["slices"].values():
+                item["rounds"] = item["rounds"][-1:]
         return {"run": _project_run(state, run) if "delegation_generation" in run else run}
 
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]:

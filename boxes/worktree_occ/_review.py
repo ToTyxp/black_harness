@@ -13,6 +13,7 @@ from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import (
     REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck,
 )
+from contracts.primitives.json_strict import dumps_strict
 from contracts.primitives.runtime_env import resolve_cache_dir
 from vocab import short_branch_name, BbxError
 
@@ -348,7 +349,7 @@ def _discard_review_staging(archive, *, committed):
 
 def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
                          gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
-                         prior_reviewed_sha=None, review_mode=None,
+                         prior_reviewed_sha=None, review_mode=None, write_user_output=None,
                          preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
     if (not isinstance(review, BranchReviewSnapshot)
             or not isinstance(review.started_at, str) or not review.started_at.strip()):
@@ -387,15 +388,16 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         archives = Path(session) / "scratch" / REVIEW_ARCHIVE_DIR if session else resolve_cache_dir(REVIEW_ARCHIVE_DIR)
         archive_dir = archives / snapshot.instance_id
         archive = archive_dir / f"r{number}.json"
-        if out is not None:
-            out = Path(out).resolve()
-            if (out.is_relative_to(archive_dir.parent)
-                    or any(out == Path(row.out_path) for row in snapshot.reviews)):
-                raise BbxError("review", "REVIEW_ARCHIVE_OUTPUT_DENY", str(out))
+        raw_out_path = Path(out) if out is not None else None
+        if raw_out_path is not None:
+            resolved_out = raw_out_path.resolve()
+            if (resolved_out.is_relative_to(archives.resolve())
+                    or any(resolved_out == Path(row.out_path).resolve() for row in snapshot.reviews)):
+                raise BbxError("review", "REVIEW_ARCHIVE_OUTPUT_DENY", str(resolved_out))
         if validate_output is not None:
             validate_output(archive, True)
-            if out is not None:
-                validate_output(out, False)
+            if raw_out_path is not None:
+                validate_output(resolved_out, False)
         leases.require_clear(state, review.target_ref, "review")
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
@@ -424,9 +426,13 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                     raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", review.target_ref)
             os.link(staged, archive)
             sync_directory(archive_dir)
-            if out is not None:
-                out.parent.mkdir(parents=True, exist_ok=True)
-                write_json(out, report)
+            if raw_out_path is not None:
+                if write_user_output is None:
+                    raw_out_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_json(raw_out_path, report)
+                else:
+                    content = dumps_strict(report, sort_keys=True, ensure_ascii=True, indent=None) + "\n"
+                    write_user_output(raw_out_path, content, phase="review")
             save_branch_snapshot(state, replace(snapshot, reviews=(*snapshot.reviews, record)),
                                  review_started_at=review.started_at, preflight_gate_ms=preflight_gate_ms,
                                  review_llm_ms=review_llm_ms)
