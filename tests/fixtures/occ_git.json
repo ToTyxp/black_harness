@@ -1,0 +1,67 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "repo": "fixture",
+      "args": [
+        "rev-parse",
+        "HEAD"
+      ],
+      "cmd": [
+        "git",
+        "--no-replace-objects",
+        "-C",
+        "fixture",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "HEAD"
+      ],
+      "env": {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0"
+      },
+      "run": "r1",
+      "slice": "s1",
+      "staged": "refs/bbx/v10/staged/r1/s1",
+      "imported": "refs/bbx/v10/imported/r1/s1"
+    },
+    {
+      "repo": "dir with spaces",
+      "args": [
+        "diff",
+        "--",
+        "x\ny"
+      ],
+      "cmd": [
+        "git",
+        "--no-replace-objects",
+        "-C",
+        "dir with spaces",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--",
+        "x\ny"
+      ],
+      "env": {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0"
+      },
+      "run": "R-1",
+      "slice": "S.5",
+      "staged": "refs/bbx/v10/staged/R-1/S.5",
+      "imported": "refs/bbx/v10/imported/R-1/S.5"
+    }
+  ]
+}
