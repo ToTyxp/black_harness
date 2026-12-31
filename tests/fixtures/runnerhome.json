@@ -1,11 +1,15 @@
 {
   "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
-  "source":"boxes.codex_runner.home.proxy_settings + proxy_digest",
+  "source":"boxes.codex_runner.home.proxy_settings + proxy_digest + inherited_model + inherited_effort + prepare_home",
   "cases":[
     {
       "proxy":{"HTTPS_PROXY":"http://[::1]:8080","ALL_PROXY":"socks5h://[::1]:8080"},
       "settings":"ALL_PROXY=socks5h://[::1]:8080\nHTTPS_PROXY=http://[::1]:8080\n",
       "digest":"691bbe7700f6655586d8cb579e1ca91f5ba12d777fec424db7aef1b01589edef"
     }
+  ],
+  "inheritance":[
+    {"name":"cr-lines","input":"model=\"a\"\rmodel_reasoning_effort=\"low\"\r","model":"a","effort":"low","rendered":"model = \"a\"\nmodel_reasoning_effort = \"low\"\n"},
+    {"name":"crlf-and-bare-cr","input":"profile='x'\r\n[profiles.x]\rmodel='alternate'\r\nmodel_reasoning_effort='high'\n","model":"alternate","effort":"high","rendered":"profile = \"x\"\n[profiles.x]\nmodel = \"alternate\"\nmodel_reasoning_effort = \"high\"\n"}
   ]
 }

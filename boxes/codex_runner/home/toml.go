@@ -289,7 +289,7 @@ func parseTOML(data []byte) *table {
 	if !utf8.Valid(data) {
 		return nil
 	}
-	r := reader{strings.ReplaceAll(string(data), "\r\n", "\n")}
+	r := reader{strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data))}
 	root := newTable()
 	current := root
 	r.skipLines()

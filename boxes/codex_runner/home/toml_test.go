@@ -1,6 +1,8 @@
 package home
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -97,5 +99,39 @@ func TestTemporalAndDictionaryValues(t *testing.T) {
 	fixtureFile(t, source+"/config.toml", "[profiles.special]\ntimes=[01:02:03]")
 	if _, err := NativeConfigDigest(config, nil); err == nil || err.Error() != "Object of type time is not JSON serializable" {
 		t.Fatalf("expected time serialization failure, got %v", err)
+	}
+}
+
+// The source and the emitted private profile must both agree with the
+// original loader. Its text reader applies universal newline handling.
+func TestNativeInheritance(t *testing.T) {
+	var fixture struct {
+		Inheritance []struct {
+			Name, Input, Rendered string
+			Model, Effort         *string
+		}
+	}
+	check(t, json.Unmarshal([]byte(contents(t, "../../../tests/fixtures/runnerhome.json")), &fixture))
+	if len(fixture.Inheritance) == 0 {
+		t.Fatal("missing native profile cases")
+	}
+	for _, tc := range fixture.Inheritance {
+		t.Run(tc.Name, func(t *testing.T) {
+			_, source, config := sandbox(t)
+			fixtureFile(t, source+"/config.toml", tc.Input)
+			private, err := PrepareHome(config, nil, nil, nil)
+			check(t, err)
+			for _, dir := range []string{source, private} {
+				if !reflect.DeepEqual(InheritedModel(dir), tc.Model) || !reflect.DeepEqual(InheritedEffort(dir), tc.Effort) {
+					t.Errorf("model or effort mismatch for %q", dir)
+				}
+			}
+			text := contents(t, private+"/config.toml")
+			_, settings, header := strings.Cut(text, "check_for_update_on_startup = false\n")
+			own, _, footer := strings.Cut(settings, "[agents]\n")
+			if !header || !footer || own != tc.Rendered {
+				t.Errorf("inherited %q, want %q", own, tc.Rendered)
+			}
+		})
 	}
 }
