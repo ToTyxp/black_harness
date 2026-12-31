@@ -73,6 +73,9 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		case "latin-1", "latin1", "iso-8859-1", "iso-latin-1", "iso8859-1":
 			// Latin-1 maps each byte directly to the same scalar.
 		default:
+			if page := chineseEncoding(name); page.pairs != nil {
+				return page.decode(raw, name)
+			}
 			table = []rune(sourcePage(name))
 			if len(table) == 0 {
 				return "", invalid(0, "unsupported source encoding: "+match[1])

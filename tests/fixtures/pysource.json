@@ -3861,6 +3861,882 @@
       "path": "src/wide8.py",
       "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgrYCgo=",
       "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-ascii.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp2YWx1ZSA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-string.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp2YWx1ZSA9ICfW0M7EJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-name.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawrW0M7EID0gMQpwcmludCjW0M7EKQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-syntax.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawrW0M7EID0gMQp2YWx1ZSA9Cg==",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-gbk-duplicate.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpkZWYgZGF0YSjW0M7ELCDW0M7EKToKICAgIHBhc3MK",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/chinese-gbk-line2.py",
+      "bytes": "IyBtYXJrcw0KIyAtKi0gY29kaW5nOiBnYmsgLSotDQrW0M7EPTENCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-truncated.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyCk",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-invalid.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyCkIA==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-unassigned.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp4PTEKIyD//w==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-bom.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGdiawp4PTEKIyA=",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/chinese-gbk-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IDkzNgrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTM2CtbQzsQgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-alias2.py",
+      "bytes": "IyBjb2Rpbmc6IG1zOTM2CtbQzsQgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-alias3.py",
+      "bytes": "IyBjb2Rpbmc6IEdCSwrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-ascii.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp2YWx1ZSA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-string.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp2YWx1ZSA9ICfW0M7EJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-name.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgrW0M7EID0gMQpwcmludCjW0M7EKQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-syntax.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgrW0M7EID0gMQp2YWx1ZSA9Cg==",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-gb2312-duplicate.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpkZWYgZGF0YSjW0M7ELCDW0M7EKToKICAgIHBhc3MK",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/chinese-gb2312-line2.py",
+      "bytes": "IyBtYXJrcw0KIyAtKi0gY29kaW5nOiBnYjIzMTIgLSotDQrW0M7EPTENCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-truncated.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyCk",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-invalid.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyCkIA==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-unassigned.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyD//w==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-bom.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGdiMjMxMgp4PTEKIyA=",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/chinese-gb2312-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IGNoaW5lc2UK1tDOxCA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaXNvNThnYjIzMTI4MArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias2.py",
+      "bytes": "IyBjb2Rpbmc6IGV1Y19jbgrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias3.py",
+      "bytes": "IyBjb2Rpbmc6IGV1Y2NuCtbQzsQgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias4.py",
+      "bytes": "IyBjb2Rpbmc6IGV1Y2diMjMxMl9jbgrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias5.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMl8xOTgwCtbQzsQgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias6.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMl84MArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias7.py",
+      "bytes": "IyBjb2Rpbmc6IGlzb19pcl81OArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias8.py",
+      "bytes": "IyBjb2Rpbmc6IHhfbWFjX3NpbXBfY2hpbmVzZQrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-alias9.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQy1DTgrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-ascii.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKdmFsdWUgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-string.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKdmFsdWUgPSAn1tDOxCcK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-name.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAK1tDOxCA9IDEKcHJpbnQo1tDOxCkK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-syntax.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAK1tDOxCA9IDEKdmFsdWUgPQo=",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-gb18030-duplicate.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKZGVmIGRhdGEo1tDOxCwg1tDOxCk6CiAgICBwYXNzCg==",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/chinese-gb18030-line2.py",
+      "bytes": "IyBtYXJrcw0KIyAtKi0gY29kaW5nOiBnYjE4MDMwIC0qLQ0K1tDOxD0xDQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-truncated.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMgpA==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-invalid.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMgpCA=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-unassigned.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMg//8=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-bom.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGdiMTgwMzAKeD0xCiMg",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/chinese-gb18030-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzBfMjAwMArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IEdCMTgwMzAtMjAwMArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-ascii.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKdmFsdWUgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-string.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKdmFsdWUgPSAnpKSk5ScK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-name.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKpKSk5SA9IDEKcHJpbnQopKSk5SkK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-syntax.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKpKSk5SA9IDEKdmFsdWUgPQo=",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-big5-duplicate.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKZGVmIGRhdGEopKSk5SwgpKSk5Sk6CiAgICBwYXNzCg==",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/chinese-big5-line2.py",
+      "bytes": "IyBtYXJrcw0KIyAtKi0gY29kaW5nOiBiaWc1IC0qLQ0KpKSk5T0xDQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-truncated.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMgpA==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-invalid.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMgpCA=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-unassigned.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKeD0xCiMg//8=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-bom.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGJpZzUKeD0xCiMg",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/chinese-big5-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzVfdHcKpKSk5SA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IGNzYmlnNQqkpKTlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-alias2.py",
+      "bytes": "IyBjb2Rpbmc6IHhfbWFjX3RyYWRfY2hpbmVzZQqkpKTlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-alias3.py",
+      "bytes": "IyBjb2Rpbmc6IEJJRzUtVFcKpKSk5SA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-ascii.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnZhbHVlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-string.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnZhbHVlID0gJ6SkpOUnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-name.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCqSkpOUgPSAxCnByaW50KKSkpOUpCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-syntax.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCqSkpOUgPSAxCnZhbHVlID0K",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-cp950-duplicate.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCmRlZiBkYXRhKKSkpOUsIKSkpOUpOgogICAgcGFzcwo=",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/chinese-cp950-line2.py",
+      "bytes": "IyBtYXJrcw0KIyAtKi0gY29kaW5nOiBjcDk1MCAtKi0NCqSkpOU9MQ0K",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-truncated.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIKQ=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-cp950-invalid.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIKQg",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-cp950-unassigned.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCng9MQojIP//",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-cp950-bom.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGNwOTUwCng9MQojIA==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/chinese-cp950-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IDk1MAqkpKTlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IG1zOTUwCqSkpOUgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-alias2.py",
+      "bytes": "IyBjb2Rpbmc6IENQOTUwCqSkpOUgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-quad0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCB",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMA==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMIE=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMCAw",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad4.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCBMIEg",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad5.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCEMaUw",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad6.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyD+Of45",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-quad7.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKIyCQMIEw",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-other-name0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiLWsKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name1.py",
+      "bytes": "IyBjb2Rpbmc6IGNwLTkzNgpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiXzIzMTIKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name3.py",
+      "bytes": "IyBjb2Rpbmc6IGNwLTk1MApwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name4.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZy01CnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name5.py",
+      "bytes": "IyBjb2Rpbmc6IGdiLTE4MDMwCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-other-name6.py",
+      "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MtOTM2CnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb18030-pair0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKcz0ngUAnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-pair1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKcz0noUAnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-pair2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKcz0no+EnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-pair3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKcz0n+f4nCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-pair4.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKcz0noaonCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-pair0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpzPSeBQCcK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-pair1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpzPSehQCcK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-pair2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpzPSej4ScK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gbk-pair3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpzPSf5/icK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gbk-pair4.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawpzPSehqicK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-pair0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSeBQCcK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-pair1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSehQCcK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-pair2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSej4ScK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb2312-pair3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSf5/icK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-gb2312-pair4.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMgpzPSehqicK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-pair0.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0ngUAnCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-pair1.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0noUAnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-big5-pair2.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0no+EnCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-pair3.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0n+f4nCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-big5-pair4.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUKcz0noaonCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-pair0.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J4FAJwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-cp950-pair1.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J6FAJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-pair2.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J6PhJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-pair3.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J/n+Jwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-cp950-pair4.py",
+      "bytes": "IyBjb2Rpbmc6IGNwOTUwCnM9J6GqJwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-extended0.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKlTKCNj0xCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-extended1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0nlDn8NicK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-extended2.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKeD0n1tCUOfw2zsQnCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-gb18030-extended3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAKlTKCNj0xCpUygjYgPQo=",
+      "valid": false,
+      "line": 3
+    },
+    {
+      "path": "src/chinese-codec-alias0.py",
+      "bytes": "IyBjb2Rpbmc6IGdia18KcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiay0KcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias2.py",
+      "bytes": "IyBjb2Rpbmc6IF9nYmsKcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias3.py",
+      "bytes": "IyBjb2Rpbmc6IC0tZ2JrCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias4.py",
+      "bytes": "IyBjb2Rpbmc6IF9jcDkzNgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias5.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAtLTIwMDAKcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias6.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMl9fXzgwCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias7.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQ19fX0NOCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias8.py",
+      "bytes": "IyBjb2Rpbmc6IF9tczk1MApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias9.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUtLS10dwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias10.py",
+      "bytes": "IyBjb2Rpbmc6IF9nYjIzMTIKcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias11.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMi44MApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias12.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQy5DTgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias13.py",
+      "bytes": "IyBjb2Rpbmc6IHgtLW1hYy10cmFkLWNoaW5lc2UKcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias14.py",
+      "bytes": "IyBjb2Rpbmc6IGdiay52ZXIKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias15.py",
+      "bytes": "IyBjb2Rpbmc6IGdiay0tdGVzdApwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias16.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZ181CnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias17.py",
+      "bytes": "IyBjb2Rpbmc6IGNwXzk1MApwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias18.py",
+      "bytes": "IyBjb2Rpbmc6IGNwLTkzNgpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias19.py",
+      "bytes": "IyBjb2Rpbmc6IG1zLTkzNgpwYXNzCg==",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias20.py",
+      "bytes": "IyBjb2Rpbmc6IC5nYmsKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias21.py",
+      "bytes": "IyBjb2Rpbmc6IGdiay4KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias22.py",
+      "bytes": "IyBjb2Rpbmc6IC5FVUMuQ04KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias23.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQy4uQ04KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias24.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQy5fQ04KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias25.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQ18uQ04KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias26.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAuMjAwMApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias27.py",
+      "bytes": "IyBjb2Rpbmc6IHgubWFjLnRyYWQuY2hpbmVzZQpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias28.py",
+      "bytes": "IyBjb2Rpbmc6IC0tRVVDLi5DTi0tCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias29.py",
+      "bytes": "IyBjb2Rpbmc6IF9nYmtfXwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias30.py",
+      "bytes": "IyBjb2Rpbmc6IEdCSy4uLi4uCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias31.py",
+      "bytes": "IyBjb2Rpbmc6IC4uZ2IyMzEyLi4KcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias32.py",
+      "bytes": "IyBjb2Rpbmc6IF9iaWc1X3R3XwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias33.py",
+      "bytes": "IyBjb2Rpbmc6IGNwLS0tOTUwCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias34.py",
+      "bytes": "IyBjb2Rpbmc6IC45NTAuCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias35.py",
+      "bytes": "IyBjb2Rpbmc6IDk1XzAKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias36.py",
+      "bytes": "IyBjb2Rpbmc6IGdiLjIzMTIKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias37.py",
+      "bytes": "IyBjb2Rpbmc6IGdiay4tCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias38.py",
+      "bytes": "IyBjb2Rpbmc6IGdiLTIzMTItLTE5ODAKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias39.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMi4uODAKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias40.py",
+      "bytes": "IyBjb2Rpbmc6IGV1Yy5jbl8KcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias41.py",
+      "bytes": "IyBjb2Rpbmc6IC0tY2hpbmVzZS0tCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias42.py",
+      "bytes": "IyBjb2Rpbmc6IGV1Y2diMjMxMi5jbgpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias43.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaXNvNThnYjIzMTI4MF8KcGFzcwo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias44.py",
+      "bytes": "IyBjb2Rpbmc6IGlzby5pci41OApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias45.py",
+      "bytes": "IyBjb2Rpbmc6IHgubWFjLnNpbXAuY2hpbmVzZQpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias46.py",
+      "bytes": "IyBjb2Rpbmc6IF94X21hYy50cmFkX2NoaW5lc2VfCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias47.py",
+      "bytes": "IyBjb2Rpbmc6IGZPby5nYmsKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/chinese-codec-alias-text0.py",
+      "bytes": "IyBjb2Rpbmc6IF9jcDkzNgrW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text1.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMjMxMi44MArW0M7EID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text2.py",
+      "bytes": "IyBjb2Rpbmc6IEVVQ19fX0NOCtbQzsQgPSAxCg==",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text3.py",
+      "bytes": "IyBjb2Rpbmc6IGdiMTgwMzAtLTIwMDAK1tDOxCA9IDEK",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text4.py",
+      "bytes": "IyBjb2Rpbmc6IGJpZzUtLS10dwqkpKTlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text5.py",
+      "bytes": "IyBjb2Rpbmc6IF9tczk1MAqkpKTlID0gMQo=",
+      "valid": true
+    },
+    {
+      "path": "src/chinese-codec-alias-text6.py",
+      "bytes": "IyBjb2Rpbmc6IHgubWFjLnRyYWQuY2hpbmVzZQqkpKTlID0gMQo=",
+      "valid": true
     }
   ]
 }
