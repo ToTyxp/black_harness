@@ -1,10 +1,14 @@
 package main
 
 import (
-	"bbx-go/internal/check/inventory"
-	"bbx-go/internal/check/unit"
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
+
+	"bbx-go/internal/check/inventory"
+	"bbx-go/internal/check/report"
+	"bbx-go/internal/check/unit"
 )
 
 func (w workspace) units(filter string) error {
@@ -29,7 +33,12 @@ func (w workspace) measure(dir string, packages []inventory.Package) error {
 		return err
 	}
 	fmt.Fprintln(w.out, "unit", evidence)
-	if err := unit.Run(dir, w.env, evidence, packages, w.out); err != nil {
+	var events bytes.Buffer
+	err = unit.Run(dir, w.env, evidence, packages, &events)
+	if events.Len() > 0 {
+		err = errors.Join(err, report.Summary(events.Bytes(), w.out))
+	}
+	if err != nil {
 		return fmt.Errorf("unit: %w", err)
 	}
 	return nil
