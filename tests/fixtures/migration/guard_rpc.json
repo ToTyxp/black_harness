@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/rpc_approval.py"
+  ],
+  "fixture": "tests/fixtures/guard_rpc.json",
+  "contract": "TestGuardRPCContract",
+  "integration": "tests/integration/guard_rpc_test.go"
+}

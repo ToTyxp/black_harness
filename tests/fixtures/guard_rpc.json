@@ -1,0 +1,1035 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": [
+            "pwd"
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.readonly"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": [
+            "/bin/sh",
+            "-c",
+            "pwd"
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": [
+            "echo",
+            "it’s A's"
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "echo ok"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "sandboxPermissions": "custom"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Cannot expand turn permissions.",
+        "rule": "guard:rpc.escalation_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "proposedExecpolicyAmendment": [
+            "allow"
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Cannot expand turn permissions.",
+        "rule": "guard:rpc.escalation_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "requireEscalated": true
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Cannot expand turn permissions.",
+        "rule": "guard:rpc.escalation_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "networkApprovalContext": {}
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Network access is disabled for this turn.",
+        "rule": "guard:rpc.network_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "proposedNetworkPolicyAmendments": [
+            "x"
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Network access is disabled for this turn.",
+        "rule": "guard:rpc.network_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "cwd": "../other"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "commandActions": [
+            {
+              "path": "../outside"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd",
+          "grantRoot": "../other"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": ""
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": [
+            ""
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": [
+            1
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "pwd"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "worker",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Worker tools are disabled.",
+        "rule": "guard:rpc.worker_tools_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "git push"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Git operation is outside this turn.",
+        "rule": "guard:rpc.git_write_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "command": "touch x"
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Write outside the turn sandbox.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {},
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "File changes require concrete targets.",
+        "rule": "guard:rpc.pathless_file_change"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "file"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "file",
+              "kind": "edit"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "file",
+              "kind": {
+                "movePath": "../bad"
+              }
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "fileChanges": {
+            "file": {
+              "move_path": "new",
+              "oldPath": "file",
+              "newPath": "new"
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "."
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "dir/"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": ".git/HEAD"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "review",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": ".git/HEAD"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": ".jj/new"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            {
+              "path": "file"
+            }
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "fileChanges": {
+            "../else": {}
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "fileChanges": []
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/fileChange/requestApproval",
+        "params": {
+          "changes": [
+            null
+          ]
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "read": [
+                "file"
+              ]
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.readonly"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "write": [
+                "file"
+              ]
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "entries": [
+                {
+                  "path": {
+                    "type": "path",
+                    "path": "file"
+                  },
+                  "access": "read"
+                }
+              ]
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "entries": [
+                {
+                  "path": {
+                    "path": "newfile"
+                  },
+                  "access": "write"
+                }
+              ]
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": true,
+        "reason": "",
+        "rule": "guard:rpc_roles.exec.cow"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "network": {}
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Network access is disabled for this turn.",
+        "rule": "guard:rpc.network_denied"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "extra": []
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "unexpected": 1
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {
+            "fileSystem": {
+              "read": "missing list"
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {
+          "permissions": {},
+          "additionalPermissions": {
+            "fileSystem": {
+              "write": [
+                "../else"
+              ]
+            }
+          }
+        },
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC request touches a protected or out-of-bounds path.",
+        "rule": "guard:rpc.outside_turn_sandbox"
+      }
+    },
+    {
+      "request": {
+        "method": "item/permissions/requestApproval",
+        "params": {},
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "RPC approval arguments cannot be verified.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    },
+    {
+      "request": {
+        "method": "unsupported",
+        "params": {},
+        "cwd": "/repo",
+        "repo": "/base",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "cow",
+        "turn_tmp": "/scratch/turn",
+        "sandbox_policy": null
+      },
+      "decision": {
+        "accept": false,
+        "reason": "Unsupported RPC approval method.",
+        "rule": "guard:rpc.invalid_request"
+      }
+    }
+  ]
+}
