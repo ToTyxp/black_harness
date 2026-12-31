@@ -1,0 +1,996 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": []
+      },
+      "name": "empty lease",
+      "recorded": true,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": true,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": []
+      },
+      "name": "bool generation",
+      "recorded": true,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r",
+        "thread_id": "thread"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "recorded",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              "thread",
+              null
+            ],
+            {}
+          ]
+        ]
+      },
+      "name": "confirmed first",
+      "recorded": true,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "pool_instance_id": "bound",
+        "request_id": "r",
+        "thread_id": "t",
+        "turn_id": "turn"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "interrupted",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              "bound",
+              "t",
+              "turn"
+            ],
+            {}
+          ],
+          [
+            "interrupt_turn",
+            [],
+            {
+              "pool_instance_id": "bound",
+              "lease_id": "l",
+              "generation": 2,
+              "thread_id": "t",
+              "turn_id": "turn",
+              "request_id": "r",
+              "attempt_id": "a"
+            }
+          ]
+        ]
+      },
+      "name": "bound",
+      "recorded": false,
+      "snapshot": {
+        "pool_instance_id": "current",
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "pool_instance_id": " ",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              " ",
+              null,
+              null
+            ],
+            {}
+          ]
+        ]
+      },
+      "name": "empty pool",
+      "recorded": false,
+      "snapshot": {
+        "pool_instance_id": "current",
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "interrupted",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ],
+          [
+            "interrupt_turn",
+            [],
+            {
+              "pool_instance_id": "pool",
+              "lease_id": "l",
+              "generation": 2,
+              "thread_id": "thread",
+              "turn_id": "turn",
+              "request_id": "r",
+              "attempt_id": "a"
+            }
+          ]
+        ]
+      },
+      "name": "current generation",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 1,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              1,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "wrong generation",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r",
+        "thread_id": "other"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_mismatch",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              "other",
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "wrong thread",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r",
+        "turn_id": "other"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_mismatch",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              "other"
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "wrong turn",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "duplicate live",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          },
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread",
+            "turn_id": "turn"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r",
+        "thread_id": "thread"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              "thread",
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "absent with thread",
+      "recorded": false,
+      "snapshot": {
+        "pool_instance_id": "current",
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "interrupted",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ],
+          [
+            "interrupt_turn",
+            [],
+            {
+              "pool_instance_id": "pool",
+              "lease_id": "l",
+              "generation": 2,
+              "thread_id": null,
+              "turn_id": null,
+              "request_id": "r",
+              "attempt_id": "a"
+            }
+          ]
+        ]
+      },
+      "name": "missing turn",
+      "recorded": false,
+      "snapshot": {
+        "live_turns": [
+          {
+            "generation": 2,
+            "lease_id": "l",
+            "pool_instance_id": "pool",
+            "session_id": "thread"
+          }
+        ],
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "unreachable",
+      "recorded": false,
+      "snapshot": {
+        "reachable": false,
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "not_started",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ],
+          [
+            "fence_offline_unstarted",
+            [
+              {
+                "request_id": "r",
+                "attempt_id": "a",
+                "lease_id": "l",
+                "generation": 2
+              }
+            ],
+            {}
+          ]
+        ]
+      },
+      "name": "offline exited",
+      "recorded": false,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "offline not exited",
+      "recorded": false,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "interrupted",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ],
+          [
+            "interrupt_turn",
+            [],
+            {
+              "pool_instance_id": null,
+              "lease_id": "l",
+              "generation": 2,
+              "request_id": "r",
+              "attempt_id": "a",
+              "allow_unstarted_fence": true
+            }
+          ]
+        ]
+      },
+      "name": "online allowed",
+      "recorded": false,
+      "snapshot": {
+        "pool_instance_id": "current",
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "lease_id": "l",
+        "request_id": "r"
+      },
+      "expected": {
+        "proof": {
+          "confirmed": true,
+          "reason": "interrupted",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ],
+          [
+            "interrupt_turn",
+            [],
+            {
+              "pool_instance_id": null,
+              "lease_id": "l",
+              "generation": 2,
+              "request_id": "r",
+              "attempt_id": "a",
+              "allow_unstarted_fence": false
+            }
+          ]
+        ]
+      },
+      "name": "online unauthorised",
+      "recorded": false,
+      "snapshot": {
+        "pool_instance_id": "current",
+        "running": true
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 1
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "old protocol",
+      "recorded": false,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": true,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "other",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "wrong authority",
+      "recorded": false,
+      "snapshot": {
+        "running": false
+      }
+    },
+    {
+      "binding": {
+        "attempt_id": "a",
+        "generation": 2,
+        "host_exited": 1,
+        "lease_id": "l",
+        "request_id": "r",
+        "runner_authority": {
+          "config_dir_sha256": "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1",
+          "protocol": 2
+        }
+      },
+      "expected": {
+        "proof": {
+          "confirmed": false,
+          "reason": "binding_unknown",
+          "pool_instance_id": null,
+          "thread_id": null,
+          "turn_id": null,
+          "unstarted": null
+        },
+        "calls": [
+          [
+            "recorded_stop",
+            [
+              "r",
+              "a",
+              "l",
+              2,
+              null,
+              null,
+              null
+            ],
+            {}
+          ],
+          [
+            "read_pool_live_status",
+            [],
+            {}
+          ]
+        ]
+      },
+      "name": "nonboolean exited",
+      "recorded": false,
+      "snapshot": {
+        "running": false
+      }
+    }
+  ],
+  "config_dir": "/"
+}
