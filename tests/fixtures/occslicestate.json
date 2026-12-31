@@ -1,0 +1,88 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "run_id": "run",
+    "base_sha": "base",
+    "manifest": {
+      "s": {}
+    }
+  },
+  "cases": [
+    {
+      "item": {
+        "slice_id": "s",
+        "spec": {
+          "intent": "",
+          "verify_cmd": "",
+          "scope": {
+            "allowed": []
+          }
+        },
+        "rounds": [
+          {
+            "round_id": "one",
+            "spec": {}
+          },
+          {
+            "round_id": "two",
+            "spec": {}
+          }
+        ],
+        "staged_round_id": "one",
+        "inline_edits": true
+      },
+      "missing": [
+        "intent",
+        "verify_cmd",
+        "scope",
+        "edits"
+      ],
+      "latest": {
+        "round_id": "two",
+        "spec": {}
+      },
+      "staged": {
+        "round_id": "one",
+        "spec": {}
+      },
+      "base": "base"
+    },
+    {
+      "item": {
+        "slice_id": "s",
+        "spec": {
+          "intent": "",
+          "plan": "p",
+          "verify_cmd": "go test",
+          "scope": {
+            "allowed": [
+              "src/**"
+            ]
+          }
+        },
+        "base_sha": "new",
+        "rounds": [
+          {
+            "round_id": "one",
+            "spec": {}
+          },
+          {
+            "round_id": "two",
+            "spec": {}
+          }
+        ],
+        "staged_round_id": "two"
+      },
+      "missing": [],
+      "latest": {
+        "round_id": "two",
+        "spec": {}
+      },
+      "staged": {
+        "round_id": "two",
+        "spec": {}
+      },
+      "base": "new"
+    }
+  ]
+}
