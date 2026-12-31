@@ -187,6 +187,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   // 1. Ordinary subdirectory inside repo
   save(join(repo, 'README.md'), '# local readme');
   save(join(repo, 'packages/sub/index.mjs'), 'export const x = 1;');
+  save(join(repo, 'packages/sub dir/local.json'), '{"ok":true}');
 
   // 2. Same-repo registered Git worktree nested inside repo
   const sameRepoWt = join(repo, 'worktrees-nested/child');
@@ -205,6 +206,11 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   mkdirSync(join(nestedForeign, '.git/refs'), { recursive: true });
   save(join(nestedForeign, '.git/HEAD'), 'ref: refs/heads/main');
   save(join(nestedForeign, 'nested-secret.txt'), 'NESTED_SUBREPO_SECRET');
+  const spacedNested = join(repo, 'vendor/sub repo');
+  mkdirSync(join(spacedNested, '.git/objects'), { recursive: true });
+  mkdirSync(join(spacedNested, '.git/refs'), { recursive: true });
+  save(join(spacedNested, '.git/HEAD'), 'ref: refs/heads/main');
+  save(join(spacedNested, 'secret.json'), '{"secret":"SPACED"}');
   const oversizedDir = join(repo, 'oversized-tree');
   for (let idx = 0; idx < 265; idx++) save(join(oversizedDir, `f-${idx}.txt`), 'line');
 
@@ -267,6 +273,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
             'test -f README.md && [ -d packages ] && echo EXISTS',
             'cat < README.md > /dev/null',
             'rg local < README.md',
+            'cd packages && cd sub && cd .. && cd .. && cd packages && cd sub && cd .. && cd .. && cd packages && cd sub && cat index.mjs && cd ../..',
           ].join(' && '),
         } },
         { id: 'c2', name: 'run_command', arguments: {
@@ -345,7 +352,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "cat <<'EOF'\nrg local\nEOF",
     'grep -fdata.json README.md',
     'rg -fdata.json README.md',
-    'cd packages && true; cd packages/sub && true; cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cat README.md',
+    "env /usr/bin/python3 -c 'print(1)'",
+    "python3 -c 'print(1 / 2)'",
+    'jq . "packages/sub dir/local.json"',
+    'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat README.md',
   ];
   // Traversal and chained directory changes are indeterminate for these commands.
   const ambiguousCommands = [
@@ -379,7 +389,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "cat <<'EOF'\nopen('../foreign-repo/secret.txt')\nEOF",
     'grep -fescape-link.txt README.md',
     'rg -fescape-link.txt README.md',
-    'cd packages && true; cd packages/sub && true; cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cat escape-link.txt',
+    'env /usr/bin/python3 ../foreign-repo/secret.txt',
+    'jq . "vendor/sub repo/secret.json"',
+    'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat escape-link.txt',
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
