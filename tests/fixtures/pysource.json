@@ -1631,6 +1631,56 @@
       "line": 1,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "review10.py",
+      "source": "def f():\n    a **= 2\n    def g(): nonlocal a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review11.py",
+      "source": "def f():\n    a //= 2\n    def g(): nonlocal a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review12.py",
+      "source": "def f():\n    a \u003c\u003c= 1\n    def g(): nonlocal a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review13.py",
+      "source": "def f():\n    a |= 1\n    def g(): nonlocal a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review14.py",
+      "source": "def f():\n    (a,b) = 1,2\n    def g(): nonlocal b\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review43.py",
+      "source": "def f():\n    a \u003e\u003e= 1\n    def g(): nonlocal a\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review44.py",
+      "source": "def f():\n    a \u003e\u003e=\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

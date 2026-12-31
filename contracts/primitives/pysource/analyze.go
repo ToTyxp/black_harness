@@ -486,10 +486,10 @@ func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 
 func needsOperand(text string) bool {
 	switch text {
-	case "=", "+=", "-=", "/=", "*=", "+", "-", "/", "*", "**", "//", "and", "or", "not", "if", "else", "in", "is", "==", "!=", ":=", "import", "from", "as", "assert", "@", "->", "%", "^", "&", "|", "~", ">", "<", ">=", "<=", "<<", ">>":
+	case "=", "+", "-", "/", "*", "**", "//", "and", "or", "not", "if", "else", "in", "is", "==", "!=", ":=", "import", "from", "as", "assert", "@", "->", "%", "^", "&", "|", "~", ">", "<", ">=", "<=", "<<", ">>":
 		return true
 	}
-	return false
+	return augmentedAssignment(text)
 }
 
 func number(text string) bool {

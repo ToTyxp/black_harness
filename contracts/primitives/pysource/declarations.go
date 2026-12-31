@@ -68,6 +68,14 @@ func (s scope) recordTuple(tokens []token) {
 	}
 }
 
+func augmentedAssignment(op string) bool {
+	switch op {
+	case "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "@=", "**=", "//=", "<<=", ">>=":
+		return true
+	}
+	return false
+}
+
 func (s scope) recordAssignments(stmt []token) {
 	if stmt[0].text == "del" {
 		s.recordTuple(stmt[1:])
@@ -78,10 +86,10 @@ func (s scope) recordAssignments(stmt []token) {
 		if t.depth != 0 {
 			continue
 		}
-		switch t.text {
-		case "lambda":
+		switch {
+		case t.text == "lambda":
 			return
-		case ":", "=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "@=":
+		case t.text == ":" || t.text == "=" || augmentedAssignment(t.text):
 			s.recordTuple(stmt[start:i])
 			start = i + 1
 			if t.text != "=" {

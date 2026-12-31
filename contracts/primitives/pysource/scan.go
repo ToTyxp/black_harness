@@ -213,7 +213,12 @@ func scan(source string) ([]statement, *SyntaxError) {
 			t.depth = len(stack)
 			t.text = string(c)
 		case strings.ContainsRune("=+-*/%@&|^~<>!:.,;", c):
-			if i < len(chars) && (chars[i] == '=' || c == '-' && chars[i] == '>' || c == chars[i] && strings.ContainsRune("*/<>", c)) {
+			if i < len(chars) && c == chars[i] && strings.ContainsRune("*/<>", c) {
+				i++
+				if i < len(chars) && chars[i] == '=' {
+					i++
+				}
+			} else if i < len(chars) && (chars[i] == '=' || c == '-' && chars[i] == '>') {
 				i++
 			}
 			t.text = string(chars[start:i])
