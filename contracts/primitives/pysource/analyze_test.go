@@ -75,7 +75,6 @@ func TestPythonSyntaxErrorDisplay(t *testing.T) {
 		{"src/a\\b.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (a\\b.py, line 2)"},
 		{"库/子目录/程序.py", "x = 1\nf(a=1, 2)\n", 2, "positional argument follows keyword argument (程序.py, line 2)"},
 		{"src/diag.py", "\n\n\n(", 4, "'(' was never closed (diag.py, line 4)"},
-		{"src/diag.py", "# coding: invalid\nx=\x00", 0, "source code string cannot contain null bytes"},
 	} {
 		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{tc.name: []byte(tc.source)})
 		e, ok := err.(*pysource.SyntaxError)
@@ -83,10 +82,40 @@ func TestPythonSyntaxErrorDisplay(t *testing.T) {
 			t.Errorf("%q: got %#v (%v), want %q", tc.name, err, err, tc.display)
 		}
 	}
+	err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/diag.py": []byte("# coding: invalid\nx=\x00")})
+	nul, ok := err.(*pysource.SyntaxError)
+	if !ok || nul.Filename != "" || nul.Line != 0 || nul.Error() != "source code string cannot contain null bytes" {
+		t.Errorf("expected a location-free NUL diagnostic, got %#v", err)
+	}
 	// Codec failures have an explicit line zero, distinct from a missing location.
 	e := &pysource.SyntaxError{Filename: "src/diag.py", Line: 0, Message: "unknown encoding: invalid"}
 	if got := e.Error(); got != "unknown encoding: invalid (diag.py, line 0)" {
 		t.Errorf("line zero: %q", got)
+	}
+}
+
+func TestFormatSpecLocation(t *testing.T) {
+	for _, tc := range []struct{ source, message string }{
+		{`f"{x:\xG}"`, `'unicodeescape' codec can't decode bytes in position 0-1: truncated \xXX escape`},
+		{`f"{x:\N{UNKNOWN}}"`, `'unicodeescape' codec can't decode bytes in position 0-10: unknown Unicode character name`},
+	} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/edge.py": []byte(tc.source)})
+		e, ok := err.(*pysource.SyntaxError)
+		if !ok || e.Filename != "" || e.Line != 0 || e.Message != tc.message || e.Error() != tc.message {
+			t.Errorf("unlocated format specification %q: %#v", tc.source, err)
+		}
+	}
+	for _, raw := range []string{`"\xG"`, `f"\xG{x}"`} {
+		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/edge.py": []byte(raw)})
+		e, ok := err.(*pysource.SyntaxError)
+		if !ok || e.Filename != "src/edge.py" || e.Line != 1 || e.Error() != e.Message+" (edge.py, line 1)" {
+			t.Errorf("located escape %q: %#v", raw, err)
+		}
+	}
+	for _, raw := range []string{`f"{x:\x01}"`, `rf"{x:\xG}"`, `f"{x:\N{SPACE}>3}"`, `f"{x:\\xG}"`} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/edge.py": []byte(raw)}); err != nil {
+			t.Errorf("valid format specification %q: %v", raw, err)
+		}
 	}
 }
 

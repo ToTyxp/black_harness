@@ -12,15 +12,16 @@ import (
 	"bbx-go/contracts/primitives/pathrules/unicodecanon"
 )
 
+// SyntaxError has no location only when Filename is empty and Line is zero.
+// A codec error can carry a filename and an explicit line zero.
 type SyntaxError struct {
-	Filename   string
-	Line       int
-	Message    string
-	noLocation bool // A missing location is distinct from an explicit line zero.
+	Filename string
+	Line     int
+	Message  string
 }
 
 func (e *SyntaxError) Error() string {
-	if e.noLocation {
+	if e.Filename == "" && e.Line == 0 {
 		return e.Message
 	}
 	return fmt.Sprintf("%s (%s, line %d)", e.Message, path.Base(e.Filename), e.Line)
@@ -28,6 +29,13 @@ func (e *SyntaxError) Error() string {
 
 func invalid(line int, msg string) *SyntaxError {
 	return &SyntaxError{Line: line, Message: msg}
+}
+
+// Only the batch boundary translates this internal marker to the zero value.
+const unlocatedLine = -1
+
+func unlocated(message string) *SyntaxError {
+	return invalid(unlocatedLine, message)
 }
 
 type token struct {

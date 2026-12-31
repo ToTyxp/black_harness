@@ -1,6 +1,7 @@
 package pysource
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -16,16 +17,28 @@ func CheckPythonSyntaxBatch(files map[string][]byte) error {
 		if !strings.HasSuffix(path, ".py") {
 			continue
 		}
-		source, err := decodeSource(files[path])
-		if err == nil {
-			_, err = analyze(source, true)
-		}
-		if err != nil {
-			err.Filename = path
+		if err := checkPythonBytes(files[path]); err != nil {
+			if err.Line == unlocatedLine {
+				err.Line = 0
+			} else {
+				err.Filename = path
+			}
 			return err
 		}
 	}
 	return nil
+}
+
+func checkPythonBytes(raw []byte) *SyntaxError {
+	// A raw NUL rejects the byte input before any codec or line is selected.
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return unlocated("source code string cannot contain null bytes")
+	}
+	source, err := decodeSource(raw)
+	if err == nil {
+		_, err = analyze(source, true)
+	}
+	return err
 }
 
 // PeakFunctionCC counts decisions in each named function separately. As in

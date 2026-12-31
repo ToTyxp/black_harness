@@ -46,9 +46,6 @@ func registeredCodec(name string) string {
 // The advisory and outline APIs already receive decoded source text.
 func decodeSource(raw []byte) (string, *SyntaxError) {
 	text := string(raw)
-	if strings.IndexByte(text, 0) >= 0 {
-		return "", &SyntaxError{Message: "source code string cannot contain null bytes", noLocation: true}
-	}
 	head := strings.TrimPrefix(text, "\uFEFF")
 	for row := range 2 {
 		i := strings.IndexAny(head, "\r\n")

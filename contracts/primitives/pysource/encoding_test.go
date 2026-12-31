@@ -115,12 +115,25 @@ func TestNULPrecedesSourceDecoding(t *testing.T) {
 	for _, raw := range []string{"\x00", "if :\n# \x00", "# coding: unknown\nx=\x00", "\xff\x00"} {
 		err := CheckPythonSyntaxBatch(map[string][]byte{"src/edit.py": []byte(raw)})
 		e, ok := err.(*SyntaxError)
-		if !ok || e.Filename != "src/edit.py" || e.Line != 0 || e.Message != "source code string cannot contain null bytes" {
-			t.Errorf("raw NUL in %q: %v", raw, err)
+		if !ok || e.Filename != "" || e.Line != 0 || e.Message != "source code string cannot contain null bytes" || e.Error() != e.Message {
+			t.Errorf("raw NUL in %q: %#v", raw, err)
 		}
 	}
-	if err := CheckPythonSyntaxBatch(map[string][]byte{"src/edit.py": []byte("x='\\x00'")}); err != nil {
+	if err := CheckPythonSyntaxBatch(map[string][]byte{"binary": {0}, "src/edit.py": []byte("x='\\x00'")}); err != nil {
 		t.Errorf("escaped NUL: %v", err)
+	}
+	err := CheckPythonSyntaxBatch(map[string][]byte{"src/edit.py": []byte("# coding: unknown\nx=1")})
+	e, ok := err.(*SyntaxError)
+	if !ok || e.Filename != "src/edit.py" || e.Line != 0 || e.Error() != e.Message+" (edit.py, line 0)" {
+		t.Errorf("codec error lost its location: %#v", err)
+	}
+}
+
+func TestSyntaxErrorPosition(t *testing.T) {
+	missing := SyntaxError{"", 0, "no position"}
+	located := SyntaxError{"src/edit.py", 0, "source code string cannot contain null bytes"}
+	if missing.Error() != missing.Message || located.Error() != located.Message+" (edit.py, line 0)" {
+		t.Fatalf("location must depend on fields, not the message: %q / %q", missing.Error(), located.Error())
 	}
 }
 

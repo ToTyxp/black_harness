@@ -35,7 +35,7 @@ func (mode literalMode) escapeError(before, consumed []rune, line int, reason st
 	message := fmt.Sprintf("'unicodeescape' codec can't decode bytes in position %d-%d: %s", start, end, reason)
 	// A format specification propagates the decoder's own unlocated error.
 	if spec {
-		return &SyntaxError{Message: message, noLocation: true}
+		return unlocated(message)
 	}
 	return invalid(line, "(unicode error) "+message)
 }
