@@ -111,6 +111,19 @@ func TestCodecNamesAndBytes(t *testing.T) {
 	}
 }
 
+func TestNULPrecedesSourceDecoding(t *testing.T) {
+	for _, raw := range []string{"\x00", "if :\n# \x00", "# coding: unknown\nx=\x00", "\xff\x00"} {
+		err := CheckPythonSyntaxBatch(map[string][]byte{"src/edit.py": []byte(raw)})
+		e, ok := err.(*SyntaxError)
+		if !ok || e.Filename != "src/edit.py" || e.Line != 0 || e.Message != "source code string cannot contain null bytes" {
+			t.Errorf("raw NUL in %q: %v", raw, err)
+		}
+	}
+	if err := CheckPythonSyntaxBatch(map[string][]byte{"src/edit.py": []byte("x='\\x00'")}); err != nil {
+		t.Errorf("escaped NUL: %v", err)
+	}
+}
+
 func TestUTF8SourceErrorOrigin(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -9555,6 +9555,317 @@
       "bytes": "DSMgY29kaW5nOiBjcDUwMA14PTEN",
       "valid": false,
       "line": 1
+    },
+    {
+      "path": "src/codec-nul-0.py",
+      "bytes": "IyBjb2Rpbmc6IGNwODY0CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-1.py",
+      "bytes": "IyBjb2Rpbmc6IDg2NAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-2.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtODY0CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-3.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTg2NAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-4.py",
+      "bytes": "IyBjb2Rpbmc6IGNwODY0CiMACng9MQo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-5.py",
+      "bytes": "IyBjb2Rpbmc6IGNwODc1CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-6.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTAyNgoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-7.py",
+      "bytes": "IyBjb2Rpbmc6IDEwMjYKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-8.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtMTAyNgoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-9.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTEwMjYKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-10.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMDM3CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-11.py",
+      "bytes": "IyBjb2Rpbmc6IDAzNwoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-12.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtMDM3CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-13.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jYQoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-14.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9ubAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-15.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF91cwoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-16.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF93dAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-17.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTAzNwoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-18.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTAzOQoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-19.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTE0MAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-20.py",
+      "bytes": "IyBjb2Rpbmc6IDExNDAKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-21.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMDExNDAKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-22.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtMDExNDAKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-23.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY191c18zN19ldXJvCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-24.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTAxMTQwCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-25.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTExNDAKAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-26.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMjczCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-27.py",
+      "bytes": "IyBjb2Rpbmc6IDI3MwoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-28.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtMjczCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-29.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTI3MwoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-30.py",
+      "bytes": "IyBjb2Rpbmc6IGNwNDI0CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-31.py",
+      "bytes": "IyBjb2Rpbmc6IDQyNAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-32.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtNDI0CgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-33.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9oZQoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-34.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTQyNAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-35.py",
+      "bytes": "IyBjb2Rpbmc6IDQyNAojAAp4PTEK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-36.py",
+      "bytes": "IyBjb2Rpbmc6IGNwNTAwCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-37.py",
+      "bytes": "IyBjb2Rpbmc6IDUwMAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-38.py",
+      "bytes": "IyBjb2Rpbmc6IGNzaWJtNTAwCgAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-39.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9iZQoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-40.py",
+      "bytes": "IyBjb2Rpbmc6IGViY2RpY19jcF9jaAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-41.py",
+      "bytes": "IyBjb2Rpbmc6IGlibTUwMAoACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-42.py",
+      "bytes": "AA==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-43.py",
+      "bytes": "eD0ACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-44.py",
+      "bytes": "eD0xCiMgAAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-45.py",
+      "bytes": "aWYgOgoA",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-46.py",
+      "bytes": "77u/AA==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-47.py",
+      "bytes": "/wA=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-48.py",
+      "bytes": "eD0nACc=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-49.py",
+      "bytes": "eD0nXHgwMCcK",
+      "valid": true
+    },
+    {
+      "path": "src/codec-nul-50.py",
+      "bytes": "IyBjb2Rpbmc6IHVua25vd24KeD0xCg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-51.py",
+      "bytes": "eD0xCmlmIDoK",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/codec-nul-52.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi04Cng9AAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-53.py",
+      "bytes": "IyBjb2Rpbmc6IHV0ZjgKeD0ACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-54.py",
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKeD0ACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-55.py",
+      "bytes": "IyBjb2Rpbmc6IGdiawp4PQAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-56.py",
+      "bytes": "IyBjb2Rpbmc6IHVua25vd24KeD0ACg==",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-57.py",
+      "bytes": "IyBjb2Rpbmc6IGNwMTI1Mgp4PQAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-58.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi0xNgp4PQAK",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-59.py",
+      "bytes": "IyBjb2Rpbmc6IGNwNDI0Cng9AAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-60.py",
+      "bytes": "IyBjb2Rpbmc6IGNwODY0Cng9AAo=",
+      "valid": false
+    },
+    {
+      "path": "src/codec-nul-61.py",
+      "bytes": "IyBjb2Rpbmc6IGFzY2lpCng9AAo=",
+      "valid": false
     }
   ]
 }
