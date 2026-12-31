@@ -1,0 +1,10 @@
+{
+  "package": "contracts/ports/ledger",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/ports/ledger_contract.py"
+  ],
+  "fixture": "tests/fixtures/ledgerport.json",
+  "contract": "TestLedgerPortContract",
+  "integration": "tests/integration/ledgerport_test.go"
+}

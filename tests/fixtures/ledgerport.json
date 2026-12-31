@@ -1,0 +1,137 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": {
+        "component": "bbx_cli",
+        "action": "probe",
+        "exit_code": 0
+      },
+      "event": {
+        "component": "bbx_cli",
+        "action": "probe",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "",
+        "repo": "",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": null,
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": null
+      },
+      "summary": {
+        "total_events": 0,
+        "anomaly_count": 0,
+        "recent_anomalies": [],
+        "avg_tok_per_sec": null,
+        "cache_hit_rate": null
+      },
+      "providers": [
+        "agy",
+        "codex"
+      ],
+      "components": [
+        "bbx_cli",
+        "codex_runner",
+        "other",
+        "runtime_hook",
+        "security_guard",
+        "worktree_occ"
+      ],
+      "actions": [
+        "abort",
+        "agy_response",
+        "budget_rejected",
+        "cli_rejected",
+        "delegate_abort",
+        "delegate_escalate",
+        "delegate_open",
+        "delegate_shrink",
+        "delegate_takeover",
+        "land_batch",
+        "merge_branch",
+        "merge_main",
+        "other_tool",
+        "post_tool_bbx",
+        "pre_tool_ask",
+        "pre_tool_deny",
+        "pre_tool_force_ask",
+        "probe",
+        "run_batch",
+        "stop_check",
+        "submit",
+        "turn_complete",
+        "turn_failed",
+        "turn_preflight",
+        "verify_failed",
+        "wait",
+        "work"
+      ],
+      "anomaly_types": [
+        "BUDGET_REJECTED",
+        "GIT_FENCE_DENY",
+        "HOOK_FAIL_CLOSED",
+        "LEASE_INDEX_WARNING",
+        "LEDGER_WRITE_FAILED",
+        "MERGE_CONFLICT_OR_DRIFT",
+        "NONE",
+        "POOL_UNAVAILABLE",
+        "PROXY_PREFLIGHT_FAIL",
+        "SUBAGENT_GUARD_DENY",
+        "TOOL_EXEC_ERROR",
+        "TURN_EXEC_ERROR",
+        "TURN_LOOP_BREAKER",
+        "TURN_TIMEOUT",
+        "VERIFY_CMD_FAILED"
+      ]
+    },
+    {
+      "input": {
+        "component": "security_guard",
+        "action": "pre_tool_deny",
+        "exit_code": 2
+      },
+      "event": {
+        "component": "security_guard",
+        "action": "pre_tool_deny",
+        "exit_code": 2,
+        "is_anomaly": true,
+        "anomaly_type": "SUBAGENT_GUARD_DENY",
+        "workspace": "root",
+        "repo": "repo",
+        "conversation_id": "convo",
+        "transcript_path": "trace",
+        "raw_diag": "denied",
+        "duration_ms": 71,
+        "metrics": {
+          "n": 3
+        },
+        "preflight_event_id": "pre",
+        "merge_telemetry": {
+          "merged": false
+        },
+        "idempotency_key": "key",
+        "correlation_id": "link",
+        "provider": "codex"
+      },
+      "summary": {
+        "total_events": 1,
+        "anomaly_count": 1,
+        "recent_anomalies": [
+          {
+            "action": "pre_tool_deny"
+          }
+        ],
+        "avg_tok_per_sec": 2.5,
+        "cache_hit_rate": 0.75
+      }
+    }
+  ]
+}
