@@ -1082,6 +1082,62 @@
       "valid": true,
       "cc": 1,
       "function": "original"
+    },
+    {
+      "path": "encnames0.py",
+      "source": "# coding: ascii\nvalue = 'é'\n",
+      "valid": false,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames1.py",
+      "source": "# coding=us-ascii\nprint(1)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames2.py",
+      "source": "# coding: definitely-not-a-codec\npass\n",
+      "valid": false,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames3.py",
+      "source": "# coding: utf-8\nname = '中文'\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames4.py",
+      "source": "# coding: utf_8\nname = '中文'\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames5.py",
+      "source": "# coding: utf8\nname = '中文'\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames6.py",
+      "source": "# coding: ISO8859-1\nvalue = 'abc'\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "encnames7.py",
+      "source": "#comment\n# coding=ascii\nvalue='α'\n",
+      "valid": false,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

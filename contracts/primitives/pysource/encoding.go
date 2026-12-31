@@ -34,6 +34,13 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			continue
 		}
 		switch strings.ReplaceAll(strings.ToLower(match[1]), "_", "-") {
+		case "utf-8", "utf8", "utf-8-sig", "u8":
+			return text, nil
+		case "ascii", "us-ascii", "us", "646":
+			if strings.IndexFunc(text, func(r rune) bool { return r > 127 }) >= 0 {
+				return "", invalid(0, "non-ASCII byte in ASCII source")
+			}
+			return text, nil
 		case "latin-1", "latin1", "iso-8859-1", "iso-latin-1", "iso8859-1":
 			if strings.HasPrefix(text, "\uFEFF") {
 				return "", invalid(1, "encoding conflicts with UTF-8 BOM")
@@ -44,7 +51,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			}
 			return decoded.String(), nil
 		}
-		break
+		return "", invalid(0, "unsupported source encoding: "+match[1])
 	}
 	return text, nil
 }
