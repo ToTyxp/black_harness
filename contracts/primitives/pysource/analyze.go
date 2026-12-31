@@ -51,8 +51,7 @@ type function struct {
 type scope struct {
 	fn                      *function
 	inFunction, loop, async bool
-	outerFunction           bool
-	bound                   map[string]bool
+	*bindings
 }
 
 type analyzer struct {
@@ -62,6 +61,7 @@ type analyzer struct {
 	symbols                     []declaration
 	endLine                     int
 	preludeStarted, pastImports bool
+	nonlocals                   []freeName
 }
 
 func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
@@ -70,8 +70,13 @@ func analyze(source string, compile bool) (*analyzer, *SyntaxError) {
 		return nil, err
 	}
 	p := analyzer{lines: lines, compile: compile}
-	if err = p.block(scope{bound: map[string]bool{}}, 0, 0, 0); err != nil {
+	if err = p.block(scope{bindings: &bindings{bound: map[string]bool{}}}, 0, 0, 0); err != nil {
 		return nil, err
+	}
+	for _, name := range p.nonlocals {
+		if !name.resolves() {
+			return nil, invalid(name.line, "no binding for nonlocal '"+name.text+"' found")
+		}
 	}
 	return &p, nil
 }
@@ -221,13 +226,13 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		s.bound[args[0].text] = true
 		fn := &function{name: args[0].text, cc: 1}
 		p.functions = append(p.functions, fn)
-		return scope{fn: fn, inFunction: true, async: async, bound: names, outerFunction: s.inFunction || s.outerFunction}, nil
+		return scope{fn: fn, inFunction: true, async: async, bindings: s.childBindings(names)}, nil
 	case "class":
 		if len(args) == 0 || !identifier(args[0].text) {
 			return s, invalid(line, "expected class name")
 		}
 		s.bound[args[0].text] = true
-		s = scope{fn: s.fn, bound: map[string]bool{}, outerFunction: s.inFunction || s.outerFunction}
+		s = scope{fn: s.fn, bindings: s.childBindings(map[string]bool{})}
 	case "else", "try", "finally":
 		if len(args) != 0 {
 			return s, invalid(line, "unexpected text before ':'")
@@ -252,6 +257,9 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 	}
 	if kind == "for" || kind == "while" {
 		s.loop = true
+	}
+	if p.compile {
+		s.recordTargets(kind, args)
 	}
 	if s.fn != nil {
 		switch kind {

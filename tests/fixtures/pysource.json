@@ -1002,6 +1002,86 @@
       "valid": true,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "closures0.py",
+      "source": "def outer():\n    def inner():\n        nonlocal absent\n        return absent\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures1.py",
+      "source": "def outer():\n    def inner():\n        nonlocal later\n    later = 3\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures2.py",
+      "source": "def outer():\n    x = 1\n    class C:\n        def child(self):\n            nonlocal x\n            return x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures3.py",
+      "source": "class C:\n    x = 1\n    def method(self):\n        nonlocal x\n",
+      "valid": false,
+      "line": 4,
+      "cc": 1,
+      "function": "method"
+    },
+    {
+      "path": "closures4.py",
+      "source": "def outer():\n    x, y = pair()\n    def inner():\n        nonlocal x, y\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures5.py",
+      "source": "def outer():\n    for x in items:\n        def inner():\n            nonlocal x\n",
+      "valid": true,
+      "cc": 2,
+      "function": "outer"
+    },
+    {
+      "path": "closures6.py",
+      "source": "def outer():\n    with open(path) as file:\n        def inner():\n            nonlocal file\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures7.py",
+      "source": "def outer():\n    import math as m\n    def inner():\n        nonlocal m\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures8.py",
+      "source": "def outer():\n    def inner():\n        nonlocal inner\n",
+      "valid": true,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures9.py",
+      "source": "def outer():\n    global x\n    x = 1\n    def inner():\n        nonlocal x\n",
+      "valid": false,
+      "line": 5,
+      "cc": 1,
+      "function": "outer"
+    },
+    {
+      "path": "closures10.py",
+      "source": "def original(x):\n    def inner():\n        nonlocal x\n        x += 1\n        return x\n    return inner\n",
+      "valid": true,
+      "cc": 1,
+      "function": "original"
     }
   ],
   "oracle": [

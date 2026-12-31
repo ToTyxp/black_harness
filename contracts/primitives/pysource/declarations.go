@@ -1,5 +1,60 @@
 package pysource
 
+type bindings struct {
+	bound, global map[string]bool
+	outer         *bindings
+}
+
+func (s scope) childBindings(names map[string]bool) *bindings {
+	parent := s.outer
+	if s.inFunction {
+		parent = s.bindings
+	}
+	return &bindings{bound: names, outer: parent}
+}
+
+type freeName struct {
+	token
+	outer *bindings
+}
+
+// A definition in the enclosing function may appear later in the file.
+// Module globals and attributes of intervening classes do not bind a closure.
+func (n freeName) resolves() bool {
+	for s := n.outer; s != nil; s = s.outer {
+		if s.global[n.text] {
+			return false
+		}
+		if s.bound[n.text] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s scope) recordTargets(kind string, tokens []token) {
+	if kind == "for" {
+		s.recordTuple(tokens[:atDepth(tokens, 0, "in")])
+	}
+	for i, t := range tokens {
+		if i == 0 || !identifier(t.text) || i+1 < len(tokens) && tokens[i+1].text == "as" {
+			continue
+		}
+		previous := tokens[i-1].text
+		if previous == "as" || previous == "import" || (kind == "import" || kind == "from") && previous == "," {
+			s.bound[t.text] = true
+		}
+	}
+}
+
+func (s scope) recordTuple(tokens []token) {
+	for i, t := range tokens {
+		if identifier(t.text) && (i == 0 || tokens[i-1].text != ".") && (i+1 == len(tokens) || tokens[i+1].text != ".") {
+			s.bound[t.text] = true
+		}
+	}
+}
+
 // Compile-only checks. AST discovery and the complexity advisory must still
 // see syntactically valid definitions even when their binding is illegal.
 func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
@@ -18,18 +73,29 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 	}
 	switch first.text {
 	case "global", "nonlocal":
-		if first.text == "nonlocal" && !s.outerFunction {
-			return invalid(first.line, "no enclosing function for nonlocal binding")
-		}
 		for _, t := range stmt[1:] {
+			if t.text == "," {
+				continue
+			}
 			if s.bound[t.text] {
 				return invalid(first.line, "name '"+t.text+"' assigned before "+first.text+" declaration")
 			}
+			if first.text == "nonlocal" {
+				p.nonlocals = append(p.nonlocals, freeName{t, s.outer})
+			} else {
+				if s.global == nil {
+					s.global = map[string]bool{}
+				}
+				s.global[t.text] = true
+			}
 		}
 	default:
-		if len(stmt) > 1 && identifier(first.text) && (stmt[1].text == "=" || stmt[1].text == ":") {
+		if len(stmt) > 1 && identifier(first.text) && stmt[1].text == ":" {
 			s.bound[first.text] = true
+		} else if n := atDepth(stmt, 0, "="); n > 0 {
+			s.recordTuple(stmt[:n])
 		}
+		s.recordTargets(first.text, stmt)
 	}
 	return nil
 }
