@@ -1,6 +1,6 @@
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
-import { CanonicalFact, QueryError, timestamp } from './projection.mjs';
+import { CanonicalFact, QueryError, count, timestamp } from './projection.mjs';
 import { ByteBudgetLru, decode } from './vault.mjs';
 
 export const invalid = () => new QueryError('INVALID_DETAIL');
@@ -14,6 +14,17 @@ export function createTraceCaches() {
   return { rollouts: new ByteBudgetLru(ROLLOUT_INDEX_MAX_BYTES),
     headers: new ByteBudgetLru(AGY_HEADER_CACHE_MAX_BYTES),
     transcripts: new ByteBudgetLru(ROLLOUT_INDEX_MAX_BYTES) };
+}
+
+export function tokens(data) {
+  const result = {};
+  for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens']) {
+    if (count(data?.[key]) != null) result[key] = data[key];
+  }
+  if (data && !Object.hasOwn(data, 'cached_input_tokens') && count(data.cache_read_tokens) != null) {
+    result.cached_input_tokens = data.cache_read_tokens;
+  }
+  return result;
 }
 
 export function fact(kind, id, payload, ts, repo = null) {
