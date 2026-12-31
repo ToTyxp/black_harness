@@ -1,0 +1,30 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "mixed-newlines-frozen-offsets",
+      "files": {"a": "首\u000b行\u2028字\r\n重复\n重复\r尾"},
+      "edits": [
+        {"op": "edit", "path": "a", "start_line": 3, "end_line": 3, "new": "第三"},
+        {"op": "edit", "path": "a", "old": "尾", "new": "末尾"},
+        {"op": "edit", "path": "a", "start_line": 1, "end_line": 2, "new": "新\r\n尾"}
+      ],
+      "result": {"a": "新\r\n尾\n第三\r末尾"}
+    },
+    {
+      "name": "reserve-both-endpoints",
+      "files": {"a": "example"},
+      "edits": [
+        {"op": "rename", "path": "b", "from_path": "a"},
+        {"op": "delete", "path": "A"}
+      ],
+      "parse_error": "Conflicting batch edits for A"
+    },
+    {
+      "name": "overlapping-occurrences-of-one-anchor",
+      "files": {"a": "aaabc"},
+      "edits": [{"op": "edit", "path": "a", "old": "aa", "new": "x"}],
+      "apply_error": "Missing or ambiguous anchor in a"
+    }
+  ]
+}

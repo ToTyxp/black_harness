@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/batchedits",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/batch_edits.py"],
+  "fixture": "tests/fixtures/batchedits.json",
+  "contract": "TestBatchEditsContract",
+  "integration": "tests/integration/batchedits_test.go"
+}
