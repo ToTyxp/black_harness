@@ -1383,54 +1383,188 @@
   ],
   "encodings": [
     {
-      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKdmFsdWU9IukiCg==",
       "path": "src/encoding0.py",
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKdmFsdWU9IukiCg==",
       "valid": true
     },
     {
-      "bytes": "IyBjb21tZW50CiMgZW5jb2Rpbmc9SVNPXzg4NTktMQp2YWx1ZT0n/ycK",
       "path": "src/encoding1.py",
+      "bytes": "IyBjb21tZW50CiMgZW5jb2Rpbmc9SVNPXzg4NTktMQp2YWx1ZT0n/ycK",
       "valid": true
     },
     {
-      "bytes": "I2NvZGluZz1sYXRpbjEKd29yZD0n+CcK",
       "path": "src/encoding2.py",
+      "bytes": "I2NvZGluZz1sYXRpbjEKd29yZD0n+CcK",
       "valid": true
     },
     {
-      "bytes": "eD0xCiMgY29kaW5nOiBsYXRpbi0xCnZhbHVlPSfpJwo=",
-      "line": 3,
       "path": "src/encoding3.py",
-      "valid": false
+      "bytes": "eD0xCiMgY29kaW5nOiBsYXRpbi0xCnZhbHVlPSfpJwo=",
+      "valid": false,
+      "line": 3
     },
     {
-      "bytes": "77u/I2NvZGluZz1sYXRpbi0xCng9MQo=",
-      "line": 1,
       "path": "src/encoding4.py",
-      "valid": false
+      "bytes": "77u/I2NvZGluZz1sYXRpbi0xCng9MQo=",
+      "valid": false,
+      "line": 1
     },
     {
-      "bytes": "CiMgY29kaW5nOiB1dGYtOAp4PSf/Jwo=",
-      "line": 3,
       "path": "src/encoding5.py",
-      "valid": false
+      "bytes": "CiMgY29kaW5nOiB1dGYtOAp4PSf/Jwo=",
+      "valid": false,
+      "line": 3
     },
     {
-      "bytes": "IyBjb2Rpbmc9bGF0aW4xDQp5PSfhJw0K",
       "path": "src/encoding6.py",
+      "bytes": "IyBjb2Rpbmc9bGF0aW4xDQp5PSfhJw0K",
       "valid": true
     },
     {
-      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKaWYgOiBicm9rZW4K",
-      "line": 2,
       "path": "src/encoding7.py",
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEKaWYgOiBicm9rZW4K",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/encoding8.py",
+      "bytes": "YSA9IDENcHJpbnQoJ/8nKQ0=",
+      "valid": false,
+      "line": 2
+    },
+    {
+      "path": "src/bomcheck0.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zi04CnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/bomcheck1.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0ZjgKcGFzcwo=",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck2.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHU4CnBhc3MK",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck3.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zl84CnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/bomcheck4.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zi04LXNpZwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/bomcheck5.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGxhdGluMQpwYXNzCg==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck6.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGNwMTI1MgpwYXNzCg==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck7.py",
+      "bytes": "77u/IyBjb2Rpbmc6IGFzY2lpCnBhc3MK",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck8.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHVua25vd24KcGFzcwo=",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck9.py",
+      "bytes": "77u/IyBjb2Rpbmc6IFVURi04LXVucmVnaXN0ZXJlZApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/bomcheck10.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zi04LmZvbwpwYXNzCg==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck11.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zl84X3NpZwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/bomcheck12.py",
+      "bytes": "77u/IyBjb2Rpbmc6IHV0Zi0xNgpwYXNzCg==",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/bomcheck13.py",
+      "bytes": "77u/IyBjb2Rpbmc6IDEyNTIKcGFzcwo=",
+      "valid": false,
+      "line": 1
+    },
+    {
+      "path": "src/encalias0.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zi04LWZvbwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/encalias1.py",
+      "bytes": "IyBjb2Rpbmc6IFVURl84LVNJRwpwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/encalias2.py",
+      "bytes": "IyBjb2Rpbmc6IGlzby1sYXRpbi0xCnBhc3MK",
+      "valid": true
+    },
+    {
+      "path": "src/encalias3.py",
+      "bytes": "IyBjb2Rpbmc6IGxhdGluLTEtYmxhaApwYXNzCg==",
+      "valid": true
+    },
+    {
+      "path": "src/encalias5.py",
+      "bytes": "IyBjb2Rpbmc6IGNwXzEyNTIKcGFzcwo=",
       "valid": false
     },
     {
-      "bytes": "YSA9IDENcHJpbnQoJ/8nKQ0=",
-      "line": 2,
-      "path": "src/encoding8.py",
+      "path": "src/encalias9.py",
+      "bytes": "IyBjb2Rpbmc6IGNwLTEyNTIKcGFzcwo=",
       "valid": false
+    },
+    {
+      "path": "src/encalias10.py",
+      "bytes": "IyBjb2Rpbmc6IHdpbmRvd3MxMjUyCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/encalias13.py",
+      "bytes": "IyBjb2Rpbmc6IHV0Zjgtc2lnCnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/encalias14.py",
+      "bytes": "IyBjb2Rpbmc6IEFTQ0lJLThCSVQKcGFzcwo=",
+      "valid": false
+    },
+    {
+      "path": "src/encalias15.py",
+      "bytes": "IyBjb2Rpbmc6IHh1dGY4CnBhc3MK",
+      "valid": false
+    },
+    {
+      "path": "src/encalias16.py",
+      "bytes": "IyBjb2Rpbmc6IGNwNjUwMDEKcGFzcwo=",
+      "valid": true
     }
   ]
 }

@@ -5,6 +5,18 @@ import (
 	"strings"
 )
 
+// CPython normalizes these source declarations before testing for a BOM
+// conflict. Other aliases (utf8, u8, cp65001) resolve only after that check.
+func sourceCodec(raw string) string {
+	name := strings.ReplaceAll(strings.ToLower(raw), "_", "-")
+	for _, base := range []string{"utf-8", "latin-1", "iso-8859-1", "iso-latin-1"} {
+		if strings.HasPrefix(name, base+"-") {
+			return base
+		}
+	}
+	return name
+}
+
 // Only byte-input compilation interprets source encoding declarations.
 // The advisory and outline APIs already receive decoded source text.
 func decodeSource(raw []byte) (string, *SyntaxError) {
@@ -33,8 +45,12 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		if match == nil {
 			continue
 		}
-		switch strings.ReplaceAll(strings.ToLower(match[1]), "_", "-") {
-		case "utf-8", "utf8", "utf-8-sig", "u8":
+		name := sourceCodec(match[1])
+		if strings.HasPrefix(text, "\uFEFF") && name != "utf-8" {
+			return "", invalid(1, "encoding conflicts with UTF-8 BOM")
+		}
+		switch name {
+		case "utf-8", "utf8", "u8", "cp65001":
 			return text, nil
 		case "ascii", "us-ascii", "us", "646":
 			if strings.IndexFunc(text, func(r rune) bool { return r > 127 }) >= 0 {
@@ -42,9 +58,6 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			}
 			return text, nil
 		case "latin-1", "latin1", "iso-8859-1", "iso-latin-1", "iso8859-1":
-			if strings.HasPrefix(text, "\uFEFF") {
-				return "", invalid(1, "encoding conflicts with UTF-8 BOM")
-			}
 			var decoded strings.Builder
 			for _, b := range raw {
 				decoded.WriteRune(rune(b))
