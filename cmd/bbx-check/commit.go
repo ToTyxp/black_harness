@@ -47,6 +47,10 @@ func (w workspace) delta(dir, tree, parent string) error {
 	if err != nil {
 		return err
 	}
+	return w.changed(dir, tree, parent, packages)
+}
+
+func (w workspace) changed(dir, tree, parent string, packages []inventory.Package) error {
 	selected, err := affected.Select(w.root, w.env, parent, tree, packages)
 	if err != nil {
 		return err

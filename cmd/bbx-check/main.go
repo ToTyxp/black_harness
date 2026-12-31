@@ -72,7 +72,10 @@ func run(root string, args []string, out io.Writer) error {
 
 func (w workspace) command(args []string) error {
 	if len(args) == 2 && args[0] == "commit" {
-		return w.commit(args[1])
+		return w.replay(args[1])
+	}
+	if len(args) == 2 && args[0] == "merge" {
+		return w.merge(args[1])
 	}
 	if len(args) == 2 && args[0] == "unit" {
 		return w.units(args[1])
@@ -90,9 +93,11 @@ func (w workspace) command(args []string) error {
 			return w.commit("")
 		case "install":
 			return w.install(os.Executable())
+		case "merge":
+			return w.merge("")
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration | system | race")
+	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration | system | race | merge [已验收目标]")
 }
 
 func (w workspace) fast(dir string) error {
