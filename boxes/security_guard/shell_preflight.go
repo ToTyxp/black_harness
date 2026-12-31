@@ -54,7 +54,7 @@ func rpcGitAdminDenied(cwd string, paths ProtectedPaths, policy *guard.TurnSandb
 
 func confirmationReason(p checkedSegment, paths ProtectedPaths, opts ShellOptions) (string, error) {
 	policy := guardpolicy.GetGuardPolicy().HostConfirmation
-	if slices.Contains(policy.HostPrograms, p.Program) || slices.Contains(policy.ReleaseScripts, p.Program) {
+	if slices.Contains(policy.HostPrograms, p.Program) || policy.ReleaseProgram(p.Program) {
 		return p.Program, nil
 	}
 	if len(p.ShellArgv) > 0 {
@@ -62,7 +62,7 @@ func confirmationReason(p checkedSegment, paths ProtectedPaths, opts ShellOption
 		if err != nil {
 			return "", err
 		}
-		if slices.Contains(policy.ReleaseScripts, program) {
+		if policy.ReleaseProgram(program) {
 			return program, nil
 		}
 	}

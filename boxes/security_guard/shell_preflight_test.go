@@ -42,6 +42,9 @@ func TestGuardPreflightHandoff(t *testing.T) {
 	paths := ProtectedPaths{Home: "/example/home", Roots: flagSet("/blocked")}
 	for _, tc := range []struct{ cmd, confirm, ask string }{
 		{"sudo true", "sudo", ""}, {"sh ./publish-release.sh", "publish-release.sh", ""},
+		{"bbx-release", "bbx-release", ""}, {"env -- ./bin/bbx-release", "bbx-release", ""},
+		{"./publish-plugin-release.sh", "publish-plugin-release.sh", ""},
+		{"bbx-release-notes", "", ""}, {"echo bbx-release", "", ""},
 		{"git push", "git push", ""}, {"git commit --amend", "git commit --amend", ""},
 		{"git reset", "git reset", ""}, {"bbx merge-main .", "bbx merge-main", ""},
 		{"bbx gc . --apply", "bbx gc --apply", ""}, {"bbx update-spec .", "", "bbx update-spec"},
