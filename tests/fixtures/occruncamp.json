@@ -1,0 +1,17 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "replay": true,
+      "error": "INVALID_JOB_RECEIPT",
+      "phase": "submit",
+      "message": "INVALID_JOB_RECEIPT"
+    },
+    {
+      "replay": false,
+      "error": "RUN_NOT_FOUND",
+      "phase": "state",
+      "message": "run"
+    }
+  ]
+}
