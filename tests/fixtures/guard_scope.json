@@ -1,0 +1,83 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "/repo/src/a",
+      "deputy": true,
+      "subtree": false,
+      "denial": ""
+    },
+    {
+      "raw": "/repo/src",
+      "deputy": true,
+      "subtree": true,
+      "denial": "Command writes outside the delegated scope."
+    },
+    {
+      "raw": "/repo/public",
+      "deputy": true,
+      "subtree": false,
+      "denial": "Command writes outside the delegated scope."
+    },
+    {
+      "raw": "/outside",
+      "deputy": false,
+      "subtree": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/outside",
+      "deputy": true,
+      "subtree": false,
+      "denial": "Command writes outside the delegated scope."
+    },
+    {
+      "raw": "/repo/src/key",
+      "deputy": true,
+      "subtree": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/repo/src/keep",
+      "deputy": false,
+      "subtree": true,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/repo/src/keep",
+      "deputy": false,
+      "subtree": false,
+      "denial": ""
+    },
+    {
+      "raw": "/repo/src/held/file",
+      "deputy": false,
+      "subtree": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/repo/src/other",
+      "deputy": true,
+      "subtree": true,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/repo",
+      "deputy": false,
+      "subtree": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "raw": "/repo",
+      "deputy": true,
+      "subtree": false,
+      "denial": "Command writes outside the delegated scope."
+    },
+    {
+      "raw": "/repo/src/docs",
+      "deputy": false,
+      "subtree": true,
+      "denial": "Command writes to a path protected by the branch lock."
+    }
+  ]
+}
