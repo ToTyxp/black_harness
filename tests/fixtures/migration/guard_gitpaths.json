@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/_git_policy.py"
+  ],
+  "fixture": "tests/fixtures/guard_gitpaths.json",
+  "contract": "TestBranchGitPathsContract",
+  "integration": "tests/integration/guard_gitpaths_test.go"
+}

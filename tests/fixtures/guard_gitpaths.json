@@ -1,0 +1,61 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git add keep/a",
+      "reason": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "command": "git add docs/a",
+      "reason": ""
+    },
+    {
+      "command": "git add --interactive",
+      "reason": "Git option is outside the branch write policy."
+    },
+    {
+      "command": "git add \"a*\"",
+      "reason": "Git requires literal pathspecs for branch writes."
+    },
+    {
+      "command": "git add \"sub/[foo]\"",
+      "reason": "Bracket paths require explicit literal pathspecs. Use git --literal-pathspecs add -- '<path>'."
+    },
+    {
+      "command": "git --literal-pathspecs add \"sub/[foo]\"",
+      "reason": ""
+    },
+    {
+      "command": "git commit -m test keep/a",
+      "reason": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "command": "git commit --pathspec-from-file=names",
+      "reason": "Git commit requires inspectable pathspecs."
+    },
+    {
+      "command": "git restore --source=HEAD -- a",
+      "reason": ""
+    },
+    {
+      "command": "git reset --hard HEAD -- a",
+      "reason": ""
+    },
+    {
+      "command": "git reset --hard A B -- a",
+      "reason": "Git reset requires a single source tree."
+    },
+    {
+      "command": "git restore --source",
+      "reason": "Git restore requires an explicit source tree."
+    },
+    {
+      "command": "git restore --worktree=a",
+      "reason": "Git option is outside the branch write policy."
+    },
+    {
+      "command": "git commit --patch",
+      "reason": "Git commit requires inspectable pathspecs."
+    }
+  ]
+}
