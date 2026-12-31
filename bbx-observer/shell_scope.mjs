@@ -153,7 +153,7 @@ const gitFlags = {
   'rev-parse': /^--(?:short(?:=\d+)?|verify|quiet|abbrev-ref|show-toplevel|show-prefix|git-dir|git-common-dir|is-inside-work-tree)$/,
   'ls-files': /^(?:-[csdomutz]+|--(?:cached|stage|others|deleted|modified|unmerged|exclude-standard|full-name))$/,
   'ls-tree': /^(?:-[rdtlz]+|--(?:name-only|name-status|full-tree|full-name))$/,
-  'cat-file': /^-[pet s]$/.source.includes(' ') ? /^-[pets]$/ : /^-[pets]$/,
+  'cat-file': /^-[pets]$/,
   'merge-base': /^(?:-a|--(?:all|is-ancestor|octopus|independent|fork-point))$/,
   describe: /^--(?:tags|always|all|long|exact-match|abbrev=\d+)$/,
 };
@@ -163,11 +163,18 @@ function inspectGit(args, seg) {
   while (i < args.length) {
     const word = args[i];
     if (!plain(word)) return false;
-    if (word.value === '-P' || word.value === '--no-pager') { i++; continue; }
+    if (word.value === '-P' || word.value === '--no-pager') {
+      word.consumed = true;
+      i++;
+      continue;
+    }
     if (word.value !== '-C') break;
     const dir = args[i + 1];
     if (!pathWord(dir) || dir.value.startsWith('-')) return false;
     seg.gitDirs.push({ flag: '-C', path: pathValue(dir) });
+    // Each -C operand belongs to the preceding Git directory, not the final one.
+    word.consumed = true;
+    dir.consumed = true;
     i += 2;
   }
   const verb = args[i++]?.value;
@@ -263,6 +270,7 @@ export function inspectShellSegments(line) {
       if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) { valid = false; continue; }
       const bucket = token.redirect === '<' ? seg.shellOps.readOps : seg.shellOps.writeOps;
       bucket.push(pathValue(word));
+      word.consumed = true;
     }
     const direct = directBbx(words);
     const program = words[0]?.value ?? '';
@@ -275,7 +283,7 @@ export function inspectShellSegments(line) {
     if (direct && (commands.length !== 1 || cmd.separator || words.length !== all.length || !words.every(plain))) valid = false;
     if (!valid || !recognized) {
       unverified = true;
-      collectEvidence(all, seg);
+      collectEvidence(all.filter(word => !word.consumed), seg);
     }
     // Literal BBX argv is validated by cliTool against its own command contract.
     if (!direct || !valid) segments.push(seg);
@@ -322,7 +330,7 @@ export async function evaluateShellCalls({
     if (apply(checked) && kind === 'glob' &&
         await directoryHasEscapingSymlink(checked.physicalPath, ownsRead, pathMemo)) conflict = true;
   };
-  const advance = async (value, base, physical, git = false) => {
+  const advance = async (value, base, { physical = false, git = false, requireExisting = false }) => {
     const path = resolveOperand(value, base, homeRoot);
     if (!path || safePseudoDevices.has(path)) { unverified = true; return null; }
     const checked = await verifyTargetPath(path, false);
@@ -333,34 +341,43 @@ export async function evaluateShellCalls({
       if (logical.physicalPath !== checked.physicalPath) { unverified = true; return null; }
     }
     if (!ok) return null;
-    return physical ? checked.physicalPath : resolve(path);
+    if (requireExisting && checked.missing) { unverified = true; return null; }
+    return git || physical ? checked.physicalPath : resolve(path);
   };
   for (const call of shellCalls) {
     if (call.unverified || call.explicitCwdUnverified) unverified = true;
-    let cwd = call.explicitCwd ?? defaultBaseCwd ?? null;
-    if (!cwd) unverified = true;
-    else apply(await verifyTargetPath(cwd, false));
-    let conditional = false, conditionalCd = false;
-    const segments = call.segments ?? [];
-    for (const [index, seg] of segments.entries()) {
-      // Redirections are opened by the shell before cd or any git -C takes effect.
-      for (const path of seg.shellOps.readOps) await check(path, cwd, 'read');
-      for (const path of seg.shellOps.writeOps) await check(path, cwd, 'write');
-      let base = cwd;
-      for (const dir of seg.gitDirs) base = await advance(dir.path, base, true, true);
-      for (const path of seg.readOps) await check(path, base, 'read');
-      for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
-      for (const path of seg.globDirs) await check(path, base, 'glob');
-      if (seg.cdTarget !== undefined) {
-        if (conditional) conditionalCd = true;
-        cwd = await advance(seg.cdTarget, cwd, seg.cdPhysical);
+    const initialCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
+    if (!initialCwd) unverified = true;
+    else apply(await verifyTargetPath(initialCwd, false));
+    let entryCwds = new Set([initialCwd]);
+    const pendingFalseCwds = new Set();
+    for (const seg of call.segments ?? []) {
+      const pendingTrueCwds = new Set();
+      for (const cwd of entryCwds) {
+        // Redirections are opened by the shell before cd or any git -C takes effect.
+        for (const path of seg.shellOps.readOps) await check(path, cwd, 'read');
+        for (const path of seg.shellOps.writeOps) await check(path, cwd, 'write');
+        let base = cwd;
+        for (const dir of seg.gitDirs) base = await advance(dir.path, base, { git: true });
+        for (const path of seg.readOps) await check(path, base, 'read');
+        for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
+        for (const path of seg.globDirs) await check(path, base, 'glob');
+
+        // Failure leaves the shell here and skips the rest of the && chain.
+        pendingFalseCwds.add(cwd);
+        const next = seg.cdTarget === undefined ? cwd : await advance(seg.cdTarget, cwd, {
+          physical: seg.cdPhysical, requireExisting: seg.separator !== '&&',
+        });
+        if (next !== null) pendingTrueCwds.add(next);
       }
-      conditional = seg.separator === '&&';
-      if (!conditional) {
-        // A skipped conditional cd leaves the next independent command ambiguous.
-        if (conditionalCd && index + 1 < segments.length) unverified = true;
-        conditionalCd = false;
+      entryCwds = pendingTrueCwds;
+      if (seg.separator !== '&&') {
+        // An independent command also runs after any earlier short-circuit.
+        for (const cwd of pendingFalseCwds) entryCwds.add(cwd);
+        pendingFalseCwds.clear();
       }
+      // Keep checking absolute operands even when no successful cwd is known.
+      if (!entryCwds.size) entryCwds.add(null);
     }
   }
   return { unverified, conflict };
