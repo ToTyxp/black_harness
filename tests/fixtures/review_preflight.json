@@ -1,0 +1,189 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "clean",
+      "result": {
+        "base_verified": true,
+        "diff_check": {
+          "conflict_markers": [],
+          "ok": true,
+          "whitespace_warning_count": 0,
+          "whitespace_warnings": [],
+          "whitespace_warnings_truncated": false
+        },
+        "gate_verified": {
+          "command": "make check",
+          "duration_ms": 0,
+          "exit_code": 0,
+          "forbid_redundant_tests": true,
+          "full_suite_verified": true,
+          "ok": true,
+          "queue_wait_ms": 0
+        },
+        "head_verified": true,
+        "hotspot_advisories": [],
+        "ok": true,
+        "preflight_gate_ms": 0,
+        "protect_check": {
+          "ok": true,
+          "protect": [
+            "locked/**"
+          ],
+          "violations": []
+        }
+      }
+    },
+    {
+      "name": "protected",
+      "result": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "REVIEW_PROTECT_VIOLATION",
+        "violations": [
+          "locked/a.py"
+        ]
+      }
+    },
+    {
+      "name": "metadata",
+      "result": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "REVIEW_PROTECT_VIOLATION",
+        "violations": [
+          ".git/config"
+        ]
+      }
+    },
+    {
+      "name": "conflict",
+      "result": {
+        "conflict_markers": [
+          "a.py:7"
+        ],
+        "exit_code": 1,
+        "ok": false,
+        "reason": "REVIEW_CONFLICT_MARKERS"
+      }
+    },
+    {
+      "name": "warning",
+      "result": {
+        "base_verified": true,
+        "diff_check": {
+          "conflict_markers": [],
+          "ok": true,
+          "whitespace_warning_count": 1,
+          "whitespace_warnings": [
+            "a.py:1"
+          ],
+          "whitespace_warnings_truncated": false
+        },
+        "gate_verified": {
+          "command": "make check",
+          "duration_ms": 0,
+          "exit_code": 0,
+          "forbid_redundant_tests": true,
+          "full_suite_verified": true,
+          "ok": true,
+          "queue_wait_ms": 0
+        },
+        "head_verified": true,
+        "hotspot_advisories": [],
+        "ok": true,
+        "preflight_gate_ms": 0,
+        "protect_check": {
+          "ok": true,
+          "protect": [
+            "locked/**"
+          ],
+          "violations": []
+        }
+      }
+    },
+    {
+      "name": "attribution",
+      "result": {
+        "child_attribution": {
+          "candidates": [
+            {
+              "child_ref": "refs/heads/feat/tree--z",
+              "match_count": 2,
+              "matched_paths": [
+                "a.py",
+                "b.py"
+              ],
+              "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "child_ref": "refs/heads/feat/tree--a",
+              "match_count": 1,
+              "matched_paths": [
+                "a.py"
+              ],
+              "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "child_ref": "refs/heads/feat/tree--b",
+              "match_count": 1,
+              "matched_paths": [
+                "b.py"
+              ],
+              "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "status": "multiple"
+        },
+        "exit_code": 9,
+        "gate_result": {
+          "command": "make check",
+          "exec_ms": 0,
+          "exit_code": 9,
+          "matched_repo_paths": [
+            "a.py",
+            "b.py",
+            "a.py"
+          ],
+          "ok": false,
+          "output_tail": "failed",
+          "postcheck_ms": 0,
+          "queue_wait_ms": 0,
+          "reason": "FAILED",
+          "setup_ms": 0,
+          "vacuous": false
+        },
+        "ok": false,
+        "preflight_gate_ms": 0,
+        "reason": "REVIEW_GATE_FAILED"
+      }
+    },
+    {
+      "name": "failed_zero",
+      "result": {
+        "child_attribution": {
+          "candidates": [],
+          "status": "none"
+        },
+        "exit_code": 1,
+        "gate_result": {
+          "command": "make check",
+          "exec_ms": 0,
+          "exit_code": 0,
+          "matched_repo_paths": [],
+          "ok": false,
+          "output_tail": "",
+          "postcheck_ms": 0,
+          "queue_wait_ms": 0,
+          "reason": "empty",
+          "setup_ms": 0,
+          "vacuous": true
+        },
+        "ok": false,
+        "preflight_gate_ms": 0,
+        "reason": "REVIEW_GATE_FAILED"
+      }
+    }
+  ],
+  "source": "boxes.review_engine.preflight.preflight with ReviewEngineBase fixed verify_checkout"
+}

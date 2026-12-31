@@ -1,0 +1,8 @@
+{
+  "package":"boxes/review_engine",
+  "suite":"review-engine",
+  "source":["boxes/review_engine/preflight.py"],
+  "fixture":"tests/fixtures/review_preflight.json",
+  "contract":"TestReviewPreflight",
+  "integration":"tests/integration/review_preflight_test.go"
+}
