@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/_file_policy.py"
+  ],
+  "fixture": "tests/fixtures/guard_filewrites.json",
+  "contract": "TestFileWritesContract",
+  "integration": "tests/integration/guard_filewrites_test.go"
+}
