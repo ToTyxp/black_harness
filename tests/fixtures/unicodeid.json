@@ -1,0 +1,146 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "unicode": "16.0.0",
+  "cases": [
+    {
+      "raw": "_",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "a",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "9",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u0000",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": " ",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\u00b2",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\u00b5",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\u00b7",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u00bd",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\u2118",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\u212a",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\u212e",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\u2162",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\uff21",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\uff19",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\uff3f",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u0301",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u0387",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u200c",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u200d",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\u2118",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\u309b",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\u30fb",
+      "start": false,
+      "continuation": true
+    },
+    {
+      "raw": "\ud801\udc00",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\ud803\udd50",
+      "start": true,
+      "continuation": true
+    },
+    {
+      "raw": "\ud833\udcd6",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\ud83d\ude00",
+      "start": false,
+      "continuation": false
+    },
+    {
+      "raw": "\udbff\udfff",
+      "start": false,
+      "continuation": false
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "package": "contracts/primitives/pathrules/unicodecanon",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/primitives/batch_edits.py",
+    "contracts/primitives/source_metrics.py",
+    "boxes/worktree_occ/_context_pack.py"
+  ],
+  "fixture": "tests/fixtures/unicodeid.json",
+  "contract": "TestIdentifierScalarContract",
+  "integration": "tests/integration/unicodeid_test.go"
+}
