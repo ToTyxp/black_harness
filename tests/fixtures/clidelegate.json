@@ -1,0 +1,45 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "argv": [
+        "delegate",
+        ".",
+        "--branch",
+        "feat/example",
+        "--action",
+        "open",
+        "--deputy-id",
+        "d",
+        "--allow",
+        "[\"src/**\"]",
+        "--goal",
+        "g",
+        "--gate",
+        "go test ./...",
+        "--protect",
+        "[\"docs/**\"]",
+        "--max-attempts",
+        "2",
+        "--max-parallel",
+        "1",
+        "--deadline-ts",
+        "2000000000"
+      ],
+      "branch": "feat/example",
+      "action": "open",
+      "allow": [
+        "src/**"
+      ],
+      "protect": [
+        "docs/**"
+      ],
+      "receipt": {
+        "ok": true,
+        "delegation_id": "d1",
+        "state": "ACTIVE",
+        "preflight_event_id": "event"
+      }
+    }
+  ]
+}
