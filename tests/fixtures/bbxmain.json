@@ -1,0 +1,42 @@
+{
+  "normalized": [
+    "preflight_event_id"
+  ],
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [
+        "--help"
+      ],
+      "code": 0,
+      "out": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\n\nHeadless BBX V10 sandboxed worker & OCC runtime\n\npositional arguments:\n  {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc}\n\noptions:\n  -h, --help            show this help message and exit\n",
+      "err": ""
+    },
+    {
+      "args": [
+        "bad-command"
+      ],
+      "code": 2,
+      "out": "{\"ok\":false,\"phase\":\"cli\",\"code\":\"INVALID_ARGUMENTS\",\"error\":\"argument command: invalid choice: 'bad-command' (choose from 'branch', 'delegate', 'lead', 'submit', 'wait', 'abort', 'review', 'exec', 'consult', 'merge-main', 'merge-branch', 'status', 'run', 'reverify', 'update-spec', 'recast', 'land-batch', 'gc')\",\"preflight_event_id\":\"evt_20261231_6bc185f74106\",\"exit_code\":2}\n",
+      "err": ""
+    },
+    {
+      "args": [
+        "branch",
+        "--help"
+      ],
+      "code": 0,
+      "out": "usage: bbx branch [-h] --branch BRANCH [--coordinator {agy,codex}]\n                  [--base BASE] [--plan PLAN] [--goal GOAL] --gate GATE\n                  [--protect PROTECT] [--agy-session AGY_SESSION]\n                  [--frozen-model FROZEN_MODEL]\n                  [--max-effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--max-parallel MAX_PARALLEL]\n                  [--deadline-ts DEADLINE_TS] [--reset]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --coordinator {agy,codex}\n  --base BASE\n  --plan PLAN\n  --goal GOAL\n  --gate GATE\n  --protect PROTECT\n  --agy-session AGY_SESSION\n  --frozen-model FROZEN_MODEL\n  --max-effort {low,medium,high}\n  --max-attempts MAX_ATTEMPTS\n  --max-parallel MAX_PARALLEL\n  --deadline-ts DEADLINE_TS\n  --reset\n",
+      "err": ""
+    },
+    {
+      "args": [
+        "run",
+        "--help"
+      ],
+      "code": 0,
+      "out": "usage: bbx run [-h] [--model MODEL] [--effort {low,medium,high}]\n               [--auto-stage] [--continue] [--note NOTE] [--findings FINDINGS]\n               [--expect-round EXPECT_ROUND] [--max-attempts MAX_ATTEMPTS]\n               [--fresh-session] [--rebase-target]\n               repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help            show this help message and exit\n  --model MODEL\n  --effort {low,medium,high}\n  --auto-stage\n  --continue\n  --note NOTE\n  --findings FINDINGS\n  --expect-round EXPECT_ROUND\n  --max-attempts MAX_ATTEMPTS\n  --fresh-session\n  --rebase-target\n",
+      "err": ""
+    }
+  ]
+}

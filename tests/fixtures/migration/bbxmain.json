@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cmd/bbx",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/bbx_cli.py"
+  ],
+  "fixture": "tests/fixtures/bbxmain.json",
+  "contract": "TestMainContract",
+  "integration": "tests/integration/bbxmain_test.go"
+}
