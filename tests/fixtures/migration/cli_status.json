@@ -1,0 +1,8 @@
+{
+  "package":"assembly/cli",
+  "suite":"assembly-mcp-and-hooks",
+  "source":["assembly/bbx_cli.py"],
+  "fixture":"tests/fixtures/cli_status.json",
+  "contract":"TestCLIStatusContract",
+  "integration":"tests/integration/cli_status_test.go"
+}

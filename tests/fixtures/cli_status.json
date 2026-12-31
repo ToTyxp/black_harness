@@ -1,0 +1,306 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "profile": "cli",
+      "history": false,
+      "repo": null,
+      "pool": false,
+      "probe": false,
+      "stats": false,
+      "payload": {
+        "ok": true,
+        "contract_version": "16.0",
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        }
+      },
+      "code": 0,
+      "history_arg": null,
+      "limit": null
+    },
+    {
+      "profile": "cli",
+      "history": false,
+      "repo": "/repo",
+      "pool": false,
+      "probe": false,
+      "stats": false,
+      "payload": {
+        "ok": true,
+        "contract_version": "16.0",
+        "branches": [
+          {
+            "branch": "feat/topic"
+          }
+        ]
+      },
+      "code": 0,
+      "history_arg": true,
+      "limit": null
+    },
+    {
+      "profile": "mcp",
+      "history": false,
+      "repo": "/repo",
+      "pool": true,
+      "probe": false,
+      "stats": false,
+      "payload": {
+        "ok": true,
+        "contract_version": "16.0",
+        "branches": [
+          {
+            "branch": "feat/topic"
+          }
+        ],
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        }
+      },
+      "code": 0,
+      "history_arg": false,
+      "limit": null
+    },
+    {
+      "profile": "mcp",
+      "history": true,
+      "repo": "/repo",
+      "pool": false,
+      "probe": false,
+      "stats": false,
+      "payload": {
+        "ok": true,
+        "contract_version": "16.0",
+        "branches": [
+          {
+            "branch": "feat/topic"
+          }
+        ]
+      },
+      "code": 0,
+      "history_arg": true,
+      "limit": null
+    },
+    {
+      "profile": "mcp",
+      "history": false,
+      "repo": null,
+      "pool": false,
+      "probe": true,
+      "stats": false,
+      "payload": {
+        "ok": false,
+        "contract_version": "16.0",
+        "proxy_ok": true,
+        "codex_bin": "bin",
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        },
+        "detail": "test"
+      },
+      "code": 1,
+      "history_arg": null,
+      "limit": null
+    },
+    {
+      "profile": "mcp",
+      "history": false,
+      "repo": null,
+      "pool": false,
+      "probe": false,
+      "stats": true,
+      "payload": {
+        "ok": false,
+        "contract_version": "16.0",
+        "proxy_ok": true,
+        "codex_bin": "bin",
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        },
+        "detail": "test",
+        "ledger_stats": {
+          "total_events": 7,
+          "anomaly_count": 1,
+          "recent_anomalies": [
+            {
+              "kind": "one"
+            }
+          ],
+          "avg_tok_per_sec": null,
+          "cache_hit_rate": null
+        }
+      },
+      "code": 1,
+      "history_arg": null,
+      "limit": 5
+    },
+    {
+      "profile": "cli",
+      "history": false,
+      "repo": null,
+      "pool": false,
+      "probe": false,
+      "stats": true,
+      "payload": {
+        "ok": false,
+        "contract_version": "16.0",
+        "proxy_ok": true,
+        "codex_bin": "bin",
+        "pool": {
+          "running": true,
+          "stopping": false,
+          "active_turns": 3,
+          "live_turns": [
+            {
+              "session_id": null,
+              "turn_id": "t1",
+              "step_count": null,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            },
+            {
+              "session_id": "global",
+              "turn_id": null,
+              "step_count": 4,
+              "elapsed_sec": null,
+              "last_tool_kind": null,
+              "effort": null,
+              "subagent_spawns": null,
+              "tok_per_sec": null
+            }
+          ],
+          "recent_tok_per_sec": 7.5,
+          "cache_hit_rate": 0.5,
+          "reachable": false
+        },
+        "detail": "test",
+        "ledger_stats": {
+          "total_events": 7,
+          "anomaly_count": 1,
+          "recent_anomalies": [
+            {
+              "kind": "one"
+            }
+          ],
+          "avg_tok_per_sec": null,
+          "cache_hit_rate": null
+        }
+      },
+      "code": 1,
+      "history_arg": null,
+      "limit": 50
+    }
+  ]
+}
