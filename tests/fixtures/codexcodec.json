@@ -1,0 +1,607 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "request": {
+    "prompt": "\u5ba1\u9605",
+    "sandbox": "readonly",
+    "role": "worker",
+    "expected_pool_instance_id": null,
+    "model": "fixed",
+    "lease_id": null,
+    "generation": null,
+    "effort": "medium",
+    "budget": {
+      "frozen_model": "fixed",
+      "max_effort": "high",
+      "max_attempts": 1,
+      "max_parallel": 1,
+      "deadline_ts": null,
+      "attempt_id": ""
+    },
+    "service_tier": null,
+    "instructions": null,
+    "session_id": "s",
+    "multi_agent": false,
+    "timeout_sec": null
+  },
+  "cases": [
+    {
+      "response": {
+        "status": 75,
+        "reason": "deadline",
+        "detail": "x",
+        "started_attempt_ids": [
+          "a"
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 75,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "",
+        "phase": "turn",
+        "reason": "deadline",
+        "detail": "x",
+        "can_retry_salvage": true,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [
+          "a"
+        ],
+        "start_unknown": true,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 124,
+        "can_retry_salvage": true,
+        "stop_unconfirmed": true
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 124,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": true,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": true
+      }
+    },
+    {
+      "response": {
+        "status": 75,
+        "start_unknown": false,
+        "pool_exited": true
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 75,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": true,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": true,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": true,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "final": ""
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "",
+        "phase": "receipt",
+        "reason": "receipt_missing",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": true,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "final": "bad"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "s",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "bad",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {},
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": true,
+        "pool_instance_id": null,
+        "turn_id": null,
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}"
+      },
+      "expect": {
+        "ok": true,
+        "exit_code": 0,
+        "session_id": "new",
+        "worker_state": "blocked",
+        "summary": "ok",
+        "assumptions": [
+          "x"
+        ],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"a.txt\", \"new\": \"text\", \"old\": null, \"from_path\": null, \"start_line\": null, \"end_line\": null}], \"reads\": []}"
+      },
+      "expect": {
+        "ok": true,
+        "exit_code": 0,
+        "session_id": "new",
+        "worker_state": "completed",
+        "summary": "ok",
+        "assumptions": [
+          "x"
+        ],
+        "edits": [
+          {
+            "op": "create",
+            "path": "a.txt",
+            "old": null,
+            "new": "text",
+            "from_path": null,
+            "start_line": null,
+            "end_line": null
+          }
+        ],
+        "reads": [],
+        "raw_text": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"a.txt\", \"new\": \"text\", \"old\": null, \"from_path\": null, \"start_line\": null, \"end_line\": null}], \"reads\": []}",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"need_context\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [{\"path\": \"f\", \"start_line\": 1, \"end_line\": 4}]}"
+      },
+      "expect": {
+        "ok": true,
+        "exit_code": 0,
+        "session_id": "new",
+        "worker_state": "need_context",
+        "summary": "ok",
+        "assumptions": [
+          "x"
+        ],
+        "edits": [],
+        "reads": [
+          {
+            "path": "f",
+            "start_line": 1,
+            "end_line": 4
+          }
+        ],
+        "raw_text": "{\"state\": \"need_context\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [{\"path\": \"f\", \"start_line\": 1, \"end_line\": 4}]}",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"failed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}"
+      },
+      "expect": {
+        "ok": true,
+        "exit_code": 0,
+        "session_id": "new",
+        "worker_state": "failed",
+        "summary": "ok",
+        "assumptions": [
+          "x"
+        ],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"failed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}",
+        "phase": "turn",
+        "reason": "",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": []}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"a.txt\", \"new\": \"x\"}], \"reads\": []}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"a.txt\", \"new\": \"x\"}], \"reads\": []}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [], \"more\": 1}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [], \"more\": 1}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [false], \"edits\": [], \"reads\": []}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"blocked\", \"summary\": \"ok\", \"assumptions\": [false], \"edits\": [], \"reads\": []}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"need_context\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [{\"path\": \"f\", \"start_line\": 0, \"end_line\": 4}]}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"need_context\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [], \"reads\": [{\"path\": \"f\", \"start_line\": 0, \"end_line\": 4}]}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    },
+    {
+      "response": {
+        "status": 0,
+        "start_unknown": false,
+        "session_id": "new",
+        "turn_id": "t",
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "final": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"../a\", \"new\": \"text\", \"old\": null, \"from_path\": null, \"start_line\": null, \"end_line\": null}], \"reads\": []}"
+      },
+      "expect": {
+        "ok": false,
+        "exit_code": 70,
+        "session_id": "new",
+        "worker_state": null,
+        "summary": "",
+        "assumptions": [],
+        "edits": [],
+        "reads": [],
+        "raw_text": "{\"state\": \"completed\", \"summary\": \"ok\", \"assumptions\": [\"x\"], \"edits\": [{\"op\": \"create\", \"path\": \"../a\", \"new\": \"text\", \"old\": null, \"from_path\": null, \"start_line\": null, \"end_line\": null}], \"reads\": []}",
+        "phase": "receipt",
+        "reason": "receipt_invalid",
+        "detail": "",
+        "can_retry_salvage": false,
+        "metrics": {
+          "partial_output_bytes": 4,
+          "idle_for_sec": 7,
+          "input_tokens": 3
+        },
+        "preflight_event_id": null,
+        "started_attempt_ids": [],
+        "start_unknown": false,
+        "pool_instance_id": null,
+        "turn_id": "t",
+        "pool_exited": false,
+        "stop_unconfirmed": false
+      }
+    }
+  ]
+}
