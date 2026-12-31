@@ -1,0 +1,19 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "check_protection",
+  "precondition": "one adds x.txt in HEAD",
+  "cases": [
+    {
+      "protect": [
+        "docs/**"
+      ]
+    },
+    {
+      "protect": [
+        "x.txt"
+      ],
+      "code": "GIT_FENCE_DENY",
+      "message": "Protected path: x.txt. Redispatch slice one with current protection."
+    }
+  ]
+}

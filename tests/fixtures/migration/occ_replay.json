@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_stage.py", "boxes/worktree_occ/_landing.py"
+  ],
+  "fixture": "tests/fixtures/occ_replay.json",
+  "contract": "TestLiveProtectionContract",
+  "integration": "tests/integration/occ_replay_test.go"
+}
