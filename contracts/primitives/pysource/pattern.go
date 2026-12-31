@@ -2,21 +2,31 @@ package pysource
 
 import "maps"
 
-// Python validates bindings and unreachable alternatives during compilation.
-// A guard can reject even a pattern that matches every value.
-func (s scope) bindPattern(tokens []token) (bool, *SyntaxError) {
-	line := tokens[0].line
-	guard := atDepth(tokens, 0, "if")
-	if guard >= 0 {
+// The last case may be irrefutable. Its body, including nested matches,
+// ends at the next statement with equal or smaller indentation.
+func hasFollowingCase(lines []statement, indent int) bool {
+	for _, next := range lines {
+		if next.indent <= indent {
+			return next.indent == indent && next.tokens[0].text == "case"
+		}
+	}
+	return false
+}
+
+func (s scope) bindPattern(tokens []token, followed bool) *SyntaxError {
+	if guard := atDepth(tokens, 0, "if"); guard >= 0 {
+		if guard == 0 {
+			return invalid(tokens[0].line, "invalid syntax")
+		}
 		tokens = tokens[:guard]
+		followed = false
 	}
 	names := captures{}
-	total, err := names.pattern(tokens, 0, line)
-	if err != nil {
-		return false, err
+	if err := names.pattern(tokens, 0, followed); err != nil {
+		return err
 	}
 	maps.Copy(s.bound, names)
-	return total && guard < 0, nil
+	return nil
 }
 
 type captures map[string]bool
@@ -29,45 +39,72 @@ func (c captures) put(t token) *SyntaxError {
 	return nil
 }
 
-func (c captures) pattern(tokens []token, depth, line int) (bool, *SyntaxError) {
-	if len(tokens) == 0 {
-		return false, invalid(line, "empty pattern")
-	}
+func (c captures) pattern(tokens []token, depth int, followed bool) *SyntaxError {
 	first := tokens[0]
 	if atDepth(tokens, depth, ",") >= 0 {
-		return false, c.sequence(tokens, depth)
+		return c.sequence(tokens, depth, first.line)
 	}
 	if i := atDepth(tokens, depth, "as"); i >= 0 {
-		if i == 0 || i+2 != len(tokens) || !identifier(tokens[i+1].text) || tokens[i+1].text == "_" {
-			return false, invalid(first.line, "invalid pattern alias")
+		if i == 0 || i+1 == len(tokens) {
+			return invalid(tokens[i].line, "invalid syntax")
 		}
-		if err := c.put(tokens[i+1]); err != nil {
-			return false, err
+		alias := tokens[i+1]
+		if alias.text == "_" {
+			return invalid(alias.line, "cannot use '_' as a target")
 		}
-		return c.pattern(tokens[:i], depth, first.line)
+		if i+2 != len(tokens) || !identifier(alias.text) {
+			return invalidPatternAlias(tokens[i+1:])
+		}
+		if err := c.pattern(tokens[:i], depth, followed); err != nil {
+			return err
+		}
+		alias.line = first.line
+		return c.put(alias)
 	}
 	if atDepth(tokens, depth, "|") >= 0 {
-		return c.alternatives(tokens, depth)
+		return c.alternatives(tokens, depth, followed)
 	}
 	if first.text == "(" && len(tokens) > 2 && atDepth(tokens, depth+1, ",") < 0 {
-		return c.pattern(tokens[1:len(tokens)-1], depth+1, first.line)
+		return c.pattern(tokens[1:len(tokens)-1], depth+1, followed)
 	}
 	if first.text == "[" || first.text == "{" || first.text == "(" {
-		return false, c.sequence(tokens[1:len(tokens)-1], depth+1)
+		return c.sequence(tokens[1:len(tokens)-1], depth+1, first.line)
 	}
 	if i := atDepth(tokens, depth, "("); i > 0 && i+1 < len(tokens) {
-		return false, c.sequence(tokens[i+1:len(tokens)-1], depth+1)
+		return c.sequence(tokens[i+1:len(tokens)-1], depth+1, first.line)
 	}
 	if len(tokens) == 1 && identifier(first.text) {
-		if first.text == "_" {
-			return true, nil
+		if followed {
+			reason := "wildcard"
+			if first.text != "_" {
+				reason = "name capture '" + first.name + "'"
+			}
+			return invalid(first.line, reason+" makes remaining patterns unreachable")
 		}
-		return true, c.put(first)
+		if first.text != "_" {
+			return c.put(first)
+		}
 	}
-	return false, nil
+	return nil
 }
 
-func (c captures) sequence(tokens []token, depth int) *SyntaxError {
+func invalidPatternAlias(alias []token) *SyntaxError {
+	first := alias[0]
+	if identifier(first.text) {
+		if alias[1].text != "." && alias[1].text != "(" {
+			return invalid(alias[1].line, "invalid syntax")
+		}
+	} else if !number(first.text) {
+		switch first.text {
+		case "True", "False", "None", "...", "'", "(", "[", "{", "-", "+":
+		default:
+			return invalid(first.line, "invalid syntax")
+		}
+	}
+	return invalid(first.line, "cannot use "+targetKind(alias, true)+" as pattern target")
+}
+
+func (c captures) sequence(tokens []token, depth, start int) *SyntaxError {
 	hasStar := false
 	for len(tokens) > 0 {
 		n := atDepth(tokens, depth, ",")
@@ -75,7 +112,7 @@ func (c captures) sequence(tokens []token, depth int) *SyntaxError {
 			n = len(tokens)
 		}
 		if n == 0 {
-			return invalid(tokens[0].line, "missing sequence pattern")
+			return invalid(tokens[0].line, "invalid syntax")
 		}
 		part := tokens[:n]
 		tokens = tokens[min(n+1, len(tokens)):]
@@ -85,40 +122,41 @@ func (c captures) sequence(tokens []token, depth int) *SyntaxError {
 		part = part[value+1:]
 		if len(part) > 0 && (part[0].text == "*" || part[0].text == "**") {
 			if hasStar {
-				return invalid(part[0].line, "multiple starred names in pattern")
+				return invalid(start, "multiple starred names in sequence pattern")
 			}
 			hasStar = true
 			part = part[1:]
 		}
-		if _, err := c.pattern(part, depth, line); err != nil {
+		if len(part) == 0 {
+			return invalid(line, "invalid syntax")
+		}
+		if err := c.pattern(part, depth, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c captures) alternatives(tokens []token, depth int) (bool, *SyntaxError) {
+func (c captures) alternatives(tokens []token, depth int, followed bool) *SyntaxError {
 	var expected captures
 	line := tokens[0].line
 	for {
 		n := atDepth(tokens, depth, "|")
 		if n < 0 {
 			n = len(tokens)
+		} else if n == 0 || n+1 == len(tokens) {
+			return invalid(tokens[n].line, "invalid syntax")
 		}
 		names := maps.Clone(c)
-		all, err := names.pattern(tokens[:n], depth, line)
-		if err != nil {
-			return false, err
+		if err := names.pattern(tokens[:n], depth, followed || n < len(tokens)); err != nil {
+			return err
 		}
 		if expected != nil && !maps.Equal(expected, names) {
-			return false, invalid(tokens[0].line, "alternative patterns bind different names")
+			return invalid(line, "alternative patterns bind different names")
 		}
 		if n == len(tokens) {
 			maps.Copy(c, names)
-			return all, nil
-		}
-		if all {
-			return false, invalid(tokens[0].line, "irrefutable pattern before last alternative")
+			return nil
 		}
 		expected = names
 		tokens = tokens[n+1:]

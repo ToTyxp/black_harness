@@ -109,7 +109,6 @@ func atDepth(tokens []token, depth int, text string) int {
 func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 	previous := ""
 	decoratorCC := 0
-	irrefutable := 0
 	groupHandler := false
 	bareHandler := 0
 	level := depth
@@ -130,16 +129,9 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			return invalid(line, "invalid syntax")
 		}
 		if p.compile {
-			if irrefutable != 0 {
-				return invalid(irrefutable, "pattern makes remaining cases unreachable")
-			}
 			if kind == "case" {
-				all, err := s.bindPattern(tokens[1:colon])
-				if err != nil {
+				if err := s.bindPattern(tokens[1:colon], hasFollowingCase(p.lines, indent)); err != nil {
 					return err
-				}
-				if all {
-					irrefutable = line
 				}
 			}
 			if err := checkCallKeywords(tokens); err != nil {

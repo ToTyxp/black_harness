@@ -117,14 +117,13 @@ func assignmentHint(part []token) string {
 	if len(part) == 1 && identifier(part[0].text) {
 		return assignmentSuggestion
 	}
-	if kind := comparisonOperand(part); kind != "" {
+	if kind := targetKind(part, false); kind != "" {
 		return "cannot assign to " + kind + " here. Maybe you meant '==' instead of '='?"
 	}
 	return ""
 }
 
-func comparisonOperand(part []token) string {
-	grouped := false
+func targetKind(part []token, grouped bool) string {
 	for part[0].text == "(" && groupEnd(part) == len(part) {
 		if len(part) == 2 || atDepth(part, part[0].depth+1, ",") >= 0 {
 			if grouped {
