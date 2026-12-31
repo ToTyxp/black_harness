@@ -146,11 +146,14 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		}
 		if kind == "except" {
 			group := colon > 1 && tokens[1].text == "*"
-			if group && colon == 2 || previous == "except" && group != groupHandler {
-				return invalid(line, "incompatible exception handler")
+			if group && colon == 2 {
+				return invalid(line, "expected one or more exception types")
+			}
+			if previous == "except" && group != groupHandler {
+				return invalid(line, "cannot have both 'except' and 'except*' on the same 'try'")
 			}
 			if p.compile && previous == "except" && bareHandler != 0 {
-				return invalid(bareHandler, "default except must be last")
+				return invalid(bareHandler, "default 'except:' must be last")
 			}
 			groupHandler, bareHandler = group, 0
 			if colon == 1 {
@@ -342,8 +345,8 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 			return s, invalid(line, "expected ':'")
 		}
 	case "except":
-		if !validHandler(args) {
-			return s, invalid(line, "invalid exception binding")
+		if err := checkHandler(args); err != nil {
+			return s, err
 		}
 		if len(args) > 0 && args[0].text == "*" {
 			// Control can leave a loop started inside this handler, but
@@ -385,12 +388,27 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 
 // Python 3.14 permits an unparenthesized exception list only without an
 // alias. An alias binds one name to the exception, never an attribute.
-func validHandler(args []token) bool {
+func checkHandler(args []token) *SyntaxError {
+	kind := "except"
 	if len(args) > 0 && args[0].text == "*" {
+		kind = "except*"
 		args = args[1:]
 	}
 	as := atDepth(args, 0, "as")
-	return as < 0 || as > 0 && as == len(args)-2 && identifier(args[as+1].text) && atDepth(args, 0, ",") < 0
+	if as < 0 {
+		return nil
+	}
+	alias := args[as+1:]
+	if as == 0 || len(alias) == 0 || atDepth(alias, 0, ",") >= 0 {
+		return invalid(args[as].line, "invalid syntax")
+	}
+	if atDepth(args[:as], 0, ",") >= 0 {
+		return invalid(args[0].line, "multiple exception types must be parenthesized when using 'as'")
+	}
+	if len(alias) == 1 && identifier(alias[0].text) {
+		return nil
+	}
+	return invalid(alias[0].line, "cannot use "+kind+" statement with "+targetKind(alias, true))
 }
 
 // Comprehension filters and loops are not ast.If or ast.For nodes. Each

@@ -187,3 +187,32 @@ func TestPythonOperandDiagnostics(t *testing.T) {
 		{"def report(): return emit(item=ok)", 0, ""},
 	})
 }
+
+func TestPythonHandlerDiagnostics(t *testing.T) {
+	checkSyntaxExamples(t, []syntaxExample{
+		{"try: pass\nexcept*: pass", 2, "expected one or more exception types"},
+		{"try: pass\nexcept E: pass\nexcept* Other: pass", 3, "cannot have both 'except' and 'except*' on the same 'try'"},
+		{"try: pass\nexcept: pass\nexcept E: pass", 2, "default 'except:' must be last"},
+		{"try: pass\nexcept A, B as e: pass", 2, "multiple exception types must be parenthesized when using 'as'"},
+		{"try: pass\nexcept as e: pass", 2, "invalid syntax"},
+		{"try: pass\nexcept E as: pass", 2, "invalid syntax"},
+		{"try: pass\nexcept (E,F) as obj.name: pass", 2, "cannot use except statement with attribute"},
+		{"try: pass\nexcept E as item[0]: pass", 2, "cannot use except statement with subscript"},
+		{"try: pass\nexcept* E as obj.name: pass", 2, "cannot use except* statement with attribute"},
+		{"try: pass\nexcept A, B: pass", 0, ""},
+		{"try: pass\nexcept (A, B) as e: pass", 0, ""},
+		{"try: pass\nexcept* ValueError:\n    for x in items: break", 0, ""},
+		{"try: pass\nexcept E as 3: pass", 2, "cannot use except statement with literal"},
+		{"try: pass\nexcept E as None: pass", 2, "cannot use except statement with None"},
+		{"try: pass\nexcept E as 'str': pass", 2, "cannot use except statement with literal"},
+		{"try: pass\nexcept E as target(): pass", 2, "cannot use except statement with function call"},
+		{"try: pass\nexcept E as a, b: pass", 2, "invalid syntax"},
+		{"try: pass\nexcept E as a + b: pass", 2, "cannot use except statement with expression"},
+		{"try: pass\nexcept E as (a,b): pass", 2, "cannot use except statement with tuple"},
+		{"try: pass\nexcept E as [x]: pass", 2, "cannot use except statement with list"},
+		{"try: pass\nexcept E as (x): pass", 2, "cannot use except statement with name"},
+		{"try: pass\nexcept* X,Y as exc: pass", 2, "multiple exception types must be parenthesized when using 'as'"},
+		{"try: pass\nexcept* as exc: pass", 2, "invalid syntax"},
+		{"try: pass\nexcept Exception, TypeError as e: pass", 2, "multiple exception types must be parenthesized when using 'as'"},
+	})
+}
