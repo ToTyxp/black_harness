@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -38,10 +39,16 @@ func rebaseEnd(item, pending map[string]any) (int, error) {
 	return end, nil
 }
 
-func rejectedWorker(row, turn, metrics map[string]any, used int) bool {
+func matchesRejectedAttempt(used, number any) bool {
+	balance, validBalance := jsonstrict.IntegerValue(used)
+	attempt, validAttempt := jsonstrict.IntegerValue(number)
+	return validBalance && validAttempt && attempt.Compare(balance.AddInt(1)) == 0
+}
+
+func rejectedWorker(row, turn, metrics map[string]any, used any) bool {
 	states := roundObject(row["attempt_states"])
 	return row["dispatch_kind"] == "worker" && !hasRoundField(row, "pinned_oid") && !hasRoundField(row, "candidate_round_id") &&
-		row["fence_ok"] == nil && row["attempt_state"] == "rejected" && states != nil && len(states) == 0 && row["attempt_no"] == used+1 &&
+		row["fence_ok"] == nil && row["attempt_state"] == "rejected" && states != nil && len(states) == 0 && matchesRejectedAttempt(used, row["attempt_no"]) &&
 		turn["ok"] == false && turn["worker_state"] == nil && turn["reason"] == row["reason"] && metrics["turn_started"] != true &&
 		emptyRoundList(metrics["authorized_attempt_ids"]) && emptyRoundList(metrics["started_attempt_ids"]) && emptyRoundList(metrics["unknown_attempt_ids"])
 }
@@ -59,7 +66,7 @@ func rejectedReverify(row, turn map[string]any, base, head, sourceID string) boo
 		!hasRoundField(row, "budget") && roundText(row["lease_id"]) != "" && turn["ok"] == true && turn["worker_state"] == "completed" && len(roundObject(turn["metrics"])) == 0
 }
 
-func rejectedRound(row map[string]any, base, head, sourceID string, used int) bool {
+func rejectedRound(row map[string]any, base, head, sourceID string, used any) bool {
 	turn := roundObject(row["turn"])
 	metrics := roundObject(turn["metrics"])
 	if row["state"] != "finished" || roundText(row["ended_at"]) == "" || hasRoundField(row, "owner_pid") || row["ok"] != false ||
@@ -166,7 +173,7 @@ func matchesHistory(run, item, pending map[string]any, end int, sourceID string)
 			count += gap
 			lastReset = previous["round_id"]
 		}
-		if !rejectedRound(row, base, head, sourceID, roundInt(item["attempts_used"])) {
+		if !rejectedRound(row, base, head, sourceID, item["attempts_used"]) {
 			return false, nil
 		}
 		seen[key] = true

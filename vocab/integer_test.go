@@ -86,3 +86,52 @@ func TestIntegerTokenErrorsAreAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerCumulativeCharging(t *testing.T) {
+	for _, tc := range []struct {
+		initial string
+		delta   int
+		want    string
+	}{
+		{"9223372036854775807", 1, "9223372036854775808"},
+		{"9223372036854775808", 1, "9223372036854775809"},
+		{"-9223372036854775808", -1, "-9223372036854775809"},
+		{"-1", 0, "-1"}, {"-1", 1, "0"}, {"-1", -1, "-2"},
+		{"9", math.MinInt, strconv.Itoa(math.MinInt + 9)},
+	} {
+		start := protocolInteger(t, tc.initial)
+		charged := start.AddInt(tc.delta)
+		if charged.String() != tc.want || charged.Sub(vocab.IntegerOf(tc.delta)) != start || start.String() != tc.initial {
+			t.Errorf("charge %s + %d: %s", start, tc.delta, charged)
+		}
+	}
+	x := protocolInteger(t, "9223372036854775809")
+	used := protocolInteger(t, "9223372036854775807")
+	if got := x.Sub(used); got != vocab.IntegerOf(2) || got.Min(vocab.IntegerOf(1)) != vocab.IntegerOf(1) {
+		t.Errorf("remaining=%s", got)
+	}
+	if used.Sub(x) != vocab.IntegerOf(-2) || x.Sub(x) != (vocab.Integer{}) {
+		t.Fatal("signed subtraction lost")
+	}
+}
+
+func TestIntegerEncodingBoundary(t *testing.T) {
+	digits := strings.Repeat("9", vocab.MaxIntegerDigits)
+	positive := protocolInteger(t, digits)
+	negative := protocolInteger(t, "-"+digits)
+	for _, x := range []vocab.Integer{positive.AddInt(1), negative.AddInt(-1), positive.Sub(negative), negative.Sub(positive)} {
+		if x.Compare(positive) <= 0 && x.Compare(negative) >= 0 {
+			t.Fatal("arithmetic was clamped")
+		}
+		if n, ok := x.Int(); ok || n != 0 {
+			t.Fatal("overflow reported as machine value")
+		}
+		if data, err := x.MarshalJSON(); err == nil || data != nil || !strings.Contains(err.Error(), "digits) for integer string conversion; use sys.set_int_max_str_digits()") {
+			t.Errorf("unexpected output len %d error %v", len(data), err)
+		}
+	}
+	after := positive.AddInt(1).AddInt(-1)
+	if raw, err := after.MarshalJSON(); err != nil || string(raw) != digits || after != positive {
+		t.Fatal("intermediate overflow corrupted final value")
+	}
+}

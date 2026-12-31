@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"bbx-go/vocab"
 )
 
 // Object preserves insertion order. Ordinary Go maps are emitted in key order.
@@ -115,22 +117,32 @@ func (w *encoder) value(value any, depth int) error {
 		return invalid("Object of type bytes is not JSON serializable")
 	case Object:
 		return w.object(slices.Clone(v), depth, w.opts.SortKeys)
+	case vocab.Integer:
+		token, err := v.MarshalJSON()
+		if err != nil {
+			return invalid(err.Error())
+		}
+		w.Write(token)
+		return nil
 	case json.Number:
 		if !json.Valid([]byte(v)) || strings.TrimSpace(string(v)) != string(v) || !strings.ContainsRune("-0123456789", rune(v[0])) {
 			return invalid("Invalid JSON number: " + string(v))
 		}
-		n, err := number(string(v))
-		if err != nil {
-			return err
+		raw := string(v)
+		if floatingToken(raw) {
+			f, err := finiteFloat(raw)
+			if err != nil {
+				return err
+			}
+			return w.floating(f)
 		}
-		switch number := n.(type) {
-		case float64:
-			return w.floating(number)
-		case int:
-			w.WriteString(strconv.Itoa(number))
-		default:
-			w.WriteString(string(v))
+		if err := vocab.CheckIntegerEncoding(raw); err != nil {
+			return invalid(err.Error())
 		}
+		if raw == "-0" {
+			raw = "0"
+		}
+		w.WriteString(raw)
 		return nil
 	}
 	v := reflect.ValueOf(value)

@@ -4,6 +4,8 @@ import (
 	"maps"
 	"path/filepath"
 	"testing"
+
+	"bbx-go/contracts/primitives/jsonstrict"
 )
 
 func replayHistory(t *testing.T, base, target string) (map[string]any, map[string]any, map[string]any, map[string]any) {
@@ -197,5 +199,34 @@ func TestRebaseRecoveryOwnership(t *testing.T) {
 	lease["write_scope"] = true
 	if _, err := recoveryMatches(run, item, pending); err == nil {
 		t.Fatal("malformed scope")
+	}
+}
+
+// Rejected worker rounds must be the exact successor of the stored balance,
+// including when the two values decode to different Go integer types.
+func TestRebaseRejectedAttemptBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		used, next string
+		want       bool
+	}{
+		{"9223372036854775806", "9223372036854775807", true},
+		{"9223372036854775807", "9223372036854775808", true},
+		{"9223372036854775808", "9223372036854775809", true},
+		{"9223372036854775807", "-9223372036854775808", false},
+		{"9223372036854775808", "1", false},
+		{"9223372036854775808", "9223372036854775808", false},
+	} {
+		run, item, pending, first := replayHistory(t, "base", "target")
+		next := rejectedReplay("base", roundObject(item["spec"]))
+		item["rounds"] = []any{first, next}
+		wire, err := jsonstrict.Decode([]byte("[" + tc.used + "," + tc.next + "]"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		balances := wire.([]any)
+		item["attempts_used"], next["attempt_no"] = balances[0], balances[1]
+		if got, err := matchesHistory(run, item, pending, 1, "original"); err != nil || got != tc.want {
+			t.Errorf("used=%s next=%s: got %v %v, want %v", tc.used, tc.next, got, err, tc.want)
+		}
 	}
 }

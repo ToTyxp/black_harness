@@ -3,14 +3,17 @@ package worktree_occ
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -263,5 +266,148 @@ func TestOCCReservationRoundTrip(t *testing.T) {
 		if err != nil || key != "worker" || saves != 1 || len(quota.order) != 1 {
 			t.Fatal(key, err, saves)
 		}
+	}
+}
+
+// Frozen through the original state, envelope, prepare and update_usage
+// entry points. A persisted opening balance can exceed the machine word even
+// though a single round's authorization map has a native length.
+func TestStoredAttemptBalances(t *testing.T) {
+	const firstWide = "9223372036854775808"
+	huge := "1" + strings.Repeat("0", 309)
+	hugeMinusOne := strings.Repeat("9", 309)
+	for _, tc := range []struct {
+		limit     string
+		initial   any
+		remaining string
+		next      any
+	}{
+		{firstWide, int(9223372036854775807), "1", json.Number(firstWide)},
+		{huge, json.Number(firstWide), strings.Repeat("9", 290) + "0776627963145224192", json.Number("9223372036854775809")},
+		{huge, json.Number(hugeMinusOne), "1", json.Number(huge)},
+		{firstWide, -1, firstWide, 0},
+	} {
+		for _, charged := range []bool{false, true} {
+			s := NewState(t.TempDir(), "workspace")
+			limit, err := vocab.ParseInteger(tc.limit)
+			leaseOK(t, err)
+			contract := worktree.BranchContract{MaxAttempts: &limit}
+			run := map[string]any{"run_id": "R", "target_ref": "refs/heads/feat/topic", "instance_id": "I",
+				"branch_contract": map[string]any{"max_attempts": json.Number(tc.limit)},
+				"slices":          map[string]any{"s": map[string]any{"slice_id": "s", "generation": 1, "attempts_used": tc.initial, "rounds": []any{}}}}
+			leaseOK(t, s.SaveRun(run))
+			loaded, err := s.Run("R", true)
+			leaseOK(t, err)
+			item := leaseObject(leaseObject(loaded["slices"])["s"])
+			got, err := Envelope(loaded, item, nil, nil, limit, contract, false)
+			leaseOK(t, err)
+			if got.MaxAttempts.String() != tc.remaining {
+				t.Fatalf("opening %v: got %s left, want %s", tc.initial, got.MaxAttempts.String(), tc.remaining)
+			}
+			attempt := map[string]any{"dispatch_kind": "worker", "turn": map[string]any{}}
+			leaseOK(t, PrepareBudget(item, attempt, got))
+			if attempt["attempt_no"] != tc.next {
+				t.Fatalf("opening %v: next = %v, want %v", tc.initial, attempt["attempt_no"], tc.next)
+			}
+			state, expected, accounting := "unused", tc.initial, "rejected"
+			if charged {
+				state, expected, accounting = "started", tc.next, "consumed"
+			}
+			leaseObject(attempt["attempt_states"])[got.AttemptID] = state
+			UpdateUsage(item, attempt)
+			item["rounds"] = []any{attempt}
+			leaseOK(t, s.SaveRun(loaded))
+			after, err := s.Run("R", true)
+			leaseOK(t, err)
+			stored := leaseObject(leaseObject(after["slices"])["s"])
+			round := Latest(stored)
+			UpdateUsage(stored, round)
+			if stored["attempts_used"] != expected || round["attempt_no"] != tc.next || round["attempt_state"] != accounting {
+				t.Errorf("opening %v, %s: stored %v, attempt %v, state %v", tc.initial, state, stored["attempts_used"], round["attempt_no"], round["attempt_state"])
+			}
+			if charged && tc.remaining == "1" {
+				_, err = Envelope(after, stored, nil, nil, limit, contract, false)
+				leaseCode(t, err, "BUDGET_ATTEMPTS_EXHAUSTED")
+			}
+		}
+	}
+}
+
+func TestMalformedAttemptDoesNotRefund(t *testing.T) {
+	item := map[string]any{"attempts_used": 7}
+	attempt := map[string]any{"dispatch_kind": "worker", "attempt_no": "not an integer", "attempt_states": map[string]any{}}
+	defer func() {
+		if recover() == nil || item["attempts_used"] != 7 {
+			t.Fatal("invalid count replaced the opening balance")
+		}
+	}()
+	UpdateUsage(item, attempt)
+}
+
+// The reference can roll an in-memory attempt back across the decimal limit.
+// Only the persistence boundary rejects a record containing the wider number.
+func TestTransientAttemptBalance(t *testing.T) {
+	opening := json.Number(strings.Repeat("9", vocab.MaxIntegerDigits))
+	next := "1" + strings.Repeat("0", vocab.MaxIntegerDigits)
+	for _, state := range []string{"unused", "started"} {
+		item := map[string]any{"generation": 1, "attempts_used": opening}
+		attempt := map[string]any{"dispatch_kind": "worker", "turn": map[string]any{}}
+		budget := runner.BudgetEnvelope{AttemptID: "once", MaxAttempts: vocab.IntegerOf(1), MaxParallel: 1}
+		leaseOK(t, PrepareBudget(item, attempt, budget))
+		if fmt.Sprint(attempt["attempt_no"]) != next {
+			t.Fatal("lost carry before settlement")
+		}
+		leaseObject(attempt["attempt_states"])["once"] = state
+		UpdateUsage(item, attempt)
+		if state == "unused" {
+			if item["attempts_used"] != opening || attempt["attempt_state"] != "rejected" {
+				t.Fatal("incorrect unstarted refund")
+			}
+			if _, err := jsonstrict.Marshal(item); err != nil {
+				t.Fatal("restored balance no longer encodes", err)
+			}
+		} else {
+			if fmt.Sprint(item["attempts_used"]) != next || attempt["attempt_state"] != "consumed" {
+				t.Fatal("lost charge")
+			}
+			if _, err := jsonstrict.Marshal(item); err == nil {
+				t.Fatal("oversized balance persisted")
+			}
+		}
+		if _, err := jsonstrict.Marshal(attempt); err == nil || !strings.Contains(err.Error(), "Exceeds the limit") {
+			t.Fatalf("invalid attempt persistence: %v", err)
+		}
+	}
+}
+
+func TestWideAttemptRejectedBeforeDispatch(t *testing.T) {
+	e, repo, s, options := submitExample(t)
+	id := "run"
+	delete(options.Slices[0], "read_pins") // Submit-only input, not a batch spec field.
+	_, err := e.BatchInit(repo, worktree.BatchInitOptions{Branch: options.Branch, RunID: &id, Slices: options.Slices, Goal: "hold"})
+	leaseOK(t, err)
+	run, err := s.Run(id, true)
+	leaseOK(t, err)
+	item := leaseObject(leaseObject(run["slices"])["one"])
+	item["attempts_used"] = json.Number(strings.Repeat("9", vocab.MaxIntegerDigits))
+	leaseOK(t, s.SaveRun(run))
+	before, err := s.Run(id, true)
+	leaseOK(t, err)
+	calls := 0
+	e.Rounds = NewSliceRounds(func(runner.TurnRequest) (runner.TurnResult, error) {
+		calls++
+		return runner.TurnResult{}, errors.New("unexpected dispatch")
+	}, nil, e.BindLease, e.ConfigDir, nil)
+	once := vocab.IntegerOf(1)
+	_, err = e.RunSlice(repo, id, "one", worktree.RunSliceOptions{MaxAttempts: &once})
+	if err == nil || !strings.Contains(err.Error(), "Exceeds the limit") {
+		t.Fatalf("expected decimal-width rejection, got %v", err)
+	}
+	after, err := s.Run(id, true)
+	leaseOK(t, err)
+	open, err := e.OpenLeases(repo, options.Branch)
+	leaseOK(t, err)
+	if calls != 0 || len(open) != 0 || !reflect.DeepEqual(before, after) {
+		t.Fatalf("failed save changed authority: dispatches=%d leases=%v", calls, open)
 	}
 }

@@ -82,18 +82,49 @@ func (x Integer) Min(y Integer) Integer {
 	return y
 }
 
-// SubInt returns the remaining budget. The owner checks 0 <= used <= x.
-func (x Integer) SubInt(used int) Integer {
+// Arithmetic may cross the decimal conversion boundary temporarily.
+// Every operation owns its scratch integers, never mutating the operands.
+func (x Integer) arithmeticValue() *big.Int {
 	var n big.Int
 	n.SetString(x.String(), 10)
-	n.Sub(&n, big.NewInt(int64(used)))
+	return &n
+}
+
+func arithmeticResult(n *big.Int) Integer {
 	if n.Sign() == 0 {
 		return Integer{}
 	}
 	return Integer{n.String()}
 }
 
-func (x Integer) MarshalJSON() ([]byte, error) { return []byte(x.String()), nil }
+func (x Integer) AddInt(delta int) Integer {
+	n := x.arithmeticValue()
+	return arithmeticResult(n.Add(n, big.NewInt(int64(delta))))
+}
+
+func (x Integer) Sub(y Integer) Integer {
+	n := x.arithmeticValue()
+	return arithmeticResult(n.Sub(n, y.arithmeticValue()))
+}
+
+func (x Integer) SubInt(used int) Integer { return x.Sub(IntegerOf(used)) }
+
+// CheckIntegerEncoding limits the width of an already valid integer token.
+// A computed intermediate value has no such limit until it is serialized.
+func CheckIntegerEncoding(token string) error {
+	if len(strings.TrimPrefix(token, "-")) > MaxIntegerDigits {
+		return fmt.Errorf("Exceeds the limit (%d digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit", MaxIntegerDigits)
+	}
+	return nil
+}
+
+func (x Integer) MarshalJSON() ([]byte, error) {
+	text := x.String()
+	if err := CheckIntegerEncoding(text); err != nil {
+		return nil, err
+	}
+	return []byte(text), nil
+}
 
 func (x *Integer) UnmarshalJSON(data []byte) error {
 	n, err := ParseInteger(string(data))

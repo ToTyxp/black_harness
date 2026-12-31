@@ -6,6 +6,7 @@ import (
 
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
+	"bbx-go/contracts/primitives/jsonstrict"
 	"bbx-go/vocab"
 )
 
@@ -19,13 +20,23 @@ func Preflight(events *worktree.WorkerEvents, repo, key string) error {
 	return nil
 }
 
+// Persisted balances are integer fields. Preserve the required-field
+// invariant of the original int assertions; never silently refund bad data.
+func attemptCounter(value any) vocab.Integer {
+	count, ok := jsonstrict.IntegerValue(value)
+	if !ok {
+		panic("OCC attempt count must be an integer")
+	}
+	return count
+}
+
 func PrepareBudget(item, attempt map[string]any, budget runner.BudgetEnvelope) error {
 	wire, err := RecordMap(budget)
 	if err != nil {
 		return err
 	}
 	attempt["generation"] = item["generation"]
-	attempt["attempt_no"] = item["attempts_used"].(int) + 1
+	attempt["attempt_no"] = jsonstrict.WireInteger(attemptCounter(item["attempts_used"]).AddInt(1))
 	attempt["budget"] = wire
 	attempt["attempt_state"] = "pending"
 	attempt["attempt_states"] = map[string]any{}
@@ -89,7 +100,7 @@ func UpdateUsage(item, attempt map[string]any) {
 		return
 	}
 	used := Charged(attempt)
-	item["attempts_used"] = attempt["attempt_no"].(int) - 1 + used
+	item["attempts_used"] = jsonstrict.WireInteger(attemptCounter(attempt["attempt_no"]).AddInt(used - 1))
 	attempt["attempt_state"] = "rejected"
 	if _, reported := attempt["turn"]; reported {
 		for key, value := range AllAttemptStates(attempt) {

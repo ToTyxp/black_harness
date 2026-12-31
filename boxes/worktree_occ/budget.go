@@ -96,7 +96,7 @@ func CheckDispatch(run, item map[string]any, contract worktree.BranchContract, d
 	if deadlineReached(contract.DeadlineTS) {
 		return nil, "", vocab.NewError("budget", "BUDGET_DEADLINE_EXCEEDED", "")
 	}
-	if !deterministic && contract.MaxAttempts != nil && contract.MaxAttempts.Compare(vocab.IntegerOf(item["attempts_used"].(int))) <= 0 {
+	if !deterministic && contract.MaxAttempts != nil && contract.MaxAttempts.Compare(attemptCounter(item["attempts_used"])) <= 0 {
 		return nil, "", vocab.NewError("budget", "BUDGET_ATTEMPTS_EXHAUSTED", "")
 	}
 	return limits, cap, nil
@@ -111,7 +111,7 @@ func Envelope(run, item map[string]any, model, effort *string, requested vocab.I
 		model = contract.FrozenModel
 	}
 	if contract.MaxAttempts != nil && !deterministic {
-		requested = requested.Min(contract.MaxAttempts.SubInt(item["attempts_used"].(int)))
+		requested = requested.Min(contract.MaxAttempts.Sub(attemptCounter(item["attempts_used"])))
 	}
 	parallel := worktree.F3MaxParallelSlots
 	if contract.MaxParallel != nil {

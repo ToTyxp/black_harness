@@ -84,3 +84,77 @@ func TestIntegerWireRejections(t *testing.T) {
 		t.Error("quoted integer accepted")
 	}
 }
+
+func TestChargingFailsAtEncoding(t *testing.T) {
+	largest, err := vocab.ParseInteger(strings.Repeat("9", vocab.MaxIntegerDigits))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []vocab.Integer{largest.AddInt(1), vocab.IntegerOf(-1).Sub(largest)} {
+		transient := jsonstrict.WireInteger(n)
+		back, ok := jsonstrict.IntegerValue(transient)
+		if transient != n || !ok || back != n {
+			t.Fatal("computed integer was lost in the in-memory handoff")
+		}
+		token := json.Number(n.String())
+		if _, ok := jsonstrict.IntegerValue(token); ok {
+			t.Fatal("untrusted wire value bypassed the input limit")
+		}
+		_, typedErr := n.MarshalJSON()
+		for _, value := range []any{transient, token} {
+			_, wireErr := jsonstrict.Marshal(map[string]any{"attempt_no": value})
+			var strict *jsonstrict.StrictJSONError
+			if typedErr == nil || !errors.As(wireErr, &strict) || strict.Error() != typedErr.Error() {
+				t.Fatalf("typed error %v, map error %v", typedErr, wireErr)
+			}
+		}
+		if _, err := jsonstrict.Decode([]byte(token)); err == nil || !strings.Contains(err.Error(), "value has ") {
+			t.Fatalf("lost input diagnostic: %v", err)
+		}
+		if _, err := jsonstrict.Marshal(json.Number(string(token) + "x")); err == nil || !strings.HasPrefix(err.Error(), "Invalid JSON number: ") {
+			t.Fatalf("malformed token: %.90v", err)
+		}
+	}
+	if out, err := jsonstrict.Marshal(json.Number("0." + strings.Repeat("0", vocab.MaxIntegerDigits) + "1")); err != nil || string(out) != "0.0" {
+		t.Fatalf("fraction lost: %s %v", out, err)
+	}
+	type charge struct {
+		Attempt vocab.Integer `json:"attempt_no"`
+	}
+	if _, err := json.Marshal(charge{largest.AddInt(1)}); err == nil {
+		t.Fatal("standard typed marshal accepted 4301 digits")
+	}
+	next, _ := jsonstrict.IntegerValue(json.Number("9223372036854775807"))
+	charged := next.AddInt(1)
+	got := jsonstrict.WireInteger(charged)
+	if got != json.Number("9223372036854775808") || jsonstrict.WireInteger(charged.AddInt(-1)) != jsonstrict.WireInteger(next) {
+		t.Fatalf("incorrect wire type %T(%v)", got, got)
+	}
+}
+
+func TestTransientChargeCanBeReleasedBeforePublishing(t *testing.T) {
+	text := strings.Repeat("9", vocab.MaxIntegerDigits)
+	maximum, ok := jsonstrict.IntegerValue(json.Number(text))
+	if !ok {
+		t.Fatal("valid input rejected")
+	}
+	row := map[string]any{"attempt_no": jsonstrict.WireInteger(maximum.AddInt(1))}
+	if _, err := json.Marshal(row); err == nil {
+		t.Fatal("standard encoder leaked the transient count")
+	}
+	if _, err := jsonstrict.Marshal(row); err == nil {
+		t.Fatal("strict encoder leaked the transient count")
+	}
+	attempt, ok := jsonstrict.IntegerValue(row["attempt_no"])
+	if !ok {
+		t.Fatal("cannot restore computed counter")
+	}
+	used := attempt.AddInt(-1)
+	if used != maximum || jsonstrict.WireInteger(used) != json.Number(text) {
+		t.Fatal("lost exact counter on release")
+	}
+	got, err := jsonstrict.Marshal(used)
+	if err != nil || string(got) != text {
+		t.Fatalf("released count %.24q: %v", got, err)
+	}
+}

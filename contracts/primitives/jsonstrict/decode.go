@@ -198,13 +198,21 @@ func (p *parser) digits() bool {
 	return start < p.pos
 }
 
+func floatingToken(raw string) bool {
+	return strings.ContainsAny(raw, ".Ee")
+}
+
+func finiteFloat(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(normalizeDecimalExponent(raw), 64)
+	if err != nil {
+		return 0, invalid("Non-finite JSON number: " + raw)
+	}
+	return v, nil
+}
+
 func number(raw string) (any, error) {
-	if strings.ContainsAny(raw, ".Ee") {
-		v, err := strconv.ParseFloat(normalizeDecimalExponent(raw), 64)
-		if err != nil {
-			return nil, invalid("Non-finite JSON number: " + raw)
-		}
-		return v, nil
+	if floatingToken(raw) {
+		return finiteFloat(raw)
 	}
 	n, err := vocab.ParseInteger(raw)
 	if err != nil {
@@ -213,9 +221,12 @@ func number(raw string) (any, error) {
 	return WireInteger(n), nil
 }
 
-// IntegerValue accepts only the integer representations used by Decode.
+// IntegerValue validates wire tokens. Only an Integer constructed in memory
+// may temporarily exceed the external decimal conversion limit.
 func IntegerValue(v any) (vocab.Integer, bool) {
 	switch value := v.(type) {
+	case vocab.Integer:
+		return value, true
 	case int:
 		return vocab.IntegerOf(value), true
 	case json.Number:
@@ -227,11 +238,17 @@ func IntegerValue(v any) (vocab.Integer, bool) {
 }
 
 // WireInteger preserves Decode's map values without a float conversion.
+// Keep an unencodable intermediate typed so a later adjustment can consume
+// it and neither the standard nor the strict encoder can publish it.
 func WireInteger(x vocab.Integer) any {
 	if n, ok := x.Int(); ok {
 		return n
 	}
-	return json.Number(x.String())
+	token := x.String()
+	if vocab.CheckIntegerEncoding(token) != nil {
+		return x
+	}
+	return json.Number(token)
 }
 
 // ParseFloat can bound a very long exponent before applying the mantissa's
