@@ -1,0 +1,57 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "budget": false,
+      "code": "BAD_INPUT",
+      "event": {
+        "action": "cli_rejected",
+        "anomaly_type": "TOOL_EXEC_ERROR",
+        "component": "bbx_cli",
+        "conversation_id": "",
+        "correlation_id": null,
+        "duration_ms": 0,
+        "exit_code": 2,
+        "idempotency_key": null,
+        "is_anomaly": true,
+        "merge_telemetry": null,
+        "metrics": null,
+        "preflight_event_id": null,
+        "provider": null,
+        "raw_diag": "BAD_INPUT",
+        "repo": "",
+        "transcript_path": "",
+        "workspace": ""
+      },
+      "event_id": "frozen-event",
+      "exit_code": 2,
+      "repo": ""
+    },
+    {
+      "budget": true,
+      "code": "BUDGET_PARALLEL_EXCEEDED",
+      "event": {
+        "action": "budget_rejected",
+        "anomaly_type": "BUDGET_REJECTED",
+        "component": "bbx_cli",
+        "conversation_id": "",
+        "correlation_id": null,
+        "duration_ms": 0,
+        "exit_code": 75,
+        "idempotency_key": null,
+        "is_anomaly": true,
+        "merge_telemetry": null,
+        "metrics": null,
+        "preflight_event_id": null,
+        "provider": null,
+        "raw_diag": "BUDGET_PARALLEL_EXCEEDED",
+        "repo": "/repo",
+        "transcript_path": "",
+        "workspace": ""
+      },
+      "event_id": "frozen-event",
+      "exit_code": 75,
+      "repo": "/repo"
+    }
+  ]
+}

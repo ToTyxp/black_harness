@@ -1,0 +1,8 @@
+{
+  "package": "assembly/container",
+  "suite": "assembly-mcp-and-hooks",
+  "source": ["assembly/container.py"],
+  "fixture": "tests/fixtures/record.json",
+  "contract": "TestRejectionContract",
+  "integration": "tests/integration/record_test.go"
+}
