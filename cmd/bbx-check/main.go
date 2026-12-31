@@ -67,14 +67,22 @@ func run(root string, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	args = args[1:]
+	return w.command(args[1:])
+}
+
+func (w workspace) command(args []string) error {
+	if len(args) == 2 && args[0] == "unit" {
+		return w.units(args[1])
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "fast":
-			return w.fast(root)
+			return w.fast(w.root)
+		case "unit":
+			return w.units("")
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast")
+	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径]")
 }
 
 func (w workspace) fast(dir string) error {
