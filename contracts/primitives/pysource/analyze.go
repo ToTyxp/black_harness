@@ -645,21 +645,21 @@ func number(text string) bool {
 func expression(stmt []token) *SyntaxError {
 	last := stmt[len(stmt)-1]
 	if needsOperand(last.text) || last.text == ":" || last.text == "." {
-		return invalid(last.line, "expected expression")
+		return missingOperand(stmt, last.line)
 	}
 	for i := 1; i < len(stmt); i++ {
 		t, prev := stmt[i], stmt[i-1]
 		if statementInExpression(prev.text, t.text) {
 			if prev.text == "else" {
-				return invalid(t.line, "expected expression after 'else', but statement is given")
+				return invalid(t.line, missingElseValue)
 			}
 			return invalid(t.line, "invalid syntax")
 		}
 		if badPair(prev.text, t.text) || stmt[0].text != "from" && brokenAttribute(prev.text, t.text) {
-			return invalid(t.line, "expected expression")
+			return missingOperand(stmt[:i], t.line)
 		}
 		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
-			return invalid(t.line, "unexpected identifier")
+			return invalid(t.line, "invalid syntax")
 		}
 		if t.text == "=" && invalidTarget(i, prev.text, t.depth) {
 			return invalid(t.line, "invalid assignment")
@@ -700,7 +700,7 @@ func badPair(prev, next string) bool {
 	case ")", "]", "}":
 		return needsOperand(prev) || prev == "."
 	case ",", "if":
-		return prev == "=" || prev == "," || prev == "(" || prev == "[" || prev == "{"
+		return prev == "=" || prev == "," || prev == "(" || prev == "[" || prev == "{" || prev == "else" && next == ","
 	case "and", "or":
 		return needsOperand(prev)
 	case "*", "**":

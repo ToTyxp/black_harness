@@ -147,3 +147,43 @@ func TestPythonStatementScopeDiagnostics(t *testing.T) {
 		{"def f(): return (yield item)", 0, ""},
 	})
 }
+
+func TestPythonOperandDiagnostics(t *testing.T) {
+	checkSyntaxExamples(t, []syntaxExample{
+		{"x = 3\nout =", 2, "invalid syntax"},
+		{"x = 2 * * 3", 1, "invalid syntax"},
+		{"x = left right", 1, "invalid syntax"},
+		{"emit(,)", 1, "invalid syntax"},
+		{"emit(title=)", 1, "expected argument value expression"},
+		{"emit(nested(k=,), end=True)", 1, "expected argument value expression"},
+		{"emit(\n tag=\n )", 2, "expected argument value expression"},
+		{"data = [key=]", 1, "invalid syntax"},
+		{"pair = (key=)", 1, "invalid syntax"},
+		{"outer((key=))", 1, "invalid syntax"},
+		{"emit(1=)", 1, "expression cannot contain assignment, perhaps you meant \"==\"?"},
+		{"x if ready else", 1, "expected expression after 'else', but statement is given"},
+		{"f(x if ready else, value)", 1, "expected expression after 'else', but statement is given"},
+		{"x = [x if ready else]", 1, "expected expression after 'else', but statement is given"},
+		{"x = (x if ok else\n )", 2, "expected expression after 'else', but statement is given"},
+		{"x = (left +)", 1, "invalid syntax"},
+		{"def f(value): return emit(tag=value if value else None)", 0, ""},
+		{"left = x = 2", 0, ""},
+		{"def f(): return table['attr']", 0, ""},
+		{"emit((item)=)", 1, "expression cannot contain assignment, perhaps you meant \"==\"?"},
+		{"f(item.name=)", 1, "expression cannot contain assignment, perhaps you meant \"==\"?"},
+		{"f(a=1,b=)", 1, "expected argument value expression"},
+		{"x = (value\n  =)", 2, "invalid syntax"},
+		{"emit(\n obj.name=\n )", 2, "expression cannot contain assignment, perhaps you meant \"==\"?"},
+		{"out = [x if ready else, elt]", 1, "expected expression after 'else', but statement is given"},
+		{"f(x if ready else\n , rest)", 2, "expected expression after 'else', but statement is given"},
+		{"f(else)", 1, "invalid syntax"},
+		{"f(True=)", 1, "cannot assign to True"},
+		{"obj.method(title=)", 1, "expected argument value expression"},
+		{"thing[0](key=)", 1, "expected argument value expression"},
+		{"f()(**opts, key=)", 1, "expected argument value expression"},
+		{"(handler)(key=)", 1, "expected argument value expression"},
+		{"f(key=\n ,other=2)", 1, "expected argument value expression"},
+		{"z = 0x12.5", 1, "invalid syntax"},
+		{"def report(): return emit(item=ok)", 0, ""},
+	})
+}
