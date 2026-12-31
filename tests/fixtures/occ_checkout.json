@@ -1,0 +1,20 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "target": "refs/heads/topic",
+      "child": "/workspace/children/topic-7cbb6a07f819d611",
+      "worker": "/workspace/r1/wt-s1"
+    },
+    {
+      "target": "refs/heads/topic--dep-ui",
+      "child": "/workspace/children/delegations/topic--dep-ui-d94fb656ad229ed9",
+      "worker": "/workspace/r1/wt-s1"
+    },
+    {
+      "target": "refs/heads/feature/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "child": "/workspace/children/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-016990336ff256cf",
+      "worker": "/workspace/r1/wt-s1"
+    }
+  ]
+}
