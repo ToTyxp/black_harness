@@ -111,3 +111,28 @@ func TestNestedConditionalDiagnosticAnchor(t *testing.T) {
 		}
 	}
 }
+func TestDictionaryMemberBoundaries(t *testing.T) {
+	for _, value := range []string{"{'x':, 'y': 2}", "{ : 2}", "{'x':}", "{'x': one, 'y'}"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"items.py": []byte("items = " + value)}); err == nil {
+			t.Errorf("accepted %s", value)
+		}
+	}
+	for _, value := range []string{"{**old, 'new': value, **more}", "{1,2,3}", "{'x': pick(a if ok else b), 'y': other()}"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"items.py": []byte("items = " + value)}); err != nil {
+			t.Errorf("rejected %s: %v", value, err)
+		}
+	}
+}
+
+func TestDictionaryColonOwnership(t *testing.T) {
+	for _, expr := range []string{"{'x': 2: 3}", "{**old: 2}", "{*values: x}", "{'x': *values}", "{'x': **mapping}", "{'x' +: 2}", "{k: for k in items}"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"source.py": []byte("value = " + expr)}); err == nil {
+			t.Errorf("accepted %s", expr)
+		}
+	}
+	for _, expr := range []string{"{lambda x: x : y}", "{'f': lambda x,y=1: x+y}", "{x[i:j]: y[z:] for x,y in pairs}"} {
+		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"source.py": []byte("value = " + expr)}); err != nil {
+			t.Errorf("rejected %s: %v", expr, err)
+		}
+	}
+}

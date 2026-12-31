@@ -4105,6 +4105,198 @@
       "line": 3,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "nestedexpression20.py",
+      "source": "def build():\n    return {'x':, 'y': 2}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression21.py",
+      "source": "def build():\n    return { : 2}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression22.py",
+      "source": "def build():\n    return {'x':}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression23.py",
+      "source": "def build():\n    return {'x': pick(a if ok else b), 'y': other()}\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression31.py",
+      "source": "def build():\n    return {key: transform(v if ok else alt) for key, v in pairs if v is not None}\n",
+      "valid": true,
+      "cc": 2,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression36.py",
+      "source": "def build():\n    return {**old, 'new': value, **more}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression37.py",
+      "source": "def build():\n    return {'x': one, 'y'}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression124.py",
+      "source": "def build():\n    return {'x':\n , 'y': 3}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression125.py",
+      "source": "def build():\n    return {'x'\n :\n }\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression126.py",
+      "source": "def build():\n    return {\n : value\n}\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression127.py",
+      "source": "def build():\n    return {'x': 1,\n 'y'\n}\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression128.py",
+      "source": "def build():\n    return {one, two: 2}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression129.py",
+      "source": "def build():\n    return {'x': lambda a,b=2: a+b, 'y': vals[:2]}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression130.py",
+      "source": "def build():\n    return {**base, item}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression131.py",
+      "source": "def build():\n    return {'x': 1, 'y': 2,}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression132.py",
+      "source": "def build():\n    return {'x': 2: 3}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression133.py",
+      "source": "def build():\n    return {**old: 2}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression134.py",
+      "source": "def build():\n    return {*values: x}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression135.py",
+      "source": "def build():\n    return {'x': *values}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression136.py",
+      "source": "def build():\n    return {'x': **mapping}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression137.py",
+      "source": "def build():\n    return {'x' +: 2}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression138.py",
+      "source": "def build():\n    return {k: for k in items}\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "nestedexpression139.py",
+      "source": "def build():\n    return {lambda x: x : y}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression140.py",
+      "source": "def build():\n    return {'f': lambda x,y=1: x+y}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
+    },
+    {
+      "path": "nestedexpression141.py",
+      "source": "def build():\n    return {x[i:j]: y[z:] for x,y in pairs}\n",
+      "valid": true,
+      "cc": 1,
+      "function": "build"
     }
   ],
   "oracle": [

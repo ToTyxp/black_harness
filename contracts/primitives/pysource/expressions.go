@@ -3,12 +3,14 @@ package pysource
 // The scanner has paired delimiters. Each pair owns its comma-separated
 // elements, independent of any nested calls, literals or subscriptions.
 type elementGroup struct {
-	start                  int
-	lambdaParams           int
-	loopTarget             bool
-	call, keyword, mapping bool
-	positionalAfterKeyword bool
-	previousLine           int
+	start                         int
+	lambdaParams                  int
+	loopTarget                    bool
+	call, keyword, mapping        bool
+	positionalAfterKeyword        bool
+	previousLine                  int
+	braces, hasMember, dictionary bool
+	colon                         int // One-based within a braced member, zero if absent.
 }
 
 func opensCall(tokens []token, i int) bool {
@@ -19,13 +21,19 @@ func opensCall(tokens []token, i int) bool {
 	return identifier(previous) || previous == ")" || previous == "]"
 }
 
-func (g *elementGroup) separates(text string) bool {
+func (g *elementGroup) separates(text string, index int) bool {
 	switch text {
 	case "lambda":
 		g.lambdaParams++
 	case ":":
 		if g.lambdaParams > 0 {
 			g.lambdaParams--
+		} else if g.braces {
+			if g.colon != 0 {
+				g.colon = -1
+			} else {
+				g.colon = index - g.start + 1
+			}
 		}
 	case "for":
 		g.loopTarget = true
@@ -42,7 +50,7 @@ func nestedElements(tokens []token) *SyntaxError {
 	for i, t := range tokens {
 		switch t.text {
 		case "(", "[", "{":
-			stack = append(stack, elementGroup{start: i + 1, call: opensCall(tokens, i)})
+			stack = append(stack, elementGroup{start: i + 1, call: opensCall(tokens, i), braces: t.text == "{"})
 			continue
 		}
 		if len(stack) == 0 {
@@ -50,7 +58,7 @@ func nestedElements(tokens []token) *SyntaxError {
 		}
 		current := &stack[len(stack)-1]
 		close := t.text == ")" || t.text == "]" || t.text == "}"
-		if !close && !current.separates(t.text) {
+		if !close && !current.separates(t.text, i) {
 			continue
 		}
 		if part := tokens[current.start:i]; len(part) > 0 {
@@ -60,6 +68,7 @@ func nestedElements(tokens []token) *SyntaxError {
 		}
 		current.start = i + 1
 		current.previousLine = t.line
+		current.colon = 0
 		if close {
 			if current.positionalAfterKeyword {
 				return invalid(t.line, "positional argument follows keyword argument")
@@ -81,7 +90,35 @@ func (g *elementGroup) check(part []token, boundary token) *SyntaxError {
 	if g.call {
 		return g.argument(part)
 	}
+	if g.braces {
+		return g.braceMember(part)
+	}
 	return nil
+}
+
+// A braced display contains either key/value pairs and ** unpacking,
+// or bare set members. Slice and lambda colons belong to other contexts.
+func (g *elementGroup) braceMember(part []token) *SyntaxError {
+	if g.colon < 0 {
+		return invalid(part[0].line, "multiple dictionary separators")
+	}
+	if g.colon > 0 && !validDictionaryPair(part, g.colon) {
+		return invalid(part[g.colon-1].line, "invalid dictionary key or value")
+	}
+	pair := g.colon > 0 || part[0].text == "**"
+	if g.hasMember && g.dictionary != pair {
+		return invalid(part[0].line, "mixed dictionary and set entries")
+	}
+	g.hasMember, g.dictionary = true, pair
+	return nil
+}
+
+func validDictionaryPair(part []token, colon int) bool {
+	if colon == 1 || colon == len(part) || needsOperand(part[colon-2].text) {
+		return false
+	}
+	first, value := part[0].text, part[colon].text
+	return first != "*" && first != "**" && value != "*" && value != "**" && value != "for"
 }
 
 // At the same nesting level a conditional starts with an expression, then
