@@ -29,6 +29,7 @@
 ## 文档铁律与生成区
 
 - **HEAD 独立可解**：现状文档与注释仅用现在时描述契约与不变量，禁留阶段代号或会话视角；受管 Markdown 正文保持一段一物理行，删去真实冗余后仍超 `doc-budgets.json` 上限时向用户申请调高预算，禁为凑字数损伤可读性。
+- **文档治理**。先读[文档标准](docs/AGENTS.md)，编写与审稿用 [bbx-doc-writing](.agents/skills/bbx-doc-writing/SKILL.md)，新增或整理决策笔记用 [bbx-archive-notes](.agents/skills/bbx-archive-notes/SKILL.md)。
 - **生成区零手抄**。`make gen` 生成 [README.md](README.md) 子命令表与 [架构代码真源清单](docs/architecture.md)。
 
 ## 事前静态围栏与门外双级验收命令
