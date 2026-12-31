@@ -1,0 +1,119 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "changes": [
+    [
+      "src/after",
+      "100644",
+      "3367afdbbf91e638efe983616377c60477cc6612"
+    ],
+    [
+      "src/before",
+      "000000",
+      "0000000000000000000000000000000000000000"
+    ],
+    [
+      "src/change",
+      "100644",
+      "3e757656cf36eca53338e520d134963a44f793f8"
+    ],
+    [
+      "src/more",
+      "100644",
+      "2d07079b480b13444602b4534b5a26e0932787b5"
+    ]
+  ],
+  "cases": [
+    {
+      "conflicts": [],
+      "manifest": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        }
+      ],
+      "expect": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        },
+        {
+          "path": "src/change",
+          "op": "modify",
+          "from_path": null
+        },
+        {
+          "path": "src/more",
+          "op": "add",
+          "from_path": null
+        }
+      ]
+    },
+    {
+      "conflicts": [
+        "src/after"
+      ],
+      "manifest": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        }
+      ],
+      "expect": [
+        {
+          "path": "src/before",
+          "op": "delete",
+          "from_path": null
+        },
+        {
+          "path": "src/change",
+          "op": "modify",
+          "from_path": null
+        },
+        {
+          "path": "src/more",
+          "op": "add",
+          "from_path": null
+        }
+      ]
+    },
+    {
+      "conflicts": [
+        "src/change",
+        "src/more"
+      ],
+      "manifest": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        }
+      ],
+      "expect": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        }
+      ]
+    },
+    {
+      "conflicts": [
+        "src/before",
+        "src/after",
+        "src/change",
+        "src/more"
+      ],
+      "manifest": [
+        {
+          "op": "rename",
+          "path": "src/after",
+          "from_path": "src/before"
+        }
+      ],
+      "expect": []
+    }
+  ]
+}
