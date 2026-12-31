@@ -76,6 +76,9 @@ func localRead(tokens []token, i int) bool {
 func (s scope) recordReads(tokens []token) {
 	for i := 0; i < len(tokens); i++ {
 		t := tokens[i]
+		for _, field := range t.interpolations {
+			s.recordReads(field)
+		}
 		switch t.text {
 		case "lambda":
 			i += s.lambdaReads(tokens[i:])

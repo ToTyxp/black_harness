@@ -26,6 +26,7 @@ func invalid(line int, msg string) *SyntaxError {
 }
 
 type token struct {
+	interpolations  [][]token // Parsed fields in evaluation order; retained only for this analysis.
 	text            string
 	name            string // Normalized identity, distinct from the exact spelling of keywords.
 	line, depth     int
@@ -90,7 +91,7 @@ type literalMode struct {
 	raw, binary, formatted bool
 }
 
-func quoted(chars []rune, line int, mode literalMode) (int, int, int, *SyntaxError) {
+func quoted(chars []rune, line int, mode literalMode, fields *[][]token) (int, int, int, *SyntaxError) {
 	q := chars[0]
 	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
 	start := line
@@ -112,7 +113,7 @@ func quoted(chars []rune, line int, mode literalMode) (int, int, int, *SyntaxErr
 			if chars[i] == '}' {
 				return 0, line, 0, invalid(line, "unmatched '}'")
 			}
-			n, decisions, err := replacement(chars[i+1:], line, mode)
+			n, decisions, err := replacement(chars[i+1:], line, mode, fields)
 			if err != nil {
 				return 0, line, 0, err
 			}
@@ -148,13 +149,17 @@ func quoted(chars []rune, line int, mode literalMode) (int, int, int, *SyntaxErr
 // Logical newlines inside brackets, strings, or explicit continuations must
 // not open a new suite. Token line numbers retain the original physical line.
 func scan(source string) ([]statement, *SyntaxError) {
+	return scanAt(source, 1)
+}
+
+// A replacement field begins on the physical line of its opening brace.
+func scanAt(source string, line int) ([]statement, *SyntaxError) {
 	if strings.IndexByte(source, 0) >= 0 {
-		return nil, invalid(1, "expected UTF-8 source without NUL")
+		return nil, invalid(line, "expected UTF-8 source without NUL")
 	}
 	source = strings.TrimPrefix(source, "\uFEFF")
 	source = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\r", "\n")
 	if !utf8.ValidString(source) {
-		line := 1
 		for row := range strings.Lines(source) {
 			if !utf8.ValidString(row) {
 				break
@@ -167,7 +172,6 @@ func scan(source string) ([]statement, *SyntaxError) {
 	var lines []statement
 	var current statement
 	var stack []token
-	line := 1
 	for i := 0; i < len(chars); {
 		start := i
 		c := chars[i]
@@ -227,7 +231,7 @@ func scan(source string) ([]statement, *SyntaxError) {
 				}
 			}
 			t.bytesLiteral = mode.binary
-			n, end, cc, err := quoted(chars[start:], line, mode)
+			n, end, cc, err := quoted(chars[start:], line, mode, &t.interpolations)
 			if err != nil {
 				return nil, err
 			}

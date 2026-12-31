@@ -5053,6 +5053,14 @@
       "path": "src/closure_edge_20.py",
       "source": "class C:\n    x: package.Node\n    global package\n",
       "valid": true
+    },
+    {
+      "cc": 1,
+      "function": "f",
+      "line": 3,
+      "path": "src/closure_review_39.py",
+      "source": "def f():\n    data=f'{x}'\n    global x\n",
+      "valid": false
     }
   ],
   "oracle": [

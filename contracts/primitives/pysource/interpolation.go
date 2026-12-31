@@ -4,10 +4,12 @@ import "strings"
 
 // replacement receives the text after a single opening brace. Ignore literal
 // formatting instructions, but visit replacement expressions nested in them.
-func replacement(chars []rune, line int, mode literalMode) (int, int, *SyntaxError) {
+func replacement(chars []rune, line int, mode literalMode, fields *[][]token) (int, int, *SyntaxError) {
 	depth := 0
 	end := -1
 	cc := 0
+	var formatFields [][]token
+	fieldLine, counted := line, 0
 	for i := 0; i < len(chars); i++ {
 		c := chars[i]
 		if end >= 0 && c == '\\' {
@@ -19,7 +21,9 @@ func replacement(chars []rune, line int, mode literalMode) (int, int, *SyntaxErr
 			continue
 		}
 		if end >= 0 && c == '{' {
-			n, child, err := replacement(chars[i+1:], line, mode)
+			fieldLine += strings.Count(string(chars[counted:i]), "\n")
+			counted = i
+			n, child, err := replacement(chars[i+1:], fieldLine, mode, &formatFields)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -34,7 +38,7 @@ func replacement(chars []rune, line int, mode literalMode) (int, int, *SyntaxErr
 		case '\'', '"':
 			// Only skip the quoted span here. The expression scan below sees
 			// the original prefix and applies its escape rules exactly once.
-			n, _, _, err := quoted(chars[i:], line, literalMode{raw: true})
+			n, _, _, err := quoted(chars[i:], line, literalMode{raw: true}, nil)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -61,14 +65,24 @@ func replacement(chars []rune, line int, mode literalMode) (int, int, *SyntaxErr
 			// Keep leading newlines so nested literal diagnostics retain their
 			// physical offset from the opening brace.
 			text := strings.TrimSuffix(strings.TrimRight(string(chars[:end]), " \r\n\t\f"), "=")
-			parts, err := scan("(" + text + ")")
+			parts, err := scanAt("("+text+")", line)
 			if err != nil {
-				return 0, 0, invalid(line+err.Line-1, err.Message)
+				return 0, 0, err
 			}
 			if strings.TrimSpace(text) == "" || len(parts) != 1 || expression(parts[0].tokens) != nil {
 				return 0, 0, invalid(line, "invalid replacement expression")
 			}
-			return i + 1, cc + expressionCC(parts[0].tokens), nil
+			tokens := parts[0].tokens
+			cc += expressionCC(tokens)
+			// Discard the artificial parentheses before handing the expression
+			// to the enclosing declaration scope. Format fields execute next.
+			inner := tokens[1 : len(tokens)-1 : len(tokens)-1]
+			for j := range inner {
+				inner[j].depth--
+			}
+			*fields = append(*fields, inner)
+			*fields = append(*fields, formatFields...)
+			return i + 1, cc, nil
 		}
 	}
 	return 0, 0, invalid(line, "unclosed replacement field")
