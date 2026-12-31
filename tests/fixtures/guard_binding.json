@@ -1,0 +1,45 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "child": "/child",
+      "delegation": "",
+      "action": "allow"
+    },
+    {
+      "child": "/repo",
+      "delegation": "",
+      "action": "deny"
+    },
+    {
+      "child": "/",
+      "delegation": "",
+      "action": "deny"
+    },
+    {
+      "child": "relative",
+      "delegation": "",
+      "action": "deny"
+    },
+    {
+      "child": "/w/.bbx-worktrees-demo/children/delegations",
+      "delegation": "",
+      "action": "deny"
+    },
+    {
+      "child": "/w/.bbx-worktrees-demo/children/topic",
+      "delegation": "d",
+      "action": "deny"
+    },
+    {
+      "child": "/w/.bbx-worktrees-demo/children/topic",
+      "delegation": "",
+      "action": "allow"
+    },
+    {
+      "child": "/w/.bbx-worktrees-demo/children/delegations/demo",
+      "delegation": "",
+      "action": "deny"
+    }
+  ]
+}
