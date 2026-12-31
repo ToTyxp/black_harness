@@ -1,0 +1,1335 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "home": "/example/home",
+  "cases": [
+    {
+      "source": "",
+      "commands": [
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [],
+          "span": [
+            0,
+            0
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "A=1 B='hello there' /usr/bin/env -C 'work tree' --unset OLD X=x command -- git status 2>log.txt && cat \"read me\"",
+      "commands": [
+        {
+          "words": [
+            "A=1",
+            "B=hello there",
+            "/usr/bin/env",
+            "-C",
+            "work tree",
+            "--unset",
+            "OLD",
+            "X=x",
+            "command",
+            "--",
+            "git",
+            "status"
+          ],
+          "redirects": [
+            [
+              "2>",
+              "log.txt"
+            ]
+          ],
+          "assignments": 2,
+          "literal": true,
+          "separator": "&&",
+          "tokens": [
+            {
+              "raw": "A=1",
+              "operator": ""
+            },
+            {
+              "raw": "B='hello there'",
+              "operator": ""
+            },
+            {
+              "raw": "/usr/bin/env",
+              "operator": ""
+            },
+            {
+              "raw": "-C",
+              "operator": ""
+            },
+            {
+              "raw": "'work tree'",
+              "operator": ""
+            },
+            {
+              "raw": "--unset",
+              "operator": ""
+            },
+            {
+              "raw": "OLD",
+              "operator": ""
+            },
+            {
+              "raw": "X=x",
+              "operator": ""
+            },
+            {
+              "raw": "command",
+              "operator": ""
+            },
+            {
+              "raw": "--",
+              "operator": ""
+            },
+            {
+              "raw": "git",
+              "operator": ""
+            },
+            {
+              "raw": "status",
+              "operator": ""
+            },
+            {
+              "raw": "log.txt",
+              "operator": "2>"
+            }
+          ],
+          "span": [
+            0,
+            96
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "git",
+              "status"
+            ],
+            [
+              "work tree"
+            ]
+          ]
+        },
+        {
+          "words": [
+            "cat",
+            "read me"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "\"read me\"",
+              "operator": ""
+            }
+          ],
+          "span": [
+            98,
+            112
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat",
+              "read me"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "echo \"$NAME\" '`data`' *.go \\$literal \"a\\\"b\" \"\\$x\"; printf 'café' | cat # words\n",
+      "commands": [
+        {
+          "words": [
+            "echo",
+            "$NAME",
+            "`data`",
+            "*.go",
+            "$literal",
+            "a\"b",
+            "$x"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": false,
+          "separator": ";",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "\"$NAME\"",
+              "operator": ""
+            },
+            {
+              "raw": "'`data`'",
+              "operator": ""
+            },
+            {
+              "raw": "*.go",
+              "operator": ""
+            },
+            {
+              "raw": "\\$literal",
+              "operator": ""
+            },
+            {
+              "raw": "\"a\\\"b\"",
+              "operator": ""
+            },
+            {
+              "raw": "\"\\$x\"",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            49
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "$NAME",
+              "`data`",
+              "*.go",
+              "$literal",
+              "a\"b",
+              "$x"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [
+            "printf",
+            "café"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "|",
+          "tokens": [
+            {
+              "raw": "printf",
+              "operator": ""
+            },
+            {
+              "raw": "'café'",
+              "operator": ""
+            }
+          ],
+          "span": [
+            50,
+            65
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "printf",
+              "café"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "\n",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            }
+          ],
+          "span": [
+            66,
+            78
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [],
+          "span": [
+            79,
+            79
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cat <<'NOTE' 3<<-\\END\nfirst line\nNOTE\n\tsecond line\n\tEND\necho ok",
+      "commands": [
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [
+            [
+              "<<",
+              "NOTE"
+            ],
+            [
+              "3<<-",
+              "END"
+            ]
+          ],
+          "assignments": 0,
+          "literal": true,
+          "separator": "\n",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "'NOTE'",
+              "operator": "<<"
+            },
+            {
+              "raw": "\\END",
+              "operator": "3<<-"
+            }
+          ],
+          "span": [
+            0,
+            21
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": true,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [
+            "echo",
+            "ok"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "ok",
+              "operator": ""
+            }
+          ],
+          "span": [
+            56,
+            63
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "ok"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cat <<NOTE\nplain\nNOTE",
+      "commands": [
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [
+            [
+              "<<",
+              "NOTE"
+            ]
+          ],
+          "assignments": 0,
+          "literal": false,
+          "separator": "\n",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "NOTE",
+              "operator": "<<"
+            }
+          ],
+          "span": [
+            0,
+            10
+          ],
+          "syntax_ok": false,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [],
+          "span": [
+            21,
+            21
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cat <<'END'\nunfinished",
+      "commands": [
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [
+            [
+              "<<",
+              "END"
+            ]
+          ],
+          "assignments": 0,
+          "literal": false,
+          "separator": "\n",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "'END'",
+              "operator": "<<"
+            }
+          ],
+          "span": [
+            0,
+            11
+          ],
+          "syntax_ok": false,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [],
+          "span": [
+            22,
+            22
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cat > ; echo > >out",
+      "commands": [
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": false,
+          "separator": ";",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            6
+          ],
+          "syntax_ok": false,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [
+            "echo"
+          ],
+          "redirects": [
+            [
+              ">",
+              "out"
+            ]
+          ],
+          "assignments": 0,
+          "literal": false,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "out",
+              "operator": ">"
+            }
+          ],
+          "span": [
+            7,
+            19
+          ],
+          "syntax_ok": false,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "echo 'open",
+      "commands": [
+        {
+          "words": [
+            "echo",
+            "open"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": false,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "open",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            10
+          ],
+          "syntax_ok": false,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "open"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cmd --name=x --root=~/repo ~ ~/doc ~other =name a#b # ignored",
+      "commands": [
+        {
+          "words": [
+            "cmd",
+            "--name=x",
+            "--root=~/repo",
+            "/example/home",
+            "/example/home/doc",
+            "~other",
+            "=name",
+            "a#b"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": false,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "cmd",
+              "operator": ""
+            },
+            {
+              "raw": "--name=x",
+              "operator": ""
+            },
+            {
+              "raw": "--root=~/repo",
+              "operator": ""
+            },
+            {
+              "raw": "~",
+              "operator": ""
+            },
+            {
+              "raw": "~/doc",
+              "operator": ""
+            },
+            {
+              "raw": "~other",
+              "operator": ""
+            },
+            {
+              "raw": "=name",
+              "operator": ""
+            },
+            {
+              "raw": "a#b",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            61
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cmd",
+              "--name=x",
+              "--root=~/repo",
+              "/example/home",
+              "/example/home/doc",
+              "~other",
+              "=name",
+              "a#b"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "env --chdir=first -C second -- time nohup command -v tool",
+      "commands": [
+        {
+          "words": [
+            "env",
+            "--chdir=first",
+            "-C",
+            "second",
+            "--",
+            "time",
+            "nohup",
+            "command",
+            "-v",
+            "tool"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "env",
+              "operator": ""
+            },
+            {
+              "raw": "--chdir=first",
+              "operator": ""
+            },
+            {
+              "raw": "-C",
+              "operator": ""
+            },
+            {
+              "raw": "second",
+              "operator": ""
+            },
+            {
+              "raw": "--",
+              "operator": ""
+            },
+            {
+              "raw": "time",
+              "operator": ""
+            },
+            {
+              "raw": "nohup",
+              "operator": ""
+            },
+            {
+              "raw": "command",
+              "operator": ""
+            },
+            {
+              "raw": "-v",
+              "operator": ""
+            },
+            {
+              "raw": "tool",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            57
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            [
+              "first",
+              "second"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "source": "(cat <input || echo fail) & echo done",
+      "commands": [
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "(",
+          "tokens": [],
+          "span": [
+            0,
+            0
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        },
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [
+            [
+              "<",
+              "input"
+            ]
+          ],
+          "assignments": 0,
+          "literal": true,
+          "separator": "||",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "input",
+              "operator": "<"
+            }
+          ],
+          "span": [
+            1,
+            12
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [
+            "echo",
+            "fail"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": ")",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "fail",
+              "operator": ""
+            }
+          ],
+          "span": [
+            14,
+            24
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "fail"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "&",
+          "tokens": [],
+          "span": [
+            25,
+            26
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        },
+        {
+          "words": [
+            "echo",
+            "done"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "done",
+              "operator": ""
+            }
+          ],
+          "span": [
+            27,
+            37
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "done"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "echo \\new \\\n read\\\nme \"line\\\nwrap\"",
+      "commands": [
+        {
+          "words": [
+            "echo",
+            "new",
+            "readme",
+            "linewrap"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "\\new",
+              "operator": ""
+            },
+            {
+              "raw": "read\\\nme",
+              "operator": ""
+            },
+            {
+              "raw": "\"line\\\nwrap\"",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            34
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "new",
+              "readme",
+              "linewrap"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "env -u",
+      "commands": [
+        {
+          "words": [
+            "env",
+            "-u"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "env",
+              "operator": ""
+            },
+            {
+              "raw": "-u",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            6
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "printf '数据' &>> out ; # skip\n echo ok",
+      "commands": [
+        {
+          "words": [
+            "printf",
+            "数据"
+          ],
+          "redirects": [
+            [
+              "&>>",
+              "out"
+            ]
+          ],
+          "assignments": 0,
+          "literal": true,
+          "separator": ";",
+          "tokens": [
+            {
+              "raw": "printf",
+              "operator": ""
+            },
+            {
+              "raw": "'数据'",
+              "operator": ""
+            },
+            {
+              "raw": "out",
+              "operator": "&>>"
+            }
+          ],
+          "span": [
+            0,
+            20
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "printf",
+              "数据"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "\n",
+          "tokens": [],
+          "span": [
+            21,
+            28
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        },
+        {
+          "words": [
+            "echo",
+            "ok"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "ok",
+              "operator": ""
+            }
+          ],
+          "span": [
+            29,
+            37
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "ok"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "command -V echo",
+      "commands": [
+        {
+          "words": [
+            "command",
+            "-V",
+            "echo"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "command",
+              "operator": ""
+            },
+            {
+              "raw": "-V",
+              "operator": ""
+            },
+            {
+              "raw": "echo",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            15
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "cat <<< 'value'",
+      "commands": [
+        {
+          "words": [
+            "cat"
+          ],
+          "redirects": [
+            [
+              "<<<",
+              "value"
+            ]
+          ],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "cat",
+              "operator": ""
+            },
+            {
+              "raw": "'value'",
+              "operator": "<<<"
+            }
+          ],
+          "span": [
+            0,
+            15
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "cat"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "echo ok&&#word\nnext",
+      "commands": [
+        {
+          "words": [
+            "echo",
+            "ok"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "&&",
+          "tokens": [
+            {
+              "raw": "echo",
+              "operator": ""
+            },
+            {
+              "raw": "ok",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            7
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "echo",
+              "ok"
+            ],
+            []
+          ]
+        },
+        {
+          "words": [],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "\n",
+          "tokens": [],
+          "span": [
+            9,
+            14
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [],
+            []
+          ]
+        },
+        {
+          "words": [
+            "next"
+          ],
+          "redirects": [],
+          "assignments": 0,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "next",
+              "operator": ""
+            }
+          ],
+          "span": [
+            15,
+            19
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "next"
+            ],
+            []
+          ]
+        }
+      ]
+    },
+    {
+      "source": "x=1 exec env --unset foo --chdir=dir -- A=2 git status",
+      "commands": [
+        {
+          "words": [
+            "x=1",
+            "exec",
+            "env",
+            "--unset",
+            "foo",
+            "--chdir=dir",
+            "--",
+            "A=2",
+            "git",
+            "status"
+          ],
+          "redirects": [],
+          "assignments": 1,
+          "literal": true,
+          "separator": "",
+          "tokens": [
+            {
+              "raw": "x=1",
+              "operator": ""
+            },
+            {
+              "raw": "exec",
+              "operator": ""
+            },
+            {
+              "raw": "env",
+              "operator": ""
+            },
+            {
+              "raw": "--unset",
+              "operator": ""
+            },
+            {
+              "raw": "foo",
+              "operator": ""
+            },
+            {
+              "raw": "--chdir=dir",
+              "operator": ""
+            },
+            {
+              "raw": "--",
+              "operator": ""
+            },
+            {
+              "raw": "A=2",
+              "operator": ""
+            },
+            {
+              "raw": "git",
+              "operator": ""
+            },
+            {
+              "raw": "status",
+              "operator": ""
+            }
+          ],
+          "span": [
+            0,
+            54
+          ],
+          "syntax_ok": true,
+          "heredoc_quoted": false,
+          "visible": [
+            [
+              "git",
+              "status"
+            ],
+            [
+              "dir"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}
