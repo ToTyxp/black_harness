@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "lease-kernel",
+  "source": [
+    "boxes/worktree_occ/_absorb.py"
+  ],
+  "fixture": "tests/fixtures/occ_absorb_owned.json",
+  "contract": "TestAbsorbOwnedContract",
+  "integration": "tests/integration/occ_absorb_owned_test.go"
+}

@@ -1,0 +1,23 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "publication_prefix",
+  "cases": [
+    {
+      "ids": [
+        "L1",
+        "L2"
+      ],
+      "prefix": [
+        "one",
+        "two"
+      ]
+    },
+    {
+      "ids": [
+        "L2",
+        "L1"
+      ],
+      "error": "LEASE_MISMATCH"
+    }
+  ]
+}
