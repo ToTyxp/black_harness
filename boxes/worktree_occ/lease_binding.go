@@ -66,6 +66,10 @@ func latestAuthorization(attempt map[string]any, id string) bool {
 	return err == nil && len(ordered) > 0 && ordered[len(ordered)-1] == id && AllAttemptStates(attempt)[id] == "authorized"
 }
 
+func sameSession(requested *string, recorded any) bool {
+	return requested == nil && recorded == nil || requested != nil && recorded == *requested
+}
+
 func canDispatchWorker(request runner.TurnRequest, row, attempt map[string]any) bool {
 	if request.Generation == nil || request.Budget == nil || row["state"] != "ACTIVE" || row["generation"] != *request.Generation ||
 		attempt["owner_pid"] != os.Getpid() || !leaseFieldEqual(row["attempt_id"], leaseObject(attempt["budget"])["attempt_id"]) ||
@@ -73,7 +77,7 @@ func canDispatchWorker(request runner.TurnRequest, row, attempt map[string]any) 
 		return false
 	}
 	return !hasContextRounds(attempt) || leaseText(row["pool_instance_id"]) != "" &&
-		leaseString(request.ExpectedPoolInstanceID) == row["pool_instance_id"] && leaseString(request.SessionID) == row["thread_id"]
+		leaseString(request.ExpectedPoolInstanceID) == row["pool_instance_id"] && sameSession(request.SessionID, row["thread_id"])
 }
 
 func (e *WorktreeOccEngine) WorkerRequestID(request runner.TurnRequest) (string, error) {

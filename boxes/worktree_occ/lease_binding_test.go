@@ -114,3 +114,24 @@ func TestOCCAuthorizationChecks(t *testing.T) {
 		t.Fatal("unversioned ordinary acknowledgement rejected")
 	}
 }
+
+func TestOCCContinuationSession(t *testing.T) {
+	pool, thread, empty := "pool", "thread", ""
+	id := ContextID("A", 1)
+	gen := 1
+	request := runner.TurnRequest{Generation: &gen, Budget: &runner.BudgetEnvelope{AttemptID: id}, ExpectedPoolInstanceID: &pool}
+	row := map[string]any{"attempt_id": "A", "state": "ACTIVE", "generation": gen, "pool_instance_id": pool, "thread_id": nil}
+	attempt := map[string]any{"owner_pid": os.Getpid(), "attempt_states": map[string]any{"A": "started"}, "context_rounds": 1, "context_attempt_states": map[string]any{id: "authorized"}, "budget": map[string]any{"attempt_id": "A"}}
+	if !canDispatchWorker(request, row, attempt) {
+		t.Fatal("nil session must match nil")
+	}
+	request.SessionID = &empty
+	if canDispatchWorker(request, row, attempt) {
+		t.Fatal("empty string matched absent thread")
+	}
+	request.SessionID = &thread
+	row["thread_id"] = thread
+	if !canDispatchWorker(request, row, attempt) {
+		t.Fatal("same thread rejected")
+	}
+}
