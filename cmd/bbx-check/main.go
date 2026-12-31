@@ -78,6 +78,9 @@ func (w workspace) command(args []string) error {
 		return w.units(args[1])
 	}
 	if len(args) == 1 {
+		if run, ok := layers[args[0]]; ok {
+			return w.layer(args[0], w.root, run)
+		}
 		switch args[0] {
 		case "fast":
 			return w.fast(w.root)
@@ -89,7 +92,7 @@ func (w workspace) command(args []string) error {
 			return w.install(os.Executable())
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install")
+	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration")
 }
 
 func (w workspace) fast(dir string) error {
