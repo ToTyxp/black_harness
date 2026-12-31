@@ -1,0 +1,10 @@
+{
+  "package": "assembly/container",
+  "suite": "assembly-release-smoke",
+  "source": [
+    "assembly/container.py"
+  ],
+  "fixture": "tests/fixtures/binding.json",
+  "contract": "TestBuildRuntimeContract",
+  "integration": "tests/integration/binding_test.go"
+}

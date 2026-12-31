@@ -1,6 +1,10 @@
 package container
 
 import (
+	"errors"
+	"io/fs"
+
+	"bbx-go/assembly/confirmation"
 	"bbx-go/contracts/ports/guard"
 	"bbx-go/contracts/ports/lead"
 	"bbx-go/contracts/ports/ledger"
@@ -8,13 +12,14 @@ import (
 	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree"
 	"bbx-go/vocab"
-	"errors"
-	"io/fs"
 )
 
 // RuntimeOptions selects the paths for a single construction, never process defaults.
 type RuntimeOptions struct {
 	ConfigDir, LogDir, HooksDir, SnapshotRoot string
+	ReviewBranch                              string
+	Done                                      <-chan struct{}
+	Dialog                                    confirmation.Dialog
 }
 
 // RuntimeContainer is assembled per invocation. Only the composition root
