@@ -515,7 +515,7 @@ func expression(stmt []token) *SyntaxError {
 				conditions--
 			}
 		}
-		if badPair(prev.text, t.text) {
+		if badPair(prev.text, t.text) || stmt[0].text != "from" && brokenAttribute(prev.text, t.text) {
 			return invalid(t.line, "expected expression")
 		}
 		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
@@ -529,6 +529,11 @@ func expression(stmt []token) *SyntaxError {
 		return invalid(last.line, "incomplete conditional expression")
 	}
 	return nil
+}
+
+func brokenAttribute(previous, next string) bool {
+	return previous == "." && !identifier(next) ||
+		next == "..." && (identifier(previous) || number(previous) || previous == ")" || previous == "]")
 }
 
 // A literal at the start cannot be an assignment target. After a colon it

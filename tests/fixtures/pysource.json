@@ -1710,6 +1710,86 @@
       "valid": true,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "review25.py",
+      "source": "from x import (a,)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review26.py",
+      "source": "from x import a,\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review27.py",
+      "source": "if x: v = 1.\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review28.py",
+      "source": "if x: v = ...\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review29.py",
+      "source": "def f(): return 1..real\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "review30.py",
+      "source": "def f(): return a..b\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review31.py",
+      "source": "a = 1.\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review32.py",
+      "source": "from ... import x\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review33.py",
+      "source": "from .module import (a,b,)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review65.py",
+      "source": "from ..relative import x\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review66.py",
+      "source": "def f(): return a...b\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
