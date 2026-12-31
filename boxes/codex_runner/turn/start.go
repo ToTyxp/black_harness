@@ -64,7 +64,7 @@ func (t *Turn) StartEvidence() (needed, replied, rejected bool, tid string, ids 
 			ids = append(ids, key.TurnID)
 		}
 	}
-	if t.start == nil || t.tid != "" {
+	if t.start == nil || t.tid != "" || slices.Contains(t.started, t.attemptID) {
 		return false, false, false, "", ids
 	}
 	select {

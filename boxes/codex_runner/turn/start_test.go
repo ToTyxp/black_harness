@@ -227,3 +227,27 @@ func TestLateEvidence(t *testing.T) {
 		t.Fatal("late start reply lost")
 	}
 }
+
+func TestFailedPromotionRemainsChargedOnce(t *testing.T) {
+	tr := withBudget(t)
+	tr.app.(*fixedRPC).call = fixed(Message{"turnId": "late"}, nil)
+	writeErr := errors.New("promotion failed")
+	tr.options.PersistStart = func(_ *Turn, tid string) error {
+		if tid != "" {
+			return writeErr
+		}
+		return nil
+	}
+	if err := tr.begin(t.Context(), nil); !errors.Is(err, writeErr) {
+		t.Fatal(err)
+	}
+	tr.route.Finished("s", "late")
+	needed, _, _, _, observed := tr.StartEvidence()
+	if needed || !slices.Equal(observed, []string{"late"}) || tr.TurnID() != "" {
+		t.Fatal("charged attempt must not be registered again")
+	}
+	must(t, tr.Detach(t.Context()))
+	if !slices.Equal(tr.StartedAttemptIDs(), []string{"one"}) {
+		t.Fatal("duplicate charge")
+	}
+}
