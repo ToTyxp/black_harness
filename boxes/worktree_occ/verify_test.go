@@ -303,3 +303,18 @@ func TestVerifyPostcheck(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyCheckoutEmptyPaths(t *testing.T) {
+	repo, _ := verifyRepo(t)
+	for _, command := range []string{"git status --porcelain", "git diff --exit-code HEAD HEAD"} {
+		result, err := VerifyCheckout(repo, command, nil, t.TempDir())
+		if err != nil || !result.OK {
+			t.Fatalf("%s: %+v %v", command, result, err)
+		}
+		row, err := RecordMap(result)
+		paths, ok := row["matched_repo_paths"].([]any)
+		if err != nil || !ok || paths == nil || len(paths) != 0 {
+			t.Errorf("%s: empty paths = %#v %v", command, row["matched_repo_paths"], err)
+		}
+	}
+}

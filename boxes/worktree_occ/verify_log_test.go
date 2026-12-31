@@ -49,7 +49,7 @@ func TestVerifyLogContract(t *testing.T) {
 	for i, tc := range fixture.Cases {
 		text := strings.Repeat(" ", tc.Padding) + tc.Line + strings.Repeat(" ", tc.NextPadding) + tc.Next
 		got, err := collectLog(strings.NewReader(text), root, worktree.VerifyOutputTailBytes)
-		if err != nil || got.empty != tc.Empty || !slices.Equal(got.paths, tc.Paths) || got.preview.Lines() != tc.Lines || got.preview.Size() != len(text) {
+		if err != nil || got.empty != tc.Empty || got.paths == nil || !slices.Equal(got.paths, tc.Paths) || got.preview.Lines() != tc.Lines || got.preview.Size() != len(text) {
 			t.Fatalf("case %d: empty %t paths %v lines %d err %v", i, got.empty, got.paths, got.preview.Lines(), err)
 		}
 		if n := len(got.preview.Text()); n > worktree.VerifyOutputTailBytes {

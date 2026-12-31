@@ -88,7 +88,9 @@ func collectLog(in io.Reader, checkout string, limit int) (verifyLog, error) {
 		if err == io.EOF {
 			err = nil
 		}
-		return verifyLog{facts.zero && !facts.positive, slices.Sorted(maps.Keys(facts.paths)), preview}, errors.Join(rootErr, err)
+		paths := slices.AppendSeq([]string{}, maps.Keys(facts.paths))
+		slices.Sort(paths)
+		return verifyLog{facts.zero && !facts.positive, paths, preview}, errors.Join(rootErr, err)
 	}
 }
 
