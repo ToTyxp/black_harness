@@ -1,0 +1,160 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.evaluate_host_tool",
+  "lock": "[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/project protect=docs/**]",
+  "child": "/child",
+  "cases": [
+    {
+      "tool": "write_file",
+      "args": {
+        "Path": "src/name"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "docs/locked"
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/frozen"
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/busy"
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "move_file",
+      "args": {
+        "OldPath": "src/name",
+        "NewPath": "docs/locked"
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "rename_directory",
+      "args": {
+        "Source": "src",
+        "Destination": "other"
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "move_file",
+      "args": {
+        "Paths": [
+          "src/name",
+          "docs/new"
+        ]
+      },
+      "action": "deny",
+      "reason": "Tool writes to a path protected by the branch lock.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "rename_file",
+      "args": {
+        "Source": "src/name",
+        "Destination": "other"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "write_file",
+      "args": {
+        "Path": "../outside"
+      },
+      "action": "deny",
+      "reason": "Tool edit target is outside the registered branch worktree.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "write_file",
+      "args": {},
+      "action": "deny",
+      "reason": "Branch edits require explicit target paths.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "delete_directory",
+      "args": {
+        "Path": "."
+      },
+      "action": "deny",
+      "reason": "Directory changes must target a child of the branch checkout.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "delete_file",
+      "args": {
+        "Path": "missing"
+      },
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    },
+    {
+      "tool": "write_file",
+      "args": {
+        "Path": "wt-branch/out"
+      },
+      "action": "deny",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/).",
+      "rule": "guard:host.slice_write"
+    },
+    {
+      "tool": "write_file",
+      "args": {
+        "Path": "src/file"
+      },
+      "unregistered": true,
+      "action": "deny",
+      "reason": "Tool edit target is outside the registered branch worktree.",
+      "rule": "guard:host.branch_protect"
+    },
+    {
+      "tool": "write_file",
+      "args": {
+        "Path": ".bbx-worktrees-unit/run/wt-x/file"
+      },
+      "unlocked": true,
+      "action": "deny",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/).",
+      "rule": "guard:host.slice_write"
+    },
+    {
+      "tool": "move_file",
+      "args": {
+        "Source": "a",
+        "Destination": "b"
+      },
+      "unlocked": true,
+      "action": "allow",
+      "reason": "",
+      "rule": ""
+    }
+  ]
+}
