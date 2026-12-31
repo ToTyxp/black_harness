@@ -172,6 +172,9 @@ func (r rules) checkGo(name string, src []byte) error {
 			if !ok || len(n.Args) <= index {
 				continue
 			}
+			if allowedProductCall(name, n, values) {
+				continue
+			}
 			if err := r.checkTool(n.Args[index], values, pos); err != nil {
 				return err
 			}
