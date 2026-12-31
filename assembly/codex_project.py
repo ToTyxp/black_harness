@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
-import sys
 from time import monotonic, sleep
 
+from assembly import egress
 from assembly._defaults import CODEX_GUARD_TIMEOUT_SEC, HOOK_TIMEOUT_SEC
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
@@ -109,13 +109,18 @@ def is_enabled(repo: Path, current: Path) -> bool:
 
 
 def _git(repo, *args, optional=False):
-    result = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args],
-                            capture_output=True, env=clean_git_env(), timeout=HOOK_TIMEOUT_SEC)
-    if result.returncode == 1 and optional:
-        return None
-    if result.returncode:
-        raise ValueError(os.fsdecode(result.stderr).strip())
-    return os.fsdecode(result.stdout).rstrip("\n")
+    with subprocess.Popen(["git", "--no-optional-locks", "-C", repo, *args],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_git_env()) as proc:
+        try:
+            output, diagnostic = proc.communicate(timeout=HOOK_TIMEOUT_SEC)
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.returncode == 1 and optional:
+            return None
+        if proc.returncode:
+            raise ValueError(os.fsdecode(diagnostic).strip())
+    return os.fsdecode(output).rstrip("\n")
 
 
 def _read(path):
@@ -232,8 +237,14 @@ def _lock_project(fd):
             sleep(0.05)
 
 
+class _ProjectParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        egress.emit_diag_stderr({"ok": False, "error": message})
+        raise SystemExit(2)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _ProjectParser(description=__doc__, add_help=False)
     parser.add_argument("action", choices=("enable", "disable", "status"))
     parser.add_argument("repo", type=Path)
     args = parser.parse_args()
@@ -250,7 +261,7 @@ def main():
         finally:
             os.close(fd)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(dumps_strict({"ok": False, "error": str(exc)}), file=sys.stderr)
+        egress.emit_diag_stderr({"ok": False, "error": str(exc)})
         return 1
-    print(dumps_strict(result, ensure_ascii=False))
+    egress.emit_hook_json(result)
     return 0

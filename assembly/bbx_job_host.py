@@ -17,6 +17,7 @@ from typing import Iterator, Sequence, TextIO
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly import egress
 from assembly.container import RuntimeContainer, build_runtime, occ_writer
 from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
@@ -84,11 +85,18 @@ def _diagnose(lease_id: str, code: str) -> None:
         code = "INTERNAL_ERROR"
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", lease_id):
         lease_id = "REDACTED"
-    print(dumps_strict({"code": code, "lease_id": lease_id}), file=sys.stderr, flush=True)
+    egress.emit_diag_stderr({"code": code, "lease_id": lease_id}, flush=True)
+
+
+class _JobParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        # Parser messages can contain the complete IPC receipt.
+        _diagnose("REDACTED", "INVALID_ARGUMENTS")
+        raise SystemExit(2)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _JobParser(description=__doc__, add_help=False)
     parser.add_argument("repo", type=Path)
     parser.add_argument("receipt")
     args = parser.parse_args(argv)
