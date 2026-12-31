@@ -1,0 +1,106 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "argv": [
+        "submit",
+        ".",
+        "--branch",
+        "feat/example",
+        "--request-id",
+        "req",
+        "--verify-cmd",
+        "go test",
+        "--allow",
+        "[\"src\"]",
+        "--protect",
+        "[\"docs\"]",
+        "--intent",
+        "task",
+        "--context-refs",
+        "[\"plan.md\"]",
+        "--read-pins",
+        "[\"pkg\"]",
+        "--max-attempts",
+        "2"
+      ],
+      "port": {
+        "request_id": "req",
+        "run_id": "run",
+        "tickets": [
+          {
+            "lease_id": "lease",
+            "request_id": "req",
+            "branch": "feat/example",
+            "instance_id": "instance",
+            "run_id": "run",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "attempt",
+            "binding": {
+              "request_id": "req",
+              "lease_id": "lease",
+              "generation": 1,
+              "instance_id": "instance",
+              "run_id": "run",
+              "slice_id": "s1",
+              "attempt_id": "attempt",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true
+      },
+      "allow": [
+        "src"
+      ],
+      "protect": [
+        "docs"
+      ],
+      "context": [
+        "plan.md"
+      ],
+      "read_pins": [
+        "pkg"
+      ],
+      "receipt": {
+        "request_id": "req",
+        "run_id": "run",
+        "tickets": [
+          {
+            "lease_id": "lease",
+            "request_id": "req",
+            "branch": "feat/example",
+            "instance_id": "instance",
+            "run_id": "run",
+            "slice_id": "s1",
+            "generation": 1,
+            "state": "ACTIVE",
+            "attempt_id": "attempt",
+            "binding": {
+              "request_id": "req",
+              "lease_id": "lease",
+              "generation": 1,
+              "instance_id": "instance",
+              "run_id": "run",
+              "slice_id": "s1",
+              "attempt_id": "attempt",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true,
+        "preflight_event_id": "event"
+      }
+    }
+  ]
+}
