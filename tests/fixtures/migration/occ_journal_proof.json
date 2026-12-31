@@ -1,0 +1,8 @@
+{
+  "package":"boxes/worktree_occ",
+  "suite":"occ-core",
+  "source":["boxes/worktree_occ/_journals.py"],
+  "fixture":"tests/fixtures/occ_journal_proof.json",
+  "contract":"TestJournalProofContract",
+  "integration":"tests/integration/occ_journal_proof_test.go"
+}

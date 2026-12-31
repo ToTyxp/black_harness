@@ -1,0 +1,8 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"receipt_path, pending_merge_ref, discard_stale",
+  "cases":[
+    {"pending":"merges/.task.abc.pending","receipt":"merges/task.abc.json","reference":"refs/bbx/v10/pending-merges/task.abc","before":"abc","tip":"abc","discard":false},
+    {"pending":"merges/.x.pending","receipt":"merges/x.json","reference":"refs/bbx/v10/pending-merges/x","before":"abc","tip":"","discard":false}
+  ]
+}
