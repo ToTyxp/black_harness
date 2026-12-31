@@ -52,6 +52,7 @@ type scope struct {
 	fn                      *function
 	inFunction, loop, async bool
 	cases                   bool
+	inExceptionGroup        bool
 	*bindings
 }
 
@@ -287,6 +288,12 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		if !validHandler(args) {
 			return s, invalid(line, "invalid exception binding")
 		}
+		if len(args) > 0 && args[0].text == "*" {
+			// Control can leave a loop started inside this handler, but
+			// may not jump across the handler into an enclosing loop.
+			s.inExceptionGroup = true
+			s.loop = false
+		}
 	default:
 		if len(args) == 0 {
 			return s, invalid(line, "missing expression")
@@ -476,6 +483,9 @@ func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 				return invalid(t.line, "'await' outside async function")
 			}
 		}
+	}
+	if compile && s.inExceptionGroup && (first.text == "return" || !s.loop && (first.text == "break" || first.text == "continue")) {
+		return invalid(first.line, "control flow cannot leave an except* handler")
 	}
 	switch first.text {
 	case "return", "yield":

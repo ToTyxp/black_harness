@@ -1885,6 +1885,59 @@
       "line": 3,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "review18.py",
+      "source": "def f():\n    try: pass\n    except* E: return\n",
+      "valid": false,
+      "line": 3,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review19.py",
+      "source": "for x in y:\n    try: pass\n    except* E: break\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review45.py",
+      "source": "def f():\n    try: pass\n    except* E:\n        for x in y:\n            break\n",
+      "valid": true,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "review46.py",
+      "source": "def f():\n    try: pass\n    except* E:\n        def g(): return 2\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review47.py",
+      "source": "def f():\n    try: pass\n    except* E:\n        if ready: return 2\n",
+      "valid": false,
+      "line": 4,
+      "cc": 3,
+      "function": "f"
+    },
+    {
+      "path": "review68.py",
+      "source": "def f():\n    try: pass\n    except* A as e:\n        yield e\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "review69.py",
+      "source": "def f():\n    while True:\n        try: pass\n        except* E: continue\n",
+      "valid": false,
+      "line": 4,
+      "cc": 3,
+      "function": "f"
     }
   ],
   "oracle": [
