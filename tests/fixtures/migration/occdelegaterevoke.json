@@ -1,0 +1,8 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": ["boxes/worktree_occ/_delegations.py"],
+  "fixture": "tests/fixtures/occdelegaterevoke.json",
+  "contract": "TestOCCDelegateRevokeContract",
+  "integration": "tests/integration/occdelegaterevoke_test.go"
+}

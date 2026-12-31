@@ -1,0 +1,44 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "expected": {
+        "ok": true,
+        "parent_branch": "feat/task",
+        "child_branch": "feat/task--dep-aux",
+        "generation": 2,
+        "state": "ABORTED",
+        "write_scope": [
+          "src/**"
+        ],
+        "protect": [
+          "docs/**",
+          "private/**"
+        ],
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "reason": "closed"
+      }
+    },
+    {
+      "expected": {
+        "ok": true,
+        "parent_branch": "feat/task",
+        "child_branch": "feat/task--dep-next",
+        "generation": 2,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**",
+          "lib/**"
+        ],
+        "protect": [
+          "docs/**",
+          "private/**"
+        ],
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "reason": "return"
+      }
+    }
+  ]
+}
