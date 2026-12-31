@@ -345,6 +345,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   ];
   for (const [badCall, expectConflict] of [
     ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }]),
+    // The second -C resolves from packages/sub even when Git syntax is unverified.
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../.. status | wc -l' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../.. status --unknown' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: `cat "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `cat -n "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat -nb ../foreign-repo/secret.txt' } }, true],
@@ -366,6 +369,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'cd ../foreign-repo && cat secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `cat < "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat escape-link.txt' } }, true],
+    // A failed cd leaves the next independent command in the original directory.
+    [{ name: 'run_command', arguments: { CommandLine: 'cd missing-dir; cat escape-link.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd missing-dir\ncat escape-link.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `python3 -c "print(open('${join(foreign, 'secret.txt')}').read())"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'git diff -- vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'read_file', arguments: { Path: join(nestedForeign, 'nested-secret.txt') } }, true],
