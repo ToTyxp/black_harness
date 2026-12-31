@@ -1,0 +1,20 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "edits": [
+        {"op":"edit","path":"src/code","start_line":1,"end_line":1,"new":"first"},
+        {"op":"edit","path":"src/code","old":"b","new":"second"},
+        {"op":"rename","path":"src/new","from_path":"src/raw"},
+        {"op":"delete","path":"src/delete"},
+        {"op":"create","path":"src/create","new":"test"}
+      ],
+      "removed": ["src/delete","src/raw"],
+      "writes": {
+        "src/code":{"mode":"100644","data":"Zmlyc3QNCnNlY29uZAo="},
+        "src/new":{"mode":"100755","data":"/w=="},
+        "src/create":{"mode":"100644","data":"dGVzdA=="}
+      }
+    }
+  ]
+}
