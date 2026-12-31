@@ -2155,6 +2155,70 @@
       "line": 2,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "review34.py",
+      "source": "# coding: cp1252\nx='é'\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review35.py",
+      "source": "# -*- coding: ISO_8859_1 -*-\nprint('é')\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review36.py",
+      "source": "# coding: windows1252\na = 1\n",
+      "valid": false,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review37.py",
+      "source": "# coding: windows-1252\na = 1\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review38.py",
+      "source": "# coding: cp-1252\na = 1\n",
+      "valid": false,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review39.py",
+      "source": "# coding: utf-8-ext\nprint('hi')\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review40.py",
+      "source": "﻿# coding: utf8\npass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review41.py",
+      "source": "﻿# coding: utf-8-sig\npass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review42.py",
+      "source": "# coding: cp1252\npass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
