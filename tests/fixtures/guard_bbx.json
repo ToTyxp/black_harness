@@ -1,0 +1,247 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "SecurityGuard.classify_bbx_command",
+  "cwd": "/example",
+  "cases": [
+    {
+      "command": "bbx",
+      "expected": null
+    },
+    {
+      "command": "bbx --help",
+      "expected": {
+        "subcommand": "help",
+        "options": {},
+        "positionals": [],
+        "repo_path": ""
+      }
+    },
+    {
+      "command": "bbx help",
+      "expected": null
+    },
+    {
+      "command": "bbx status",
+      "expected": {
+        "subcommand": "status",
+        "options": {},
+        "positionals": [],
+        "repo_path": ""
+      }
+    },
+    {
+      "command": "bbx status --history",
+      "expected": null
+    },
+    {
+      "command": "bbx status /example/project --history",
+      "expected": {
+        "subcommand": "status",
+        "options": {
+          "--history": ""
+        },
+        "positionals": [
+          "/example/project"
+        ],
+        "repo_path": "/example/project"
+      }
+    },
+    {
+      "command": "bbx status /example/project --branch=feat/a",
+      "expected": {
+        "subcommand": "status",
+        "options": {
+          "--branch": "feat/a"
+        },
+        "positionals": [
+          "/example/project"
+        ],
+        "repo_path": "/example/project"
+      }
+    },
+    {
+      "command": "bbx status ./project",
+      "expected": {
+        "subcommand": "status",
+        "options": {},
+        "positionals": [
+          "./project"
+        ],
+        "repo_path": "/example/project"
+      }
+    },
+    {
+      "command": "bbx status /example/project run job --history",
+      "expected": {
+        "subcommand": "status",
+        "options": {
+          "--history": ""
+        },
+        "positionals": [
+          "/example/project",
+          "run",
+          "job"
+        ],
+        "repo_path": "/example/project"
+      }
+    },
+    {
+      "command": "bbx status /example/project --stats --probe",
+      "expected": {
+        "subcommand": "status",
+        "options": {
+          "--stats": "",
+          "--probe": ""
+        },
+        "positionals": [
+          "/example/project"
+        ],
+        "repo_path": "/example/project"
+      }
+    },
+    {
+      "command": "bbx branch . --branch feat/a --goal demo --gate check",
+      "expected": {
+        "subcommand": "branch",
+        "options": {
+          "--branch": "feat/a",
+          "--goal": "demo",
+          "--gate": "check"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx submit . --branch feat/a --request-id n1 --allow '[\"README.md\"]' --verify-cmd check",
+      "expected": {
+        "subcommand": "submit",
+        "options": {
+          "--branch": "feat/a",
+          "--request-id": "n1",
+          "--allow": "[\"README.md\"]",
+          "--verify-cmd": "check"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx wait . --branch feat/a --lease-ids '[\"l1\"]'",
+      "expected": {
+        "subcommand": "wait",
+        "options": {
+          "--branch": "feat/a",
+          "--lease-ids": "[\"l1\"]"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx abort . --branch feat/a --lease-id l1 --reason cleanup",
+      "expected": {
+        "subcommand": "abort",
+        "options": {
+          "--branch": "feat/a",
+          "--lease-id": "l1",
+          "--reason": "cleanup"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx review . --branch feat/a",
+      "expected": {
+        "subcommand": "review",
+        "options": {
+          "--branch": "feat/a"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx review .",
+      "expected": null
+    },
+    {
+      "command": "bbx consult . --prompt-text demo",
+      "expected": {
+        "subcommand": "consult",
+        "options": {
+          "--prompt-text": "demo"
+        },
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx gc .",
+      "expected": {
+        "subcommand": "gc",
+        "options": {},
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx gc . extra",
+      "expected": null
+    },
+    {
+      "command": "bbx status ''",
+      "expected": null
+    },
+    {
+      "command": "bbx status --unknown",
+      "expected": null
+    },
+    {
+      "command": "bbx invalid",
+      "expected": null
+    },
+    {
+      "command": "bbx status | cat",
+      "expected": null
+    },
+    {
+      "command": "bbx status > result",
+      "expected": null
+    },
+    {
+      "command": "A=1 bbx status .",
+      "expected": {
+        "subcommand": "status",
+        "options": {},
+        "positionals": [
+          "."
+        ],
+        "repo_path": "/example"
+      }
+    },
+    {
+      "command": "bbx status $PATH",
+      "expected": null
+    },
+    {
+      "command": "other status .",
+      "expected": null
+    }
+  ]
+}
