@@ -1,0 +1,81 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "git merge --ff-only topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --no-edit --no-ff --stat topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --no-ff --commit --no-commit topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --ff-only --no-ff topic",
+      "confirm": true
+    },
+    {
+      "command": "git merge --no-ff --ff-only topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --no-edit -m message topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge -mtext topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --message=text topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --abort",
+      "confirm": false
+    },
+    {
+      "command": "git merge --quit",
+      "confirm": false
+    },
+    {
+      "command": "git merge --continue",
+      "confirm": true
+    },
+    {
+      "command": "env GIT_EDITOR=: git merge --continue",
+      "confirm": false
+    },
+    {
+      "command": "git merge --unknown topic",
+      "confirm": true
+    },
+    {
+      "command": "git merge topic",
+      "confirm": true
+    },
+    {
+      "command": "git merge -m",
+      "confirm": true
+    },
+    {
+      "command": "git merge --ff-only -- topic",
+      "confirm": false
+    },
+    {
+      "command": "git merge --ff-only a b",
+      "confirm": true
+    },
+    {
+      "command": "git merge --ff-only",
+      "confirm": true
+    },
+    {
+      "command": "git --namespace test merge --ff-only topic",
+      "confirm": true
+    }
+  ]
+}
