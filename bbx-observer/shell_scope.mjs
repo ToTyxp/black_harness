@@ -179,7 +179,8 @@ function inspectGit(args, seg) {
   }
   const verb = args[i++]?.value;
   if (!Object.hasOwn(gitFlags, verb)) return false;
-  let end = false, listBranches = false;
+  let end = false, listBranches = false, recursive = false;
+  const operands = [];
   for (; i < args.length; i++) {
     const word = args[i], v = word.value;
     if (!pathWord(word) || /^--(?:no-index|ext-diff|textconv)(?:=|$)/.test(v)) return false;
@@ -187,12 +188,16 @@ function inspectGit(args, seg) {
     if (!end && v.startsWith('-')) {
       if (!gitFlags[verb].test(v)) return false;
       if (verb === 'branch' && (v === '--list' || /^-[arlv]*l[arlv]*$/.test(v))) listBranches = true;
+      if (verb === 'ls-files' && (v === '--others' || /^-[csdomutz]*o[csdomutz]*$/.test(v))) recursive = true;
       continue;
     }
     if (verb === 'branch' && !listBranches) return false;
     if (v.startsWith(':') || /[*?[\]]/.test(v)) return false;
-    seg.readOps.push(pathValue(word));
+    operands.push(pathValue(word));
   }
+  const bucket = recursive ? seg.recursiveReadOps : seg.readOps;
+  for (const operand of operands) bucket.push(operand);
+  if (recursive && !operands.length) seg.recursiveReadOps.push('.');
   return true;
 }
 
@@ -267,7 +272,11 @@ export function inspectShellSegments(line) {
       const word = { raw: token.raw, ...decodeShellWord(token.raw) };
       all.push(word);
       if (!token.redirect) { words.push(word); continue; }
-      if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) { valid = false; continue; }
+      if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) {
+        valid = false;
+        word.badRedirect = true;
+        continue;
+      }
       const bucket = token.redirect === '<' ? seg.shellOps.readOps : seg.shellOps.writeOps;
       bucket.push(pathValue(word));
       word.consumed = true;
@@ -283,7 +292,10 @@ export function inspectShellSegments(line) {
     if (direct && (commands.length !== 1 || cmd.separator || words.length !== all.length || !words.every(plain))) valid = false;
     if (!valid || !recognized) {
       unverified = true;
-      collectEvidence(all.filter(word => !word.consumed), seg);
+      const evidenceWords = recognized
+        ? all.filter(word => word.badRedirect)
+        : all.filter(word => !word.consumed);
+      if (evidenceWords.length) collectEvidence(evidenceWords, seg);
     }
     // Literal BBX argv is validated by cliTool against its own command contract.
     if (!direct || !valid) segments.push(seg);
