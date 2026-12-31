@@ -685,9 +685,10 @@ export function resolvePhysicalPath(rawTarget, memo = new Map(), maxLinks = 40) 
   let pending = memo.get(key);
   if (!pending) {
     pending = (async () => {
+      const trailingSlash = rawTarget.length > 1 && rawTarget.endsWith('/');
       const queue = rawTarget.split('/').filter(part => part.length > 0 && part !== '.')
         .map(part => ({ part, fromLink: false }));
-      let current = '/', existingAnc = '/', links = 0, missingDepth = 0, isDirectory = true;
+      let current = '/', existingAnc = '/', links = 0, missingDepth = 0, isDirectory = true, traversedMissing = false;
       const callerDotDotHops = [];
       const allDotDotAncs = [];
       while (queue.length > 0) {
@@ -696,7 +697,7 @@ export function resolvePhysicalPath(rawTarget, memo = new Map(), maxLinks = 40) 
           const prev = current;
           const prevAnc = existingAnc;
           current = dirname(current);
-          if (missingDepth > 0) missingDepth--;
+          if (missingDepth > 0) { traversedMissing = true; missingDepth--; }
           else { existingAnc = current; isDirectory = true; }
           allDotDotAncs.push(prevAnc, existingAnc);
           if (!fromLink) {
@@ -751,6 +752,8 @@ export function resolvePhysicalPath(rawTarget, memo = new Map(), maxLinks = 40) 
         lexicalPath: resolve(rawTarget),
         missing: missingDepth > 0,
         isDirectory: missingDepth === 0 && isDirectory,
+        traversedMissing,
+        invalidTrailingSlash: missingDepth === 0 && trailingSlash && !isDirectory,
         callerDotDotHops,
         allDotDotAncs,
         hadSymlink: links > 0,

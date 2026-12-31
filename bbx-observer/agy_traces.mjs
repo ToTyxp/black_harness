@@ -860,7 +860,11 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     if (!walked.ok) return { ok: false, unverified: true, conflict: false };
     const owned = await ownsTarget(rawPath, allowReadGuidance);
     if (!owned) return { ok: false, unverified: false, conflict: true };
-    return { ok: true, physicalPath: walked.physicalPath, lexicalPath: walked.lexicalPath, missing: walked.missing, isDirectory: walked.isDirectory };
+    return {
+      ok: true, physicalPath: walked.physicalPath, lexicalPath: walked.lexicalPath,
+      missing: walked.missing, isDirectory: walked.isDirectory,
+      traversedMissing: walked.traversedMissing, invalidTrailingSlash: walked.invalidTrailingSlash,
+    };
   };
   const recursiveCachePrefix = target => target.startsWith(runtimeRoots.brain + '/')
     ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);

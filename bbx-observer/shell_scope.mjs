@@ -350,16 +350,22 @@ export async function evaluateShellCalls({
   };
   const advance = async (value, base, { physical = false, git = false }) => {
     const path = resolveOperand(value, base, homeRoot);
-    if (!path || safePseudoDevices.has(path)) { unverified = true; return { ok: false, next: null, missing: false, isDirectory: false }; }
-    const checked = await verifyTargetPath(path, false);
-    const ok = apply(checked);
+    if (!path || safePseudoDevices.has(path)) {
+      unverified = true;
+      return { ok: false, next: null, missing: false, isDirectory: false, traversedMissing: false, invalidTrailingSlash: false };
+    }
+    const checked = await verifyTargetPath(path, false), ok = apply(checked);
+    const meta = {
+      missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory),
+      traversedMissing: Boolean(checked.traversedMissing), invalidTrailingSlash: Boolean(checked.invalidTrailingSlash),
+    };
     if (!git && /(?:^|\/)\.\.(?:\/|$)/.test(value)) {
       const logical = await verifyTargetPath(resolve(path), false);
-      if (!apply(logical) || !ok) return { ok: false, next: null, missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
-      if (logical.physicalPath !== checked.physicalPath) { unverified = true; return { ok: false, next: null, missing: false, isDirectory: false }; }
+      if (!apply(logical) || !ok) return { ok: false, next: null, ...meta };
+      if (logical.physicalPath !== checked.physicalPath) { unverified = true; return { ok: false, next: null, ...meta }; }
     }
-    if (!ok) return { ok: false, next: null, missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
-    return { ok: true, next: git || physical ? checked.physicalPath : resolve(path), missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
+    if (!ok) return { ok: false, next: null, ...meta };
+    return { ok: true, next: git || physical ? checked.physicalPath : resolve(path), ...meta };
   };
   for (const call of shellCalls) {
     if (call.unverified || call.explicitCwdUnverified) unverified = true;
@@ -367,20 +373,21 @@ export async function evaluateShellCalls({
     if (!initialCwd) unverified = true;
     else apply(await verifyTargetPath(initialCwd, false));
     const maxCwds = 16;
-    const cap = set => {
+    let cwds = new Set([initialCwd]), fallthrough = new Set(), orTrue = new Set(), shortCircuited = false, fallthroughOverflow = false;
+    const cap = (set, { deferOverflow = false } = {}) => {
       if (set.size <= maxCwds) return set;
-      unverified = true;
+      if (deferOverflow) fallthroughOverflow = true;
+      else unverified = true;
       const kept = initialCwd && set.has(initialCwd)
         ? [initialCwd, ...[...set].filter(c => c !== initialCwd).slice(0, maxCwds - 1)] : [...set].slice(0, maxCwds);
       return new Set(kept);
     };
-    const addAll = (target, src) => { for (const v of src) target.add(v); return cap(target); };
-    let cwds = new Set([initialCwd]), fallthrough = new Set(), orTrue = new Set(), shortCircuited = false;
+    const addAll = (target, src, opts) => { for (const v of src) target.add(v); return cap(target, opts); };
     const cwdStack = [];
     for (const seg of call.segments ?? []) {
       for (let k = 0; k < (seg.openParens ?? 0); k++) {
-        cwdStack.push({ cwds: new Set(cwds), fallthrough: new Set(fallthrough), orTrue: new Set(orTrue), shortCircuited });
-        fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
+        cwdStack.push({ cwds: new Set(cwds), fallthrough: new Set(fallthrough), orTrue: new Set(orTrue), shortCircuited, fallthroughOverflow });
+        fallthrough = new Set(); orTrue = new Set(); shortCircuited = false; fallthroughOverflow = false;
       }
       let okCwds = new Set(), failCwds = new Set();
       if (!shortCircuited) {
@@ -393,66 +400,60 @@ export async function evaluateShellCalls({
             if (!path) { unverified = true; redirUncertain = true; return; }
             const checked = await verifyTargetPath(path, !isWrite);
             if (!apply(checked)) { redirUncertain = true; return; }
-            if (isWrite ? (!checked.missing && checked.isDirectory) : checked.missing) {
-              unverified = true; redirFail = true;
-            } else if (isWrite ? checked.missing : checked.isDirectory) {
-              unverified = true; redirUncertain = true;
-            }
+            if (checked.invalidTrailingSlash || checked.traversedMissing ||
+                (isWrite ? (!checked.missing && checked.isDirectory) : checked.missing)) { unverified = true; redirFail = true; }
+            else if (isWrite ? checked.missing : checked.isDirectory) { unverified = true; redirUncertain = true; }
           };
           for (const path of seg.shellOps.readOps) await checkRedir(path, false);
           for (const path of seg.shellOps.writeOps) await checkRedir(path, true);
           let base = c;
           for (const dir of seg.gitDirs) {
             const g = await advance(dir.path, base, { git: true });
-            if (g.ok && !g.missing && g.isDirectory === false) unverified = true;
+            if ((g.ok && !g.missing && g.isDirectory === false) || g.traversedMissing || g.invalidTrailingSlash) unverified = true;
             base = g.next;
           }
           for (const path of seg.readOps) await check(path, base, 'read');
           for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
           for (const path of seg.globDirs) await check(path, base, 'glob');
           if (seg.cdTarget === undefined) {
+            const hasRedir = seg.shellOps.readOps.length > 0 || seg.shellOps.writeOps.length > 0;
             if (!redirFail && !seg.isFalse) okCwds.add(c);
-            if (redirFail || redirUncertain || !seg.alwaysOk) failCwds.add(c);
+            if (redirFail || redirUncertain || hasRedir || !seg.alwaysOk) failCwds.add(c);
           } else {
             const res = await advance(seg.cdTarget, c, { physical: seg.cdPhysical });
-            if (redirFail) failCwds.add(c);
-            else if (seg.pipeIsolated) { okCwds.add(c); failCwds.add(c); }
-            else if (!res.ok) failCwds.add(c);
-            else if (!res.missing && !res.isDirectory) { unverified = true; failCwds.add(c); }
-            else if (res.missing) {
-              okCwds.add(res.next); failCwds.add(c);
-              if (seg.separator !== '&&') unverified = true;
-            } else {
-              okCwds.add(res.next);
-              if (redirUncertain) failCwds.add(c);
-            }
+            failCwds.add(c);
+            if (redirFail || !res.ok || (!res.missing && !res.isDirectory) ||
+                res.invalidTrailingSlash || (seg.cdPhysical && res.traversedMissing)) unverified = true;
+            else if (seg.pipeIsolated) okCwds.add(c);
+            else if (res.missing) { okCwds.add(res.next); if (seg.separator !== '&&') unverified = true; }
+            else { if (res.traversedMissing) unverified = true; okCwds.add(res.next); }
           }
         }
       }
       if (seg.closeParens) {
         for (let k = 0; k < seg.closeParens; k++) {
-          if (!cwdStack.length) { unverified = true; cwds = new Set([null]); fallthrough = new Set(); orTrue = new Set(); shortCircuited = false; }
-          else ({ cwds, fallthrough, orTrue, shortCircuited } = cwdStack.pop());
+          if (!cwdStack.length) { unverified = true; cwds = new Set([null]); fallthrough = new Set(); orTrue = new Set(); shortCircuited = false; fallthroughOverflow = false; }
+          else ({ cwds, fallthrough, orTrue, shortCircuited, fallthroughOverflow } = cwdStack.pop());
         }
-        if (seg.separator === ';' || seg.separator === '\n' || seg.separator === '') {
-          cwds = addAll(addAll(cwds, fallthrough), orTrue);
-          fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
+        if (seg.separator === ';' || seg.separator === '\n') {
+          if (fallthroughOverflow) unverified = true;
+          cwds = addAll(addAll(cwds, fallthrough), orTrue); fallthrough = new Set(); fallthroughOverflow = false; orTrue = new Set(); shortCircuited = false;
         }
         continue;
       }
       if (seg.separator === '&&') {
         if (!shortCircuited) {
-          fallthrough = addAll(fallthrough, failCwds);
+          fallthrough = addAll(fallthrough, failCwds, { deferOverflow: true });
           cwds = addAll(okCwds, orTrue); orTrue = new Set();
           if (!cwds.size) shortCircuited = true;
         }
       } else if (seg.separator === '||') {
         orTrue = addAll(orTrue, okCwds);
-        if (shortCircuited) { cwds = cap(fallthrough); fallthrough = new Set(); shortCircuited = false; }
+        if (shortCircuited) { if (fallthroughOverflow) unverified = true; cwds = cap(fallthrough); fallthrough = new Set(); fallthroughOverflow = false; shortCircuited = false; }
         else cwds = cap(failCwds);
-      } else {
-        cwds = addAll(addAll(addAll(okCwds, failCwds), fallthrough), orTrue);
-        fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
+      } else if (seg.separator) {
+        if (fallthroughOverflow) unverified = true;
+        cwds = addAll(addAll(addAll(okCwds, failCwds), fallthrough), orTrue); fallthrough = new Set(); fallthroughOverflow = false; orTrue = new Set(); shortCircuited = false;
       }
       if (!shortCircuited && !cwds.size) cwds.add(null);
     }

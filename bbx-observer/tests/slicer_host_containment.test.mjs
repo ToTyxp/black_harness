@@ -188,7 +188,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   save(join(repo, 'README.md'), '# local readme');
   save(join(repo, 'packages/sub/index.mjs'), 'export const x = 1;');
   save(join(repo, 'packages/sub dir/local.json'), '{"ok":true}');
-  for (let i = 0; i < 9; i++) save(join(repo, `chain/d${i}/f.txt`), 'ok');
+  for (let i = 0; i < 20; i++) save(join(repo, `chain/d${i}/f.txt`), 'ok');
 
   // 2. Same-repo registered Git worktree nested inside repo
   const sameRepoWt = join(repo, 'worktrees-nested/child');
@@ -274,7 +274,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
             'test -f README.md && [ -d packages ] && echo EXISTS',
             'cat < README.md > /dev/null',
             'rg local < README.md',
-            'cd chain/d0 && cd ../d1 && cd ../d2 && cd ../d3 && cd ../d4 && cd ../d5 && cd ../d6 && cd ../d7 && cd ../d8 && cat f.txt && cd ../..',
+            'cd chain/d0 && ' + Array.from({ length: 19 }, (_, i) => `cd ../d${i + 1}`).join(' && ') + ' && cat f.txt && cd ../..',
           ].join(' && '),
         } },
         { id: 'c2', name: 'run_command', arguments: {
@@ -373,7 +373,6 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'grep -f../foreign-repo/secret.txt README.md',
     'rg -f../foreign-repo/secret.txt README.md',
     "grep -n 'escape-link.txt' ../foreign-repo/secret.txt packages/*/*.mjs",
-    'cd vendor || cat ../foreign-repo/secret.txt',
     'grep -fvendor/subrepo/nested-secret.txt README.md',
     'rg -fvendor/subrepo/nested-secret.txt README.md',
     "python3 <<< \"open('../foreign-repo/secret.txt')\"",
@@ -383,12 +382,13 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'rg -fescape-link.txt README.md',
     'env /usr/bin/python3 ../foreign-repo/secret.txt',
     'jq . "vendor/sub repo/secret.json"',
-    'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
-    'cd packages/sub || true; cat ../foreign-repo/secret.txt',
     'cd vendor && npm --prefix=subrepo test', 'cd vendor && yarn --cwd=subrepo test',
     'cd packages/sub > packages && cat index.mjs',
     'true > packages && cd packages/sub && cat index.mjs',
+    'git -C missing-dir/../packages/sub status',
+    'cd -P missing-dir/../packages/sub && cat index.mjs',
+    'cd packages/sub < README.md/ && cat index.mjs',
   ];
   const conflictingCommands = [
     'git ls-files --others -- vendor', 'git ls-files -o',
@@ -396,6 +396,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'rg local',
     'grep -R SECRET < README.md',
     'cd vendor | cat ../foreign-repo/secret.txt',
+    'cd vendor || cat ../foreign-repo/secret.txt',
+    'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
+    'cd packages/sub || true; cat ../foreign-repo/secret.txt',
     '(cd vendor); cat ../foreign-repo/secret.txt',
     'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat escape-link.txt',
     'cd vendor || true; cat subrepo/nested-secret.txt',
@@ -409,6 +412,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'echo ok > missing-dir/out.txt && cd packages/sub; cat escape-link.txt',
     'echo ok > packages && cd packages/sub; cat escape-link.txt',
     'pwd < missing.txt && cd packages/sub; cat escape-link.txt',
+    'cd packages/sub < README.md/; cat escape-link.txt',
+    'cd packages/sub > missing-dir/../README.md; cat escape-link.txt',
+    'cd -P missing-dir/../packages/sub; cat escape-link.txt',
+    'cd -L missing-dir/../packages/sub; cat escape-link.txt',
   ];
   for (const [badCall, expectConflict] of [
     ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, false]),
