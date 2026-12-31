@@ -1,0 +1,363 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": {
+        "branch": "feat/demo",
+        "cleanup": false,
+        "repo": "/repo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "command": "merge-main",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "target_ref": "refs/heads/feat/demo",
+          "instance_id": "i",
+          "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "run_ids": [
+            "r"
+          ],
+          "slice_dispositions": {
+            "r": {
+              "s": "engine_landed"
+            }
+          },
+          "dest_ref": "refs/heads/main",
+          "merge_record": "record",
+          "hotspot_advisories": []
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "merge_main",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": {
+            "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "branch": "feat/demo"
+          },
+          "idempotency_key": "merge_cli_6a1d4ad64b5ead4cc1992a3dc9c95c91e3b78de530f97536b7c0f293c7c46901",
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "dest_ref": "refs/heads/main",
+        "instance_id": "i",
+        "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merge_record": "record",
+        "run_ids": [
+          "r"
+        ],
+        "slice_dispositions": {
+          "r": {
+            "s": "engine_landed"
+          }
+        },
+        "target_ref": "refs/heads/feat/demo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "port_exit": 0
+    },
+    {
+      "args": {
+        "branch": "feat/demo",
+        "cleanup": true,
+        "repo": "/repo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "command": "merge-main",
+      "event_id": "merge-event",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "target_ref": "refs/heads/feat/demo",
+          "instance_id": "i",
+          "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "run_ids": [
+            "r"
+          ],
+          "slice_dispositions": {
+            "r": {
+              "s": "engine_landed"
+            }
+          },
+          "dest_ref": "refs/heads/main",
+          "merge_record": "record",
+          "timing": {
+            "child_gate_ms": 15,
+            "merge_construct_ms": 9,
+            "cas_checkout_ms": 5
+          },
+          "takeover": false,
+          "hotspot_advisories": [
+            "large"
+          ],
+          "preflight_event_id": "merge-event"
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "merge_main",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": {
+            "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "branch": "feat/demo"
+          },
+          "idempotency_key": "merge_cli_6a1d4ad64b5ead4cc1992a3dc9c95c91e3b78de530f97536b7c0f293c7c46901",
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "dest_ref": "refs/heads/main",
+        "hotspot_advisories": [
+          "large"
+        ],
+        "instance_id": "i",
+        "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merge_record": "record",
+        "run_ids": [
+          "r"
+        ],
+        "slice_dispositions": {
+          "r": {
+            "s": "engine_landed"
+          }
+        },
+        "takeover": false,
+        "target_ref": "refs/heads/feat/demo",
+        "timing": {
+          "cas_checkout_ms": 5,
+          "child_gate_ms": 15,
+          "merge_construct_ms": 9
+        },
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "port_exit": 0
+    },
+    {
+      "args": {
+        "branch": "feat/demo",
+        "cleanup": false,
+        "repo": "/repo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "command": "merge-branch",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "target_ref": "refs/heads/feat/demo",
+          "instance_id": "i",
+          "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "run_ids": [
+            "r"
+          ],
+          "slice_dispositions": {
+            "r": {
+              "s": "engine_landed"
+            }
+          },
+          "dest_ref": "refs/heads/main",
+          "merge_record": "record",
+          "hotspot_advisories": []
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "merge_branch",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "dest_ref": "refs/heads/main",
+        "instance_id": "i",
+        "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merge_record": "record",
+        "run_ids": [
+          "r"
+        ],
+        "slice_dispositions": {
+          "r": {
+            "s": "engine_landed"
+          }
+        },
+        "target_ref": "refs/heads/feat/demo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "port_exit": 0
+    },
+    {
+      "args": {
+        "branch": "feat/demo",
+        "cleanup": true,
+        "repo": "/repo",
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "command": "merge-branch",
+      "event_id": "merge-event",
+      "expected": {
+        "receipt": {
+          "ok": true,
+          "target_ref": "refs/heads/feat/demo",
+          "instance_id": "i",
+          "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "run_ids": [
+            "r"
+          ],
+          "slice_dispositions": {
+            "r": {
+              "s": "engine_landed"
+            }
+          },
+          "dest_ref": "refs/heads/feat/parent",
+          "merge_record": "record",
+          "parent_instance_id": "p",
+          "merged_child": {
+            "child_ref": "refs/heads/feat/demo",
+            "instance_id": "i",
+            "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "parent_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parent_after": "cccccccccccccccccccccccccccccccccccccccc",
+            "changed_files": [
+              "src/a.go"
+            ],
+            "merge_parents": [
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ]
+          },
+          "timing": {
+            "child_gate_ms": 15,
+            "merge_construct_ms": 9,
+            "cas_checkout_ms": 5
+          },
+          "delegation_id": "d",
+          "delegation_generation": 2,
+          "takeover": false,
+          "hotspot_advisories": [
+            "large"
+          ],
+          "parent_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "preflight_event_id": "merge-event"
+        },
+        "exit": 0,
+        "event": {
+          "component": "worktree_occ",
+          "action": "merge_branch",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": null
+      },
+      "port": {
+        "delegation_generation": 2,
+        "delegation_id": "d",
+        "dest_ref": "refs/heads/feat/parent",
+        "hotspot_advisories": [
+          "large"
+        ],
+        "instance_id": "i",
+        "main_after": "cccccccccccccccccccccccccccccccccccccccc",
+        "main_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merge_record": "record",
+        "merged_child": {
+          "changed_files": [
+            "src/a.go"
+          ],
+          "child_ref": "refs/heads/feat/demo",
+          "instance_id": "i",
+          "merge_parents": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ],
+          "parent_after": "cccccccccccccccccccccccccccccccccccccccc",
+          "parent_before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "parent_instance_id": "p",
+        "run_ids": [
+          "r"
+        ],
+        "slice_dispositions": {
+          "r": {
+            "s": "engine_landed"
+          }
+        },
+        "takeover": false,
+        "target_ref": "refs/heads/feat/demo",
+        "timing": {
+          "cas_checkout_ms": 5,
+          "child_gate_ms": 15,
+          "merge_construct_ms": 9
+        },
+        "verified_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "port_exit": 0
+    }
+  ],
+  "source": "assembly.bbx_cli handler via frozen ports (duration_ms normalized separately)"
+}
