@@ -1,0 +1,157 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "flag": "--max-attempts",
+      "raw": "2",
+      "value": 2,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "-1",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--max-attempts requires a positive integer"
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "0",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--max-attempts requires a positive integer"
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": " 4 ",
+      "value": 4,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "+9",
+      "value": 9,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "3_7",
+      "value": 37,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "\uff19",
+      "value": 9,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "1.0",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--max-attempts requires a positive integer"
+    },
+    {
+      "flag": "--max-attempts",
+      "raw": "1_",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--max-attempts requires a positive integer"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "0",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "+4.25",
+      "value": 4.25,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "1e-5",
+      "value": 1e-05,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "inf",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "NaN",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "1e400",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "1_4",
+      "value": 14.0,
+      "status": 0,
+      "code": "",
+      "error": ""
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "nan",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "-0.3",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    },
+    {
+      "flag": "--deadline-ts",
+      "raw": "0x20",
+      "value": null,
+      "status": 2,
+      "code": "INVALID_ARGUMENTS",
+      "error": "--deadline-ts requires a positive finite timestamp"
+    }
+  ]
+}

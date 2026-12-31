@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cli",
+  "suite": "cli-and-protocol",
+  "source": [
+    "assembly/bbx_cli.py"
+  ],
+  "fixture": "tests/fixtures/clilimits.json",
+  "contract": "TestLimitContract",
+  "integration": "tests/integration/clilimits_test.go"
+}
