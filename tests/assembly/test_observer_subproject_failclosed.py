@@ -188,7 +188,8 @@ class OutputGuidanceTests(unittest.TestCase):
         self.assertTrue(callable(parser))
         self._paragraph(workflows, 'bbx status <repo>', '--branch')
         self._paragraph(workflows, 'bbx status <repo>', '--history')
-        self._paragraph(workflows, '`branch`', '`run_id`', '`probe`', '`stats`', '互斥', '末轮', 'history=true')
+        self._paragraph(workflows, '`branch`', '`run_id`', '`probe=true`', '`stats=true`',
+                        '互斥', '末轮', 'history=true')
         self._paragraph(workflows, '`tickets`', '`lease_id`', '`slice_id`', '`branch`', '`instance_id`', '`state`')
         self._paragraph(workflows, 'bbx_exec', '`out`', '`raw_text`')
         self._paragraph(workflows, 'bbx_consult', '`out`', '`partial_out`')

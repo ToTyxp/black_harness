@@ -21,7 +21,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 2. 低成本只读探路
 
-有 `plan` 时只读计划或用 `bbx_status(repo, branch=branch)` 点查本支，最多核对 1 次目录或接口签名，随即派 `bbx_submit`。禁通读单测或用 `git show` 翻历史。
+有 `plan` 时只读计划或用 `bbx_status(repo, branch=branch)` 点查本支，最多做 1 次目录或接口签名核对，随即派 `bbx_submit`。禁通读单测或用 `git show` 翻历史。
 
 无 `plan` 且任务模糊时，用 `read_file` 定点查主仓公开契约，Git 只读查询使用 `git --no-optional-locks`。广域或跨模块摸底交给 `bbx_exec(repo, sandbox="readonly", multi_agent=True, prompt_text="<exploration_question>")`。
 
@@ -29,9 +29,9 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 `bbx_submit` 继承快照与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 和聚焦 `verify_cmd`，锁定回归用例后复用同一完整测试标识。单片用 `allow` 声明排他写范围 `X`，`read_pins` 固定读集，`context_refs` 传相对路径或 `path:start-end`（从 1 起，含两端）。同号原参重试，异参报 `REQUEST_CONFLICT`。
 
-单批至多 4 片并行，每支仅一名 `bbx_wait` 吸纳者。保存 `request_id`、`run_id` 与 `tickets`。等待传 `repo`、`branch`，`lease_ids` 可限票。超时或断连凭原票续等，禁换号。
+单批至多 4 片并行，每条目标分支只设一名 `bbx_wait` 吸纳者。保存 `request_id`、`run_id` 与 `tickets`。等待传 `repo`、`branch`，`lease_ids` 可限票，`timeout_sec` 默认 540 秒。超时或断连凭原票续等，禁换号。
 
-`UNKNOWN` 保留写占位，记录 `pool_instance_id`、`thread_id`、`turn_id`。`bbx_abort` 传 `repo`、`branch`、单个 `lease_id`。全部已执行子回合获池端停止确认或外部 `binding` 核验前禁释锁、重派或复用工作区。
+`bbx_abort` 传 `repo`、`branch`、单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，禁止释锁、重派或复用工作区。记录 `pool_instance_id`、`thread_id`、`turn_id`，解封须全部已执行子回合获池端停止确认或外部 `binding` 核验。
 
 每波合流后从本支新 HEAD 派下一波。
 
@@ -51,7 +51,7 @@ MCP 传扁平 `slices`，各填 `slice_id` 和 `scope.allowed`。CLI 用单条�
 - 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
-常规派工按需用 `read_file` 查 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 的 `bbx_submit`、`bbx_wait`、`bbx_review` Schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，查 `bbx_delegate` 与 `bbx_merge_branch` 评估委派。恢复见[手册](../rules/WORKFLOWS.md)。
+常规派工只按需用 `read_file` 读取 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 中 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派。恢复见[手册](../rules/WORKFLOWS.md)。
 
 优先用 `call_mcp_tool`（`ServerName="bbx-runtime_bbx"`）；无 MCP 时直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`（禁前置 `cd`）。普通 Shell 限只读检查、Git 与 `child_wt` 薄操作，须前置 `cd "<child_wt>" && ...` 或 `git -C "<路径>"`，严禁宿主裸跑 `python3`/`make`。
 
