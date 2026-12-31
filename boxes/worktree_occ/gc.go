@@ -65,7 +65,7 @@ func (out gcReport) collectRepository(repo string, s *State, apply bool, ids []s
 			release = func() { f.Close() }
 		}
 	}
-	runs, err := Runs(s)
+	runs, err := gcRuns(s)
 	if err != nil {
 		if release != nil {
 			release()

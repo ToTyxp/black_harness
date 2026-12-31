@@ -58,17 +58,13 @@ func (v gcOwnership) gcPlan(runs []map[string]any, ids []string) (gcPlan, error)
 // before touching refs, the run archive, or any lock associated with a run.
 func (p gcPlan) recheck(repo string, state *State, before gcOwnership) error {
 	main, e1 := RefOID(repo, vocab.MainRef)
-	receipts, e2 := state.Records(vocab.MergesSubdir)
+	after, e2 := gcReceipts(state)
 	pending, e3 := gcPending(state)
-	runs, e4 := Runs(state)
+	runs, e4 := gcRuns(state)
 	if err := errors.Join(e1, e2, e3, e4); err != nil {
 		return err
 	}
-	after := map[string]map[string]any{}
 	current := map[string][]map[string]any{}
-	for _, row := range receipts {
-		after[row["instance_id"].(string)] = row
-	}
 	for _, row := range pending {
 		p.changed[row["instance_id"].(string)] = true
 	}

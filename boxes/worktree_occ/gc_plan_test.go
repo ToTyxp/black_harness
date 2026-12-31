@@ -1,6 +1,7 @@
 package worktree_occ
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,7 +59,7 @@ func TestGCPlanDrift(t *testing.T) {
 	cowOK(t, err)
 	receipt := filepath.Join(s.Root, vocab.MergesSubdir)
 	writeGCFile(t, filepath.Join(receipt, ".new.pending"), `{"instance_id":"inst_done"}`)
-	writeGCFile(t, filepath.Join(receipt, "merged.json"), `{"instance_id":"inst_done","target_ref":"refs/heads/a"}`)
+	cowOK(t, WriteJSON(filepath.Join(receipt, "merged.json"), map[string]any{"instance_id": "inst_done", "target_ref": "refs/heads/a", "main_after": v.main}))
 	cowOK(t, p.recheck(repo, s, v))
 	if p.settled["done"] || p.cleared["inst_done"] || p.owners[PreparedRef(runs[0])].disposed {
 		t.Fatal("stale ownership survived")
@@ -106,5 +107,44 @@ func TestGCPlanArchives(t *testing.T) {
 	runs[0]["slices"] = map[string]any{"s": map[string]any{"slice_id": "other"}}
 	if _, err := v.gcPlan(runs, nil); err == nil {
 		t.Fatal("bad slice accepted")
+	}
+}
+
+func TestGCRecheckBrokenIdentities(t *testing.T) {
+	repo, s, v, runs := gcPlanInput(t)
+	p, err := v.gcPlan(runs, nil)
+	cowOK(t, err)
+	const ref = "refs/bbx/retain"
+	cowOK(t, PublishRef(repo, ref, v.main))
+	for _, tc := range []struct{ dir, name, code string }{
+		{vocab.MergesSubdir, ".unknown.pending", "MERGE_RECORD_CONFLICT"},
+		{vocab.MergesSubdir, "unknown.json", "MERGE_RECORD_CONFLICT"},
+		{vocab.RunLocksSubdir, "unknown.json", "RUN_CHANGED"},
+	} {
+		path := filepath.Join(s.Root, tc.dir, tc.name)
+		for _, value := range []any{nil, "", 23} {
+			row := map[string]any{"target_ref": "refs/heads/unknown", "main_after": v.main, "run_id": "unknown", "slices": map[string]any{}}
+			if value != nil {
+				row["instance_id"] = value
+			}
+			cowOK(t, WriteJSON(path, row))
+			var domain *vocab.BbxError
+			err := newGCReport().collectInventory(repo, s, s.Locks(), v, p, runs, nil, true)
+			if !errors.As(err, &domain) || domain.Code != tc.code {
+				t.Fatalf("bad identity %v in %s: %v", value, tc.name, err)
+			}
+			if got, err := RefOID(repo, ref); err != nil || got != v.main {
+				t.Fatalf("removed unrelated ref: %s %v", got, err)
+			}
+		}
+		cowOK(t, os.Remove(path))
+	}
+	writeGCFile(t, filepath.Join(s.Root, vocab.MergesSubdir, "corrupt.json"), "{")
+	if _, err := gcReceipts(s); err == nil {
+		t.Fatal("corrupt receipt ignored")
+	}
+	cowOK(t, WriteJSON(filepath.Join(s.Root, vocab.RunLocksSubdir, "broken.json"), map[string]any{"run_id": "broken", "instance_id": "instance", "target_ref": vocab.MainRef, "slices": map[string]any{"x": false}}))
+	if _, err := gcRuns(s); err == nil {
+		t.Fatal("corrupt slice record accepted")
 	}
 }

@@ -93,7 +93,7 @@ func gcPendingRegistration(state *State) (string, error) {
 }
 
 func gcActive(repo string, s *State) (map[string]bool, error) {
-	runs, err := Runs(s)
+	runs, err := gcRuns(s)
 	if err != nil {
 		return nil, err
 	}
