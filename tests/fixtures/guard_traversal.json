@@ -1,0 +1,86 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "/r",
+      "contained": true,
+      "child": false,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/a/../b",
+      "contained": true,
+      "child": true,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/../r/back",
+      "contained": false,
+      "child": false,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/protected/../a",
+      "contained": true,
+      "child": true,
+      "protected": true,
+      "slice": false,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/file",
+      "contained": true,
+      "child": true,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/.bbx-worktrees-a/x",
+      "contained": true,
+      "child": true,
+      "protected": false,
+      "slice": false,
+      "store": true,
+      "archive": false
+    },
+    {
+      "raw": "/r/wt-x",
+      "contained": true,
+      "child": true,
+      "protected": false,
+      "slice": true,
+      "store": false,
+      "archive": false
+    },
+    {
+      "raw": "/r/bbx-reviews/new",
+      "contained": true,
+      "child": true,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": true
+    },
+    {
+      "raw": "/repo/file",
+      "contained": false,
+      "child": false,
+      "protected": false,
+      "slice": false,
+      "store": false,
+      "archive": false
+    }
+  ]
+}
