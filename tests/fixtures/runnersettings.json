@@ -1,0 +1,25 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "policy": {
+        "profile_name": "test",
+        "policy_id": "id",
+        "role": "exec",
+        "sandbox": "readonly",
+        "cwd": "/repo",
+        "repo": "/repo",
+        "turn_tmp": null,
+        "filesystem": {},
+        "writable_roots": [],
+        "denied_roots": [],
+        "network_access": false,
+        "env_set": {},
+        "git_dir_access": "read",
+        "allow_git_write": false,
+        "allow_jj": false
+      },
+      "instructions": "Follow the task instructions and report the outcome accurately."
+    }
+  ]
+}

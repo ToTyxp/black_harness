@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/settings",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/_settings.py"
+  ],
+  "fixture": "tests/fixtures/runnersettings.json",
+  "contract": "TestThreadSettings",
+  "integration": "tests/integration/runnersettings_test.go"
+}
