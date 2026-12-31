@@ -544,6 +544,9 @@ class WorktreeOccPort(Protocol):
         repo: Path,
         run_id: Optional[str] = None,
         slice_id: Optional[str] = None,
+        *,
+        branch: Optional[str] = None,
+        include_history: bool = True,
     ) -> Mapping[str, Any]: ...
 
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]: ...
