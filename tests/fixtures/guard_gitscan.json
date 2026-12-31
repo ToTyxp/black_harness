@@ -1,0 +1,125 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [
+        "--no-pager",
+        "-C",
+        "/work",
+        "-c",
+        "alias.a=b",
+        "--no-optional-locks",
+        "status",
+        "--short"
+      ],
+      "invocation": [
+        "status",
+        [
+          "--short"
+        ],
+        [
+          "--no-pager",
+          "-C",
+          "/work",
+          "-c",
+          "alias.a=b",
+          "--no-optional-locks"
+        ]
+      ],
+      "overrides": [
+        [
+          1,
+          "-C",
+          "/work"
+        ],
+        [
+          3,
+          "-c",
+          "alias.a=b"
+        ]
+      ]
+    },
+    {
+      "args": [
+        "--literal-pathspecs",
+        "-C",
+        "--no-pager",
+        "--work-tree"
+      ],
+      "invocation": [
+        "",
+        [],
+        [
+          "--literal-pathspecs",
+          "-C",
+          "--no-pager",
+          "--work-tree",
+          ""
+        ]
+      ],
+      "overrides": [
+        [
+          1,
+          "-C",
+          "--no-pager"
+        ],
+        [
+          3,
+          "--work-tree",
+          ""
+        ]
+      ]
+    },
+    {
+      "args": [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--namespace",
+        "x",
+        "diff"
+      ],
+      "invocation": [
+        "diff",
+        [],
+        [
+          "-c",
+          "core.hooksPath=/dev/null",
+          "--namespace",
+          "x"
+        ]
+      ],
+      "overrides": [
+        [
+          2,
+          "--namespace",
+          "x"
+        ]
+      ]
+    },
+    {
+      "args": [
+        "show",
+        "-C",
+        "b"
+      ],
+      "invocation": [
+        "show",
+        [
+          "-C",
+          "b"
+        ],
+        []
+      ],
+      "overrides": []
+    },
+    {
+      "args": [],
+      "invocation": [
+        "",
+        [],
+        []
+      ],
+      "overrides": []
+    }
+  ]
+}
