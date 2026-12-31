@@ -1,0 +1,8 @@
+{
+ "package":"boxes/worktree_occ",
+ "suite":"occ-core",
+ "source":["boxes/worktree_occ/_group_bisect.py"],
+ "fixture":"tests/fixtures/occbisect.json",
+ "contract":"TestGroupBisectContract",
+ "integration":"tests/integration/occbisect_test.go"
+}

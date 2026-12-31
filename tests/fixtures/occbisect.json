@@ -1,0 +1,9 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "entry":"boxes.worktree_occ._group_bisect.evaluate_group",
+ "cases":[
+  {"command":"git ls-files","local":true,"exit":0,"paths":["base.txt"],"tail":"base.txt\n"},
+  {"command":"git rev-parse --verify refs/heads/missing","local":false,"exit":128,"paths":[],"class":"interaction_failure"},
+  {"command":"git rev-parse --verify refs/heads/missing","local":true,"exit":128,"paths":[],"class":"nondeterministic_command"}
+ ]
+}
