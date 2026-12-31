@@ -5,7 +5,7 @@ import { QueryError, agyDetailId, branch, commitOid, count, detailId, goalSummar
   positiveCount, shortText } from './projection.mjs';
 import { JsonlTailCursor, compileHostPathChecker, decode, hash, resolvePhysicalPath, resolveTrustedGuidanceRoots,
   roots, systemPath, verifyRecursiveDirectoryScope, verifyRepoAliases, withFile } from './vault.mjs';
-import { createTraceCaches, detailBuffer, embedded, fact, invalid, list, object, stamp } from './trace_common.mjs';
+import { createTraceCaches, detailBuffer, embedded, fact, invalid, list, object, stamp, tokens } from './trace_common.mjs';
 import { decodeShellWord, evaluateShellCalls, inspectShellSegments, joinRawPosix, splitShellCommands } from './shell_scope.mjs';
 
 const transcript = id => join(roots().brain, id, '.system_generated/logs/transcript.jsonl');
@@ -46,17 +46,6 @@ export async function headerAt(conv_id, caches = createTraceCaches()) {
     }
     return null;
   });
-}
-
-function tokens(data) {
-  const result = {};
-  for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens']) {
-    if (count(data?.[key]) != null) result[key] = data[key];
-  }
-  if (data && !Object.hasOwn(data, 'cached_input_tokens') && count(data.cache_read_tokens) != null) {
-    result.cached_input_tokens = data.cache_read_tokens;
-  }
-  return result;
 }
 
 function unquote(value) {
@@ -226,8 +215,10 @@ function cliTool(args) {
   const cwdInfo = extractExplicitCwd(args);
   if (cwdInfo.malformed) return null;
   const cwds = cwdInfo.cwd ? [cwdInfo.cwd] : [];
-  const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
-  if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
+  const rawLine = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
+  if (typeof rawLine !== 'string' || /[\x00-\x08\x0b-\x1f\x7f]/.test(rawLine)) return null;
+  const line = rawLine.trim();
+  if (!line) return null;
   const shellInfo = inspectShellSegments(line);
   const shell = {
     explicitCwd: cwdInfo.cwd ?? null,
@@ -245,7 +236,7 @@ function cliTool(args) {
     return shell.unverified ? attachMeta({ unverified: true }) : attachMeta({});
   }
   if (Object.hasOwn(args, 'repo')) return attachMeta({ unverified: true });
-  const cmds = splitShellCommands(line.trim());
+  const cmds = splitShellCommands(line);
   if (cmds.length !== 1) return attachMeta({ unverified: true });
   const [singleCmd] = cmds;
   if (!singleCmd.syntaxOk || singleCmd.separator !== '' || singleCmd.openParens > 0 ||

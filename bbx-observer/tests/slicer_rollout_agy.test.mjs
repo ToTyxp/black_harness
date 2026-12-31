@@ -349,7 +349,7 @@ test('detail buffer preserves chronological step order across head-to-tail bound
 
   // 2. cliTool supports single/double-quoted JSON array literals (--slices / --lease-ids) while rejecting unquoted brackets
   const cliPath = join(dir, '.gemini/antigravity/brain/cli-json/.system_generated/logs/transcript.jsonl');
-  save(cliPath, jsonl([
+  const cliRows = [
     lockRow,
     { type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), tool_calls: [{ name: 'run_command',
       args: { CommandLine: `bbx submit "${repo}" --branch feat/ui --request-id req1 --verify-cmd "npm test" --slices '[{"slice_id":"s1","scope":{"allowed":["src/**"]}}]'` } }] },
@@ -357,14 +357,29 @@ test('detail buffer preserves chronological step order across head-to-tail bound
     { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), tool_calls: [{ name: 'run_command',
       args: { CommandLine: `bbx wait "${repo}" --branch feat/ui --lease-ids '["l1"]'` } }] },
     { type: 'GENERIC', content: JSON.stringify({ timed_out: true, pending: ['l1'] }) },
-  ]));
-  const cliFacts = await ingestAgySteps('cli-json', {
-    repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
-    localIds: { runs: new Set(['r1']), leases: new Set(['l1']) },
-  }, caches);
+    { type: 'PLANNER_RESPONSE', step_index: 3, created_at: at(3), tool_calls: [{ name: 'run_command',
+      args: { CommandLine: `bbx status "${repo}"` } }] },
+  ];
+  async function ingestCli(suffix) {
+    const rows = cliRows.map(row => row.type !== 'PLANNER_RESPONSE' ? row : {
+      ...row, tool_calls: row.tool_calls.map(call => ({
+        ...call, args: { ...call.args, CommandLine: call.args.CommandLine + suffix },
+      })),
+    });
+    save(cliPath, jsonl(rows));
+    return ingestAgySteps('cli-json', {
+      repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo], [3, repo]]),
+      localIds: { runs: new Set(['r1']), leases: new Set(['l1']) },
+    }, createTraceCaches());
+  }
+  const cliFacts = await ingestCli('');
   assert.equal(cliFacts[0].payload.single_repo, true);
   assert.equal(cliFacts[0].payload.boundary_steps, undefined);
-  assert.deepEqual(cliFacts.slice(1).map(f => f.payload.tool_name), ['bbx_submit', 'bbx_wait']);
+  assert.deepEqual(cliFacts.slice(1).map(f => f.payload.tool_name), ['bbx_submit', 'bbx_wait', 'bbx_status']);
+  const newlineFacts = await ingestCli('\n');
+  assert.equal(newlineFacts[0].payload.single_repo, true);
+  assert.equal(newlineFacts[0].payload.boundary_steps, undefined);
+  assert.deepEqual(newlineFacts.slice(1).map(f => f.payload), cliFacts.slice(1).map(f => f.payload));
 });
 
 test('AGY invoke_subagent locks and explicit command Cwd/git -C targets enforce cross-repo prose revocation', async t => {
