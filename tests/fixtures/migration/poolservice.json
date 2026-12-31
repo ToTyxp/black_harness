@@ -1,0 +1,8 @@
+{
+ "package":"boxes/codex_runner/daemon",
+ "suite":"codex-runner",
+ "source":["boxes/codex_runner/daemon.py"],
+ "fixture":"tests/fixtures/poolservice.json",
+ "contract":"TestServiceBootstrap",
+ "integration":"tests/integration/poolservice_test.go"
+}
