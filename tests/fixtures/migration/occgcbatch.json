@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-gc",
+  "source": [
+    "boxes/worktree_occ/_gc.py"
+  ],
+  "fixture": "tests/fixtures/occgcbatch.json",
+  "contract": "TestGCBatchContract",
+  "integration": "tests/integration/occgcbatch_test.go"
+}

@@ -1,0 +1,62 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "oracle": "tests/contracts/test_occ_gc_legacy.py:test_stopped_attempt_and_cancelled_unbuilt_workspace_are_stable",
+  "cases": [
+    {
+      "item": {
+        "ready": false,
+        "rounds": [],
+        "lease": {
+          "state": "ABORTED"
+        }
+      },
+      "stable": true
+    },
+    {
+      "item": {
+        "ready": true,
+        "rounds": [
+          {
+            "state": "started",
+            "owner_pid": 123,
+            "ended_at": "stopped"
+          }
+        ],
+        "lease": {
+          "state": "ABORTED"
+        }
+      },
+      "stable": false
+    },
+    {
+      "item": {
+        "ready": true,
+        "rounds": [
+          {
+            "state": "started",
+            "ended_at": "stopped"
+          }
+        ],
+        "lease": {
+          "state": "ABORTED"
+        }
+      },
+      "stable": true
+    },
+    {
+      "item": {
+        "ready": true,
+        "rounds": [
+          {
+            "state": "started",
+            "ended_at": "stopped"
+          }
+        ],
+        "lease": {
+          "state": "UNKNOWN"
+        }
+      },
+      "stable": false
+    }
+  ]
+}
