@@ -1,0 +1,8 @@
+{
+ "package":"assembly/cli",
+ "suite":"cli-and-protocol",
+ "source":["assembly/bbx_cli.py"],
+ "fixture":"tests/fixtures/clirun.json",
+ "contract":"TestCLIDispatch",
+ "integration":"tests/integration/clirun_test.go"
+}

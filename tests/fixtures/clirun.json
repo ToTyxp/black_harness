@@ -1,0 +1,12 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {"handler":0,"receipt":{"ok":true,"sample":"fixed"},"exit":0},
+    {"handler":255,"receipt":{"ok":false,"sample":"fixed","exit_code":255},"exit":255},
+    {"handler":-1,"receipt":{"ok":false,"sample":"fixed","exit_code":255},"exit":255},
+    {"handler":256,"receipt":{"ok":false,"sample":"fixed","exit_code":1},"exit":1},
+    {"handler":259,"receipt":{"ok":false,"sample":"fixed","exit_code":3},"exit":3},
+    {"failure":"fixture failure","receipt":{"ok":false,"phase":"internal","code":"UNHANDLED_ERROR","error":"fixture failure","exit_code":1},"exit":1},
+    {"failure":"budget","receipt":{"ok":false,"phase":"budget","code":"BAD_LIMIT","error":"bad limit","preflight_event_id":"evt_20000101_abcdabcdabcd","exit_code":64},"exit":64}
+  ]
+}
