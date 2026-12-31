@@ -1,5 +1,8 @@
 package modelpolicy
 
+// Only the timeout lookup uses this level when exec delegates effort selection.
+const delegatedExecTimeoutEffort = "high"
+
 // DefaultJSON is the exact release policy from model-policy.json at 34b70c13.
 const DefaultJSON = `{
   "schema_version": 1,

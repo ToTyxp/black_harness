@@ -121,9 +121,8 @@ func ResolveTurnTimeouts(role string, effort *string) (EffortTurnTimeout, error)
 	if err != nil {
 		return EffortTurnTimeout{}, err
 	}
-	// Only exec can delegate effort selection to Codex.
 	if turn.Effort == nil {
-		return p.EffortTurnTimeouts["high"], nil
+		return p.EffortTurnTimeouts[delegatedExecTimeoutEffort], nil
 	}
 	return p.EffortTurnTimeouts[*turn.Effort], nil
 }

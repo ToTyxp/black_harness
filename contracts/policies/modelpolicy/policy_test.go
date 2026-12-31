@@ -200,3 +200,28 @@ func TestOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestExecTimeoutDoesNotSetEffort(t *testing.T) {
+	// The reference gives low, medium and high identical durations. Check
+	// the delegated lookup key independently of those coincident values.
+	if delegatedExecTimeoutEffort != "high" {
+		t.Fatalf("unexpected delegated timeout level %q", delegatedExecTimeoutEffort)
+	}
+	for _, tc := range []struct {
+		effort  *string
+		timeout EffortTurnTimeout
+	}{
+		{nil, EffortTurnTimeout{600, 1200}},
+		{str("xhigh"), EffortTurnTimeout{900, 1800}},
+		{str("max"), EffortTurnTimeout{1200, 2400}},
+	} {
+		timeout, err := ResolveTurnTimeouts("exec", tc.effort)
+		if err != nil || timeout != tc.timeout {
+			t.Fatalf("exec timeout %v, want %v: %v", timeout, tc.timeout, err)
+		}
+		turn, err := ResolveRoleTurnPolicy("exec", Overrides{Effort: tc.effort})
+		if err != nil || !reflect.DeepEqual(turn.Effort, tc.effort) {
+			t.Fatalf("unexpected exec role %+v: %v", turn, err)
+		}
+	}
+}
