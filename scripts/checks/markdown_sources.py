@@ -80,7 +80,7 @@ def parse_frontmatter(source):
         key = match[1]
         if key in fields:
             raise FrontmatterError(line, f"duplicate frontmatter key {key!r}")
-        fields[key] = _scalar((match[2] or "").strip(), line)
+        fields[key] = (_scalar((match[2] or "").strip(), line), line)
     raise FrontmatterError(1, "missing closing --- or ... for YAML frontmatter")
 
 
