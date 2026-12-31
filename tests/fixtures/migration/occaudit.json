@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_candidate_tree.py"
+  ],
+  "fixture": "tests/fixtures/occaudit.json",
+  "contract": "TestCandidateAuditContract",
+  "integration": "tests/integration/occaudit_test.go"
+}
