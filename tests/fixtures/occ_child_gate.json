@@ -1,0 +1,8 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"tests/contracts/test_occ_plan_tree_reviews.py",
+  "cases":[
+    {"parent":"one.txt","child":"two.txt","merge_parents":["parent","child"],"changed_files":["two.txt"]},
+    {"parent":"one.txt","child":"one.txt","code":"MERGE_OVERLAP_REQUIRES_SYNC","overlap_files":["one.txt"]}
+  ]
+}

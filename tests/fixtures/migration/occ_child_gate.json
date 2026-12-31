@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-plan-tree",
+  "source": [
+    "boxes/worktree_occ/_merge.py"
+  ],
+  "fixture": "tests/fixtures/occ_child_gate.json",
+  "contract": "TestOCCChildGateContract",
+  "integration": "tests/integration/occ_child_gate_test.go"
+}
