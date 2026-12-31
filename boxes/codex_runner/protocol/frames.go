@@ -17,8 +17,8 @@ const (
 	nestingLimit  = 256
 )
 
-// ReadFrame returns io.EOF only at a clean frame boundary. Oversized
-// app-server messages keep their routing information, never their bodies.
+// ReadFrame keeps the field order of RPC errors and turn failure details.
+// Oversized messages retain only routing and bounded diagnostic fields.
 func ReadFrame(r *bufio.Reader) (Message, error) { return readFrame(r, MessageLimit) }
 
 func readFrame(r *bufio.Reader, limit int) (Message, error) {
@@ -40,11 +40,53 @@ func readFrame(r *bufio.Reader, limit int) (Message, error) {
 				return project(prefix, r)
 			}
 			if err == nil {
-				return DecodeFrame(prefix)
+				return decodeAppFrame(prefix)
 			}
 		default:
 			return nil, err
 		}
+	}
+}
+
+func decodeAppFrame(line []byte) (Message, error) {
+	raw, err := jsonstrict.DecodeOrdered(line)
+	if err != nil {
+		return nil, PoolProtocolError("Invalid pool message JSON")
+	}
+	root, ok := raw.(jsonstrict.Object)
+	if !ok {
+		return nil, PoolProtocolError("Expected a JSON object")
+	}
+	return frameValue(root, "frame").(Message), nil
+}
+
+// ErrorPayload supplies the regular map view to structured error consumers.
+// The input is already decoded. Keep the ordered value for diagnostics.
+func ErrorPayload(raw any) any { return frameValue(raw, "") }
+
+func frameValue(value any, position string) any {
+	switch v := value.(type) {
+	case jsonstrict.Object:
+		out := make(Message, len(v))
+		for _, field := range v {
+			switch {
+			case field.Key == "error" && (position == "frame" || position == "turn"):
+				out[field.Key] = field.Value
+			case position == "frame" && field.Key == "params", position == "params" && field.Key == "turn":
+				out[field.Key] = frameValue(field.Value, field.Key)
+			default:
+				out[field.Key] = frameValue(field.Value, "")
+			}
+		}
+		return out
+	case []any:
+		array := make([]any, len(v))
+		for i, item := range v {
+			array[i] = frameValue(item, "")
+		}
+		return array
+	default:
+		return value
 	}
 }
 
@@ -102,7 +144,7 @@ func project(prefix []byte, rest *bufio.Reader) (Message, error) {
 	if p.current != '{' {
 		return nil, PoolProtocolError("Unexpected JSON value")
 	}
-	result, err := p.object(controlFields(), 1)
+	result, err := p.object(controlFields(), 1, nil)
 	p.skipSpace()
 	if p.err != nil {
 		return nil, p.err
@@ -149,7 +191,7 @@ func (p *envelope) reserve(value any) error {
 	return nil
 }
 
-func (p *envelope) object(keep fields, depth int) (Message, error) {
+func (p *envelope) object(keep fields, depth int, ordered *jsonstrict.Object) (Message, error) {
 	obj := Message{}
 	p.next()
 	p.skipSpace()
@@ -180,6 +222,9 @@ func (p *envelope) object(keep fields, depth int) (Message, error) {
 					return nil, err
 				}
 				obj[key] = v
+				if ordered != nil {
+					*ordered = append(*ordered, jsonstrict.Field{Key: key, Value: v})
+				}
 			}
 			p.skipSpace()
 			if p.current != ',' {
@@ -236,7 +281,12 @@ func (p *envelope) value(key string, keep fields, wanted bool, depth int) (any, 
 	}
 	switch p.current {
 	case '{':
-		return p.object(keep, depth+1)
+		if wanted && key == "error" {
+			fields := jsonstrict.Object{}
+			_, err := p.object(keep, depth+1, &fields)
+			return fields, err
+		}
+		return p.object(keep, depth+1, nil)
 	case '[':
 		return p.array(wanted && key == "receiverThreadIds", depth+1)
 	case '"':

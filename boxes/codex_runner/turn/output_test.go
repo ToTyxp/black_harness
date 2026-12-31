@@ -1,10 +1,12 @@
 package turn
 
 import (
+	"bufio"
 	"os"
 	"strings"
 	"testing"
 
+	"bbx-go/boxes/codex_runner/protocol"
 	"bbx-go/contracts/primitives/jsonstrict"
 )
 
@@ -92,5 +94,33 @@ func TestRepeatedOutput(t *testing.T) {
 	}
 	if tr.CommandRepeated("other", ok) {
 		t.Fatal("cross-thread count")
+	}
+}
+
+func TestStructuredFailure(t *testing.T) {
+	r := trial(t).Complete(Message{"status": "failed", "error": Message{"code": 404, "context": []any{nil, true, false, Message{"note": "missing"}}, "message": "bad request"}}, false)
+	if r["detail"] != `{'code': 404, 'context': [None, True, False, {'note': 'missing'}], 'message': 'bad request'}` {
+		t.Fatal(r)
+	}
+}
+
+func TestWireFailureDetails(t *testing.T) {
+	tr := trial(t)
+	for _, tc := range []struct{ raw, want string }{
+		{`false`, "failed"}, {`0`, "failed"}, {`0.0`, "failed"}, {`[]`, "failed"}, {`{}`, "failed"}, {`""`, "failed"}, {`null`, "failed"},
+		{`{"message":"reason","code":12,"rate":1.0}`, `{'message': 'reason', 'code': 12, 'rate': 1.0}`},
+		{`{"rate":1.0,"code":12,"message":"reason"}`, `{'rate': 1.0, 'code': 12, 'message': 'reason'}`},
+		{`"  x "`, "  x "},
+	} {
+		wire := `{"params":{"turn":{"status":"failed","error":` + tc.raw + "}}}\n"
+		msg, err := protocol.ReadFrame(bufio.NewReader(strings.NewReader(wire)))
+		must(t, err)
+		r := tr.Complete(msg["params"].(Message)["turn"].(Message), false)
+		if r["detail"] != tc.want || r["reason"] != "turn_failed" || r["status"] != 1 {
+			t.Fatalf("%s: %+v", tc.raw, r)
+		}
+	}
+	if got := tr.Complete(Message{"status": "failed", "error": Message{}}, false); got["detail"] != "failed" {
+		t.Fatal(got)
 	}
 }

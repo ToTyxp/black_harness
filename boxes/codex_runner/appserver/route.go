@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"bbx-go/boxes/codex_runner/protocol"
+	"bbx-go/contracts/primitives/jsonstrict"
 )
 
 type Message = protocol.Message
@@ -24,6 +25,8 @@ func present(value any) bool {
 	case Message:
 		return len(v) != 0
 	case []any:
+		return len(v) != 0
+	case jsonstrict.Object:
 		return len(v) != 0
 	}
 	return value != nil && value != "" && value != false && value != 0 && value != 0.0

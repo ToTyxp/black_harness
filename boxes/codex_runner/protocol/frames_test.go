@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"bbx-go/contracts/primitives/jsonstrict"
 )
 
 func projectLine(input string) (Message, error) {
@@ -34,7 +36,7 @@ func TestCodexFramesContract(t *testing.T) {
 			if err != nil {
 				t.Fatalf("split %d: %v", i, err)
 			}
-			raw, err := json.Marshal(got)
+			raw, err := jsonstrict.Marshal(got)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +73,7 @@ func TestProjectionLimits(t *testing.T) {
 	raw := strings.Repeat("x", tokenLimit)
 	input := " { \"error\" : { \"message\" : \"" + raw + "\" }, \"" + raw + "\": 1, \"params\":{\"item\":{\"receiverThreadIds\":[\"a\", \"b\"]}}, \"ignored\": [ {},[],123,\"\\u0041\\\\\\t\\\"\" ] } \r\n"
 	msg, err := projectLine(input)
-	if err != nil || msg["error"].(Message)["message"] != "Oversized app-server error" || len(msg) != 3 {
+	if err != nil || ErrorPayload(msg["error"]).(Message)["message"] != "Oversized app-server error" || len(msg) != 3 {
 		t.Fatalf("bounded message: %v %v", msg, err)
 	}
 	for _, bad := range []string{
@@ -106,5 +108,39 @@ func TestStreamFailures(t *testing.T) {
 	}
 	if _, err := project([]byte(`{"id":"`), bufio.NewReader(iotest.ErrReader(fail))); !errors.Is(err, fail) {
 		t.Fatalf("tail error %v", err)
+	}
+}
+
+func TestOrderedAppFrame(t *testing.T) {
+	for _, bad := range []string{"[]\n", "{bad}\n", "{\"id\":1,\"id\":2}\n"} {
+		if _, err := ReadFrame(bufio.NewReader(strings.NewReader(bad))); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	const raw = `{"params":{"turn":{"error":{"message":"reason","code":12,"rate":1.0},"items":[{"error":{"ok":true}}]}},"result":{"error":{"message":"unrelated"}}}`
+	frame, err := ReadFrame(bufio.NewReader(strings.NewReader(raw + "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := frame["params"].(Message)["turn"].(Message)
+	detail := turn["error"].(jsonstrict.Object)
+	if len(detail) != 3 || detail[0].Key != "message" || detail[1].Key != "code" || detail[2].Value != float64(1) {
+		t.Fatalf("lost diagnostic data %+v", detail)
+	}
+	item := turn["items"].([]any)[0].(Message)
+	if item["error"].(Message)["ok"] != true || frame["result"].(Message)["error"].(Message)["message"] != "unrelated" {
+		t.Fatal(frame)
+	}
+	ordinary, err := DecodeFrame([]byte(raw + "\n"))
+	if err != nil || ordinary["params"].(Message)["turn"].(Message)["error"].(Message)["code"] != 12 {
+		t.Fatal(ordinary, err)
+	}
+	projected, err := projectLine(raw + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := projected["params"].(Message)["turn"].(Message)["error"].(jsonstrict.Object)
+	if len(partial) != 2 || partial[0].Key != "message" || partial[1].Key != "code" {
+		t.Fatal(partial)
 	}
 }

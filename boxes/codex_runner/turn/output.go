@@ -2,13 +2,12 @@ package turn
 
 import (
 	"bytes"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"bbx-go/boxes/codex_runner/appserver"
 	"bbx-go/contracts/ports/runner"
-	"bbx-go/contracts/primitives/textbudget"
 )
 
 const (
@@ -193,10 +192,6 @@ func (t *Turn) Complete(turn Message, oversized bool) Message {
 		}
 		return t.result(0, "", "")
 	default:
-		failure := turn["error"]
-		if failure == nil || failure == "" {
-			failure = turn["status"]
-		}
-		return t.result(1, "turn_failed", textbudget.ClipUTF8(fmt.Sprint(failure), 500))
+		return t.result(1, "turn_failed", appserver.FailureDetail(turn["error"], turn["status"]))
 	}
 }

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -181,7 +183,7 @@ func TestRoutingAndDetach(t *testing.T) {
 	sendFrame(t, peer, Message{"id": 5, "method": "unsupported"})
 	unknown, err := protocol.ReadFrame(in)
 	check(t, err)
-	if unknown["error"].(Message)["code"] != -32601 {
+	if protocol.ErrorPayload(unknown["error"]).(Message)["code"] != -32601 {
 		t.Fatal(unknown)
 	}
 	events := r.StartDetaching()
@@ -283,5 +285,60 @@ func TestQueueWake(t *testing.T) {
 	got, _ := json.Marshal(msg)
 	if string(got) != `{"method":"queued"}` {
 		t.Fatal(msg)
+	}
+}
+
+func TestStructuredRejection(t *testing.T) {
+	err := RPCRejected{Payload: Message{"code": 404, "context": []any{nil, true, false, Message{"note": "missing"}}, "message": "bad request"}}
+	if err.Error() != `{'code': 404, 'context': [None, True, False, {'note': 'missing'}], 'message': 'bad request'}` {
+		t.Fatal(err.Error())
+	}
+}
+
+func TestRPCWireRejection(t *testing.T) {
+	app, peer, r := pair(t)
+	tests := []struct{ raw, want string }{
+		{`{"message":"reason","code":12,"rate":1.0}`, `{'message': 'reason', 'code': 12, 'rate': 1.0}`},
+		{`{"rate":1.0,"code":12,"message":"reason"}`, `{'rate': 1.0, 'code': 12, 'message': 'reason'}`},
+		{`false`, "False"}, {`{}`, "{}"}, {`0`, "0"}, {`[]`, "[]"},
+	}
+	for i, tc := range tests {
+		result := make(chan error, 1)
+		go func() { _, err := app.Call(t.Context(), "test", Message{}); result <- err }()
+		req, err := protocol.ReadFrame(r)
+		check(t, err)
+		id, err := json.Marshal(req["id"])
+		check(t, err)
+		_, err = io.WriteString(peer, `{"id":`+string(id)+`,"error":`+tc.raw+"}\n")
+		check(t, err)
+		var rej *RPCRejected
+		if got := <-result; !errors.As(got, &rej) || got.Error() != tc.want {
+			t.Fatalf("%s: %v", tc.raw, got)
+		}
+		if i < 2 && rej.Payload.(Message)["code"] != 12 {
+			t.Fatal("lost catalog metadata")
+		}
+	}
+	if ErrorDetail(math.Inf(1)) != "inf" {
+		t.Fatal("nonfinite rendering")
+	}
+}
+
+func TestEmptyFailureAndExplicitRejection(t *testing.T) {
+	for _, raw := range []string{"false", "0", "[]", "{}", "null"} {
+		msg, err := protocol.ReadFrame(bufio.NewReader(strings.NewReader(`{"error":` + raw + "}\n")))
+		check(t, err)
+		if got := FailureDetail(msg["error"], "failed"); got != "failed" {
+			t.Fatalf("empty %s yielded %s", raw, got)
+		}
+	}
+	if got := FailureDetail("  x ", "failed"); got != "  x " {
+		t.Fatalf("changed failure text %q", got)
+	}
+	if got := (&RPCRejected{Payload: false}).Error(); got != "False" {
+		t.Fatal(got)
+	}
+	if got := ErrorDetail(strings.Repeat("测", 400)); len(got) != 497 || !strings.Contains(got, "elided 741 bytes") {
+		t.Errorf("changed UTF-8 budget: %d", len(got))
 	}
 }

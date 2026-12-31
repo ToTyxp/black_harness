@@ -3,7 +3,6 @@ package appserver
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -11,7 +10,6 @@ import (
 
 	"bbx-go/boxes/codex_runner/protocol"
 	"bbx-go/contracts/ports/guard"
-	"bbx-go/contracts/primitives/textbudget"
 )
 
 type RPCError string
@@ -22,9 +20,17 @@ type RPCOversized struct{}
 
 func (*RPCOversized) Error() string { return "Oversized app-server response" }
 
-type RPCRejected struct{ Payload any }
+type RPCRejected struct {
+	Payload any
+	wire    any
+}
 
-func (e *RPCRejected) Error() string { return textbudget.ClipUTF8(fmt.Sprint(e.Payload), 500) }
+func (e *RPCRejected) Error() string {
+	if e.wire != nil {
+		return ErrorDetail(e.wire)
+	}
+	return ErrorDetail(e.Payload)
+}
 
 type response struct {
 	result Message
@@ -229,7 +235,7 @@ func (a *AppServer) resolve(message Message, sid string) response {
 		if has || rejection == nil {
 			return response{err: RPCError("Ambiguous RPC response")}
 		}
-		return response{err: &RPCRejected{Payload: rejection}}
+		return response{err: &RPCRejected{Payload: protocol.ErrorPayload(rejection), wire: rejection}}
 	}
 	result, _ := value.(Message)
 	if r := a.routes[sid]; sid != "" && r != nil && result != nil {
