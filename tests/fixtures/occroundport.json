@@ -1,0 +1,67 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "result": {
+        "run_id": "run1",
+        "slice_id": "first",
+        "round_id": "r1",
+        "ok": true,
+        "reason": "",
+        "state": "finished",
+        "worker_state": "completed",
+        "dispatch_kind": "worker",
+        "staged": false,
+        "head_sha": "$HEAD",
+        "pinned_oid": "$HEAD",
+        "candidate_round_id": "r1",
+        "note": "",
+        "fence_ok": true,
+        "clean": true,
+        "touched_paths": [
+          "src/f"
+        ]
+      },
+      "verify": {
+        "ok": true,
+        "exit_code": 0,
+        "command": "git status --porcelain",
+        "output_tail": "",
+        "reason": "",
+        "vacuous": false,
+        "matched_repo_paths": []
+      }
+    },
+    {
+      "result": {
+        "run_id": "run1",
+        "slice_id": "first",
+        "round_id": "r2",
+        "ok": true,
+        "reason": "",
+        "state": "finished",
+        "worker_state": "completed",
+        "dispatch_kind": "reverify",
+        "staged": true,
+        "head_sha": "$HEAD",
+        "pinned_oid": "$HEAD",
+        "candidate_round_id": "r1",
+        "note": "verify",
+        "fence_ok": true,
+        "clean": true,
+        "touched_paths": [
+          "src/f"
+        ]
+      },
+      "verify": {
+        "ok": true,
+        "exit_code": 0,
+        "command": "git status --porcelain",
+        "output_tail": "",
+        "reason": "",
+        "vacuous": false,
+        "matched_repo_paths": []
+      }
+    }
+  ]
+}
