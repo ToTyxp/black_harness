@@ -1790,6 +1790,41 @@
       "line": 1,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "review0.py",
+      "source": "match = lambda x: x\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review1.py",
+      "source": "case = lambda x: x\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review2.py",
+      "source": "match subject:\n    case x if x: pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review8.py",
+      "source": "match x:\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "review70.py",
+      "source": "def f():\n    match = lambda y: y\n    return match(1)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
     }
   ],
   "oracle": [

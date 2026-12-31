@@ -244,7 +244,9 @@ func header(tokens []token) (string, int) {
 	case "def", "class", "if", "elif", "else", "for", "while", "with", "try", "except", "finally":
 		return k, colon
 	case "match", "case":
-		if colon > 1 {
+		// These are soft keywords. In an assignment, a top-level colon
+		// can instead introduce the body of a lambda.
+		if colon > 1 && atDepth(tokens[:colon], 0, "=") < 0 {
 			return k, colon
 		}
 	}
