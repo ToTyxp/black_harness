@@ -69,6 +69,18 @@ func TestReceiptIdentity(t *testing.T) {
 			t.Fatalf("want INVALID_JOB_RECEIPT, got %v", err)
 		}
 	}
+	for _, sep := range []string{"\x1c", "\x1d", "\x1e", "\x1f"} {
+		b := binding
+		b.RequestID = "\t" + sep + "\u3000"
+		checkRejected(b.Validate())
+		v := ticket
+		v.Branch = sep
+		checkRejected(v.Validate())
+		v.Branch += "x"
+		if err := v.Validate(); err != nil {
+			t.Fatalf("nonempty branch: %v", err)
+		}
+	}
 	for _, field := range []string{"RequestID", "LeaseID", "InstanceID", "RunID", "SliceID", "AttemptID"} {
 		b := binding
 		reflect.ValueOf(&b).Elem().FieldByName(field).SetString(" \t")

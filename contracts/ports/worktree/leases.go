@@ -2,6 +2,7 @@ package worktree
 
 import (
 	"strings"
+	"unicode"
 
 	"bbx-go/vocab"
 )
@@ -100,12 +101,19 @@ func invalidJobReceipt() error {
 	return vocab.NewError("submit", "INVALID_JOB_RECEIPT", "")
 }
 
+func blankTicketID(id string) bool {
+	// Python str.strip also recognizes the four ASCII information separators.
+	return strings.TrimFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || r >= '\x1c' && r <= '\x1f'
+	}) == ""
+}
+
 func (b TicketBinding) Validate() error {
 	if b.Generation < 1 {
 		return invalidJobReceipt()
 	}
 	for _, id := range []string{b.RequestID, b.LeaseID, b.InstanceID, b.RunID, b.SliceID, b.AttemptID} {
-		if strings.TrimSpace(id) == "" {
+		if blankTicketID(id) {
 			return invalidJobReceipt()
 		}
 	}
@@ -132,7 +140,7 @@ func (t LeaseTicket) matchesBinding() bool {
 }
 
 func (t LeaseTicket) Validate() error {
-	if strings.TrimSpace(t.Branch) == "" || !t.State.Valid() || !t.matchesBinding() {
+	if blankTicketID(t.Branch) || !t.State.Valid() || !t.matchesBinding() {
 		return invalidJobReceipt()
 	}
 	return t.Binding.Validate()
