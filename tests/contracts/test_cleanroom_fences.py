@@ -40,18 +40,30 @@ class CleanroomFenceTests(CleanroomFenceBase):
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file(), path)
 
-    def test_conductor_links_must_resolve_inside_plugin_even_without_budget(self) -> None:
+    def _docs_root(self) -> Path:
         root = self._boundary_root().resolve()
+        templates = root / check_docs_and_notes._TEMPLATES
+        templates.mkdir(parents=True)
+        for kind in check_docs_and_notes._DOC_KINDS:
+            (templates / f"{kind}.md").touch()
+        return root
+
+    def test_conductor_links_must_resolve_inside_plugin_even_without_budget(self) -> None:
+        root = self._docs_root()
         (root / "doc-budgets.json").write_text("{}")
         rules = root / "boxes/conductor/rules"
         rules.mkdir(parents=True)
         (rules.parent / "guide.md").touch()
         (root / "docs").mkdir()
-        (root / "docs/design.md").touch()
-        (rules / "alias.md").symlink_to("../../../docs/design.md")
+        (root / "docs/architecture.md").write_text(
+            "---\ndescription: Repository architecture and plugin boundaries\n"
+            "kind: architecture-overview\n---\n# Architecture\n",
+            encoding="utf-8",
+        )
+        (rules / "alias.md").symlink_to("../../../docs/architecture.md")
         (rules / "entry.md").write_text(
             "- [Guide](../guide.md#usage) `src/search.py` `scratch/`\n"
-            "- [Design](../../../docs/design.md)\n"
+            "- [Design](../../../docs/architecture.md)\n"
             "- [Alias](alias.md)\n"
             "- [Missing](missing.md)\n"
         )
@@ -61,7 +73,7 @@ class CleanroomFenceTests(CleanroomFenceBase):
         )
 
     def test_conductor_examples_only_skip_inline_path_checks(self) -> None:
-        root = self._boundary_root().resolve()
+        root = self._docs_root()
         guide = "boxes/conductor/guide.md"
         (root / guide).parent.mkdir()
         (root / "doc-budgets.json").write_text(json.dumps({guide: {"max_lines": 1}}))
