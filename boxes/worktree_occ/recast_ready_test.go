@@ -65,10 +65,15 @@ func TestRecastBranchGuards(t *testing.T) {
 	run["prepared_oid"] = "held"
 	journalError(t, validate(), "LEASE_MISMATCH")
 	delete(run, "prepared_oid")
+	run["publication_leases"] = []map[string]any{{"slice_id": "two"}}
+	journalError(t, validate(), "LEASE_MISMATCH")
+	delete(run, "publication_leases")
 	item["lease"] = map[string]any{"state": "SUBMITTED"}
 	journalError(t, validate(), "LEASE_MISMATCH")
 	delete(item, "lease")
 	item["rounds"] = []any{map[string]any{"state": "started", "attempt_states": map[string]any{"attempt": "selected"}}}
+	journalError(t, validate(), "LEASE_REQUIRED")
+	item["rounds"].([]any)[0].(map[string]any)["ended_at"] = ""
 	journalError(t, validate(), "LEASE_REQUIRED")
 	item["rounds"] = []any{}
 	run["landed"] = map[string]any{"landed_oid": "done"}

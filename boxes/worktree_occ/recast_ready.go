@@ -9,11 +9,20 @@ import (
 
 func unresolvedAttempt(previous map[string]any) bool {
 	states, _ := previous["attempt_states"].(map[string]any)
-	if previous["state"] != "started" || len(states) == 0 || previous["ended_at"] != nil {
+	ended, _ := previous["ended_at"].(string)
+	if previous["state"] != "started" || len(states) == 0 || ended != "" {
 		return false
 	}
 	turn, found := previous["turn"].(map[string]any)
 	return !found || ResultUnknown(turn)
+}
+
+func hasRecordedRows(value any) bool {
+	if typed, ok := value.([]map[string]any); ok {
+		return len(typed) > 0
+	}
+	rows, _ := value.([]any)
+	return len(rows) > 0
 }
 
 func validateRecast(repo string, state *State, run map[string]any, sid string, item map[string]any, fence func(string) error) error {
@@ -26,8 +35,7 @@ func validateRecast(repo string, state *State, run map[string]any, sid string, i
 	}
 	spec, _ := item["spec"].(map[string]any)
 	lease, _ := item["lease"].(map[string]any)
-	reservations, _ := run["publication_leases"].([]any)
-	if spec["instance_id"] != run["instance_id"] || len(reservations) > 0 || run["prepared_oid"] != nil || len(lease) > 0 && lease["state"] != "ABORTED" {
+	if spec["instance_id"] != run["instance_id"] || hasRecordedRows(run["publication_leases"]) || run["prepared_oid"] != nil || len(lease) > 0 && lease["state"] != "ABORTED" {
 		return vocab.NewError("recast", "LEASE_MISMATCH", sid)
 	}
 	if unresolvedAttempt(Latest(item)) {
@@ -50,9 +58,8 @@ func RecastReady(repo string, state *State, run map[string]any, sid string, item
 	if err := validateRecast(repo, state, run, sid, item, fence); err != nil {
 		return err
 	}
-	rounds, _ := item["rounds"].([]any)
 	_, submitted := run["request"]
-	if item["ready"] != false || len(rounds) > 0 || item["attempts_used"] != 0 || item["session_id"] != nil || item["head_sha"] != run["base_sha"] || item["base_sha"] != run["base_sha"] || submitted && !UnstartedRecovery(item) {
+	if item["ready"] != false || hasRecordedRows(item["rounds"]) || item["attempts_used"] != 0 || item["session_id"] != nil || item["head_sha"] != run["base_sha"] || item["base_sha"] != run["base_sha"] || submitted && !UnstartedRecovery(item) {
 		return vocab.NewError("recast", "SLICE_NOT_READY", sid)
 	}
 	item["ready"] = true
