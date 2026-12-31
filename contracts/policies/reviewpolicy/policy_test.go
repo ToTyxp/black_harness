@@ -37,7 +37,7 @@ func TestReviewPolicyContract(t *testing.T) {
 func edited(t *testing.T, key string, value any) []byte {
 	t.Helper()
 	var root map[string]any
-	if err := json.Unmarshal([]byte(defaults), &root); err != nil {
+	if err := json.Unmarshal([]byte(DefaultJSON), &root); err != nil {
 		t.Fatal(err)
 	}
 	dst := root

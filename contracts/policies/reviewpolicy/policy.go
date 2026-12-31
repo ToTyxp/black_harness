@@ -11,7 +11,7 @@ import (
 )
 
 // Default creates a private snapshot of the validated policy.
-func Default() ReviewPolicy { return mustParse(defaults) }
+func Default() ReviewPolicy { return mustParse(DefaultJSON) }
 
 func mustParse(data string) ReviewPolicy {
 	p, err := Parse([]byte(data))

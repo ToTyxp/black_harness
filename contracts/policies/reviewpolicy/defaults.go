@@ -1,7 +1,7 @@
 package reviewpolicy
 
-// Frozen from review-policy.json at 34b70c13.
-const defaults = `{
+// DefaultJSON is the exact release policy from review-policy.json at 34b70c13.
+const DefaultJSON = `{
   "schema_version": 1,
   "repair_budget": {
     "window_rounds": 2,
