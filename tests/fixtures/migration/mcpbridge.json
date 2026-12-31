@@ -1,0 +1,8 @@
+{
+  "package": "assembly/mcp",
+  "suite": "assembly-mcp-and-hooks",
+  "source": ["assembly/bbx_mcp.py"],
+  "fixture": "tests/fixtures/mcpbridge.json",
+  "contract": "TestBridgeContract",
+  "integration": "tests/integration/mcpbridge_test.go"
+}

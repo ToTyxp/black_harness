@@ -1,0 +1,223 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2000-01-01"
+        },
+        "id": "r"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": "r",
+        "result": {
+          "protocolVersion": "2025-11-25",
+          "serverInfo": {
+            "name": "bbx",
+            "version": "16.0"
+          },
+          "capabilities": {
+            "tools": {}
+          }
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {}
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "ping"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "result": {}
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": true,
+        "method": "ping"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "missing"
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "error": {
+          "code": -32601,
+          "message": "Method not found"
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "ping",
+        "params": null
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "error": {
+          "code": -32602,
+          "message": "Expected an object for params"
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 5
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "input": [
+        {
+          "jsonrpc": "2.0",
+          "id": 6,
+          "method": "ping"
+        }
+      ],
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2025-03-26"
+        },
+        "id": 7
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "protocolVersion": "2025-03-26",
+          "serverInfo": {
+            "name": "bbx",
+            "version": "16.0"
+          },
+          "capabilities": {
+            "tools": {}
+          }
+        }
+      }
+    },
+    {
+      "input": [
+        {
+          "jsonrpc": "2.0",
+          "id": 8,
+          "method": "ping"
+        },
+        {
+          "jsonrpc": "2.0",
+          "method": "notifications/initialized"
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "9",
+          "method": "x"
+        }
+      ],
+      "output": [
+        {
+          "jsonrpc": "2.0",
+          "id": 8,
+          "result": {}
+        },
+        {
+          "jsonrpc": "2.0",
+          "id": "9",
+          "error": {
+            "code": -32601,
+            "message": "Method not found"
+          }
+        }
+      ]
+    },
+    {
+      "input": [],
+      "output": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "input": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2024-11-05"
+        }
+      },
+      "output": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "result": {
+          "protocolVersion": "2024-11-05",
+          "serverInfo": {
+            "name": "bbx",
+            "version": "16.0"
+          },
+          "capabilities": {
+            "tools": {}
+          }
+        }
+      }
+    }
+  ],
+  "source": "assembly/bbx_mcp.py"
+}
