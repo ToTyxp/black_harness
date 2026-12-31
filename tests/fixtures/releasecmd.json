@@ -1,0 +1,9 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"assembly/build_release.py and the three pinned policy documents",
+  "cases":[
+    {"file":"model-policy.json","version":1},
+    {"file":"review-policy.json","version":1},
+    {"file":"guard-policy.json","version":1}
+  ]
+}

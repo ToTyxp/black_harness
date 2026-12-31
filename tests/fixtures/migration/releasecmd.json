@@ -1,0 +1,4 @@
+{
+  "package":"assembly/cmd/bbx-release","suite":"assembly-release-smoke","source":["assembly/build_release.py"],
+  "fixture":"tests/fixtures/releasecmd.json","contract":"TestReleaseCommand","integration":"tests/integration/releasecmd_test.go"
+}
