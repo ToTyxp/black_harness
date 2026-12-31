@@ -387,6 +387,8 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub || true; cat ../foreign-repo/secret.txt',
     'cd vendor && npm --prefix=subrepo test', 'cd vendor && yarn --cwd=subrepo test',
+    'cd packages/sub > packages && cat index.mjs',
+    'true > packages && cd packages/sub && cat index.mjs',
   ];
   const conflictingCommands = [
     'git ls-files --others -- vendor', 'git ls-files -o',
@@ -400,6 +402,13 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'cd vendor || true && cat subrepo/nested-secret.txt',
     'false && cd packages/sub; cat escape-link.txt',
     'cd data.json; cat escape-link.txt',
+    'test -d README.md && cd vendor; cd clean-lib && true; cat escape-link.txt',
+    'cd packages/sub > packages; cat escape-link.txt',
+    'true > packages && cd packages/sub; cat escape-link.txt',
+    'true < missing.txt && cd packages/sub; cat escape-link.txt',
+    'echo ok > missing-dir/out.txt && cd packages/sub; cat escape-link.txt',
+    'echo ok > packages && cd packages/sub; cat escape-link.txt',
+    'pwd < missing.txt && cd packages/sub; cat escape-link.txt',
   ];
   for (const [badCall, expectConflict] of [
     ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, false]),
