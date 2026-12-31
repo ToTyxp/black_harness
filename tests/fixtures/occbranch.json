@@ -1,0 +1,32 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "branch": "task",
+      "target": "refs/heads/feat/task",
+      "path": "common/bbx/instances/5e36da6717ea94aa74613225.json",
+      "base": "refs/heads/main"
+    },
+    {
+      "branch": "feat/task",
+      "target": "refs/heads/feat/task",
+      "path": "common/bbx/instances/5e36da6717ea94aa74613225.json",
+      "base": "refs/heads/main"
+    },
+    {
+      "branch": "refs/heads/feat/task",
+      "target": "refs/heads/feat/task",
+      "path": "common/bbx/instances/5e36da6717ea94aa74613225.json",
+      "base": "refs/heads/main"
+    },
+    {
+      "branch": "feat/demo--dep-x",
+      "target": "refs/heads/feat/demo--dep-x",
+      "path": "common/bbx/delegation_branches/21fa6b57afa667df0fc4bf35.json",
+      "base": "refs/heads/main"
+    }
+  ],
+  "delegation_path": "common/bbx/archive/delegations/alpha.json",
+  "covered": true,
+  "outside": false
+}
