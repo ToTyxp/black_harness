@@ -478,6 +478,9 @@ func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 	if last.text == "*" && first.text == "from" {
 		return nil
 	}
+	if last.text == "," && (first.text == "from" || first.text == "import") {
+		return invalid(last.line, "trailing comma requires parenthesized import")
+	}
 	return expression(stmt)
 }
 
@@ -495,7 +498,7 @@ func number(text string) bool {
 
 func expression(stmt []token) *SyntaxError {
 	last := stmt[len(stmt)-1]
-	if needsOperand(last.text) || last.text == ":" {
+	if needsOperand(last.text) || last.text == ":" || last.text == "." {
 		return invalid(last.line, "expected expression")
 	}
 	conditions := 0
@@ -535,7 +538,7 @@ func invalidTarget(index int, prev string) bool {
 func badPair(prev, next string) bool {
 	switch next {
 	case ")", "]", "}":
-		return needsOperand(prev)
+		return needsOperand(prev) || prev == "."
 	case ",", "if":
 		return prev == "," || prev == "(" || prev == "[" || prev == "{"
 	case "and", "or":

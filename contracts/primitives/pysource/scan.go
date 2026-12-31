@@ -189,6 +189,9 @@ func scan(source string) ([]statement, *SyntaxError) {
 			}
 			i = start + n
 			t.text = "0"
+		case c == '.' && i+1 < len(chars) && chars[i] == '.' && chars[i+1] == '.':
+			i += 2
+			t.text = "..."
 		case nameStart(c):
 			for i < len(chars) && namePart(chars[i]) {
 				i++

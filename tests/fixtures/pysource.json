@@ -1536,6 +1536,101 @@
       "valid": true,
       "cc": 4,
       "function": "f"
+    },
+    {
+      "path": "structure21.py",
+      "source": "if 1: pass; return\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure22.py",
+      "source": "x = bad.\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure23.py",
+      "source": "def f(): return (a.)\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure24.py",
+      "source": "def f(): return not x in items and y is not None\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "structure25.py",
+      "source": "def f(x): return 'left ' 'right' if x else ''\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "structure26.py",
+      "source": "async def f(x):\n    return await x\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "structure27.py",
+      "source": "def f(): return ...\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "structure28.py",
+      "source": "def f(): return 1..real\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "structure29.py",
+      "source": "def f(): return (1 + \n        2)\n",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "structure30.py",
+      "source": "import os.path as p\nfrom a.b import (x, y,)\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure31.py",
+      "source": "from . import item\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure32.py",
+      "source": "from . import *\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "structure33.py",
+      "source": "from x import a,\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
