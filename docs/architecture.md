@@ -1,6 +1,6 @@
 # BBX-GO 架构与模块归属
 
-对照 Python 基线 `34b70c13aa33e8052f001f2d97695b91aea87f88` 的 `docs/architecture.md` 和 `AGENTS.md`。四层业务仍待迁移。当前交付的是 [Go 架构检查器](../internal/check/architecture/architecture.go) 和[正反例](../internal/check/architecture/architecture_test.go)。版本边界见[迁移约定](migration.md)。
+对照 Python 基线 `34b70c13aa33e8052f001f2d97695b91aea87f88` 的 `docs/architecture.md` 和 `AGENTS.md`。[源码对照表](source-inventory.md)列出冻结版本的模块与 Go 归属，实际入口由[场景清单](../tests/suites.json)和[迁移登记](../tests/fixtures/migration/)绑定。编译依赖由 [Go 架构检查器](../internal/check/architecture/architecture.go)核对，见[正反例](../internal/check/architecture/architecture_test.go)。版本边界见[迁移约定](migration.md)。
 
 ## 四层导入方向
 
@@ -30,9 +30,17 @@
 
 ### 原语所有权
 
-`contracts/primitives/` 仅使用标准库、本层与 `vocab/`。严格 JSON 归 `json_strict`，原子写归 `atomic_io`，环境清理归 `runtime_env`，批量编辑与上下文行段归 `batch_edits`，路径归属归 `path_rules`。
+`contracts/primitives/` 仅使用标准库、本层与 `vocab/`。严格 JSON 归 `jsonstrict`，对象字段校验归 `schema`，原子读写归 `atomicio`，环境投影归 `runtimeenv`，批量编辑与上下文行段归 `batchedits`，路径归属归 `pathrules`。文件名规范化依赖 `pathrules/unicodecanon` 的冻结字符数据。`pysource` 负责 Python 源码判例，`sourcemetrics` 和 `textbudget` 分别计算源码指标和文本预算。
 
 原语的导出函数、类型和常量在生产层只允许一处声明。方法归接收者，不参与跨包同名判定。首次新增或迁移原语时须提供至少两个跨层或跨盒调用方，并评审改名副本和职责重叠。名称检查无法证明两段代码的语义不同。
+
+## 运行时交接
+
+- 运行时业务命令由 `assembly/container` 绑定端口。CLI 和 MCP 共用 `contracts/cli` 的命令、参数和回执规则。业务端只交回值，`assembly/egress` 负责协议输出与文件写入。命令行保留完整回执，MCP 通过受约束的字段投影提供工具结果。
+- `contracts/ports/worktree/snapshot` 是分支身份和审查快照的共享值包。守卫通过绑定查询获取所需快照，工作树盒负责写入、租约、候选、验证与合入。验证阶段释放相应状态锁，准备写入时重新核验身份、读集和目标提交。
+- `codex_runner` 拥有进程、协议、槽位和本轮停止证据。池中出现回合与工作树持久化绑定是两个事件。停止结果尚未得到确认时，保留对应占用与计费证据。MCP 断连后的重放按调用身份核对原票据。
+- 工兵给出编辑或补读请求，审查模型给出语义报告。固定程序校验 Schema、范围、预算和验测回执，并将审查绑定到提交。主干合入还需当次人工确认。模型结论、确定性门禁与人的决定分别留证。
+- 账本只追加和投影事实，原版 Observer 只读本轮真实数据。快照发布由 `assembly/release` 管理，包含运行时和 Conductor。项目注册、运行事件、用户授权与发布指针均由各自入口管理。
 
 ## 检查入口和证据边界
 

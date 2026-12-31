@@ -1,6 +1,6 @@
 # BBX-GO 工程约定
 
-按[迁移边界](docs/migration.md)和[步骤 0 计划](STEP-0-PLAN.md)交付。步骤 0 只建围栏和验收体系，完成后停下评审。
+步骤 0 已获批准，工程起点为 `0fa0990cca0d7ff3bac436a3868269501a2b96bc`。业务迁移按[迁移边界](docs/migration.md)、[分工与依赖](docs/migration-plan.md)、[架构](docs/architecture.md)和[验收规程](docs/acceptance.md)持续执行。[步骤 0 计划](STEP-0-PLAN.md)保留已确定的工程纪律和范围。验收清单与实跑结果分别记录。
 
 ## 权属与隔离
 
