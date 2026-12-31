@@ -1,0 +1,7 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases":[
+    {"sid":"absent","phase":"state","code":"SLICE_NOT_FOUND","message":"absent"},
+    {"sid":"S","phase":"lock","code":"SLICE_LOCK_BUSY","message":"S"}
+  ]
+}

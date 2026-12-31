@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_recast.py"
+  ],
+  "fixture": "tests/fixtures/occ_recast.json",
+  "contract": "TestOCCRecastContract",
+  "integration": "tests/integration/occ_recast_test.go"
+}
