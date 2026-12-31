@@ -216,3 +216,38 @@ func TestPythonHandlerDiagnostics(t *testing.T) {
 		{"try: pass\nexcept Exception, TypeError as e: pass", 2, "multiple exception types must be parenthesized when using 'as'"},
 	})
 }
+
+func TestPythonAssignmentDiagnostics(t *testing.T) {
+	checkSyntaxExamples(t, []syntaxExample{
+		{"if x = 1: pass", 1, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"while index = 2: pass", 1, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"@x=1\ndef f(): return 2", 1, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"1 = item", 1, "cannot assign to literal here. Maybe you meant '==' instead of '='?"},
+		{"'code' = v", 1, "cannot assign to literal here. Maybe you meant '==' instead of '='?"},
+		{"None = item", 1, "cannot assign to None"},
+		{"True = status", 1, "cannot assign to True"},
+		{"call(=v)", 1, "invalid syntax"},
+		{"x = = 1", 1, "invalid syntax"},
+		{"if x == 2: pass", 0, ""},
+		{"if x := f(): pass", 0, ""},
+		{"left = x = 2", 0, ""},
+		{"if state = : pass", 1, "invalid syntax"},
+		{"if 1 = 2: pass", 1, "cannot assign to literal here. Maybe you meant '==' instead of '='?"},
+		{"if x.y = 1: pass", 1, "cannot assign to attribute here. Maybe you meant '==' instead of '='?"},
+		{"if (x = 1): pass", 1, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"if x = 1 and y: pass", 1, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"if x, y = 1, 2: pass", 1, "invalid syntax"},
+		{"@obj.name=1\ndef f(): pass", 1, "cannot assign to attribute here. Maybe you meant '==' instead of '='?"},
+		{"False = y", 1, "cannot assign to False"},
+		{"ok=1; 0=x", 1, "cannot assign to literal here. Maybe you meant '==' instead of '='?"},
+		{"f'abc' = q", 1, "cannot assign to f-string expression here. Maybe you meant '==' instead of '='?"},
+		{"b'abc'=v", 1, "cannot assign to literal here. Maybe you meant '==' instead of '='?"},
+		{"if foo: pass\nelif x = 1: pass", 2, "invalid syntax. Maybe you meant '==' or ':=' instead of '='?"},
+		{"if (x := 1): pass", 0, ""},
+		{"if (run(mode=1)): pass", 0, ""},
+		{"if (handler)(x=1): pass", 0, ""},
+		{"if ((x == value)): pass", 0, ""},
+		{"return = 1", 1, "invalid syntax"},
+		{"if True = item: pass", 1, "invalid syntax"},
+	})
+}

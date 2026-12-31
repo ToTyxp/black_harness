@@ -167,8 +167,8 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			previous = kind
 		}
 		if kind == "@" {
-			if atDepth(tokens, 0, "=") >= 0 && tokens[1].text != "lambda" {
-				return invalid(line, "assignment in decorator expression")
+			if err := assignmentInExpression(tokens[1:]); err != nil {
+				return err
 			}
 			// A nested FunctionDef owns its decorators. A ClassDef is
 			// traversed by the enclosing function's complexity walk.
@@ -363,8 +363,8 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		return s, invalid(line, "invalid syntax")
 	}
 	if kind == "if" || kind == "elif" || kind == "while" {
-		if atDepth(args, 0, "=") >= 0 {
-			return s, invalid(line, "assignment in condition")
+		if err := assignmentInExpression(args); err != nil {
+			return s, err
 		}
 		if err := expression(args); err != nil {
 			return s, err
@@ -684,8 +684,10 @@ func expression(stmt []token) *SyntaxError {
 		if identifier(t.text) && identifier(prev.text) && prev.text != "match" && prev.text != "type" {
 			return invalid(t.line, "invalid syntax")
 		}
-		if t.text == "=" && invalidTarget(i, prev.text, t.depth) {
-			return invalid(t.line, "invalid assignment")
+		if t.text == "=" {
+			if err := checkAssignmentTarget(stmt[:i], t); err != nil {
+				return err
+			}
 		}
 	}
 	if err := conditionalError(stmt); err != nil {
@@ -709,13 +711,6 @@ func statementInExpression(prev, next string) bool {
 func brokenAttribute(previous, next string) bool {
 	return previous == "." && !identifier(next) ||
 		next == "..." && (identifier(previous) || number(previous) || previous == ")" || previous == "]")
-}
-
-// A literal at the start cannot be an assignment target. After a colon it
-// can be part of the annotation, e.g. a field declared as str | None.
-func invalidTarget(index int, prev string, depth int) bool {
-	return prev == "=" || prev == "(" || prev == "," && depth != 0 ||
-		index == 1 && (number(prev) || prev == "'" || prev == "False" || prev == "True" || prev == "None")
 }
 
 func badPair(prev, next string) bool {
