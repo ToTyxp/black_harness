@@ -1,0 +1,8 @@
+{
+  "package":"assembly/cmd/bbx-git-hook",
+  "suite":"occ-core",
+  "source":["boxes/worktree_occ/hooks/rules.py"],
+  "fixture":"tests/fixtures/occ_git_hook.json",
+  "contract":"TestOCCGitHookContract",
+  "integration":"tests/integration/occ_git_hook_test.go"
+}

@@ -1,0 +1,36 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "identity": [
+        "batch",
+        "api",
+        "r1"
+      ],
+      "message": "feat(api): Bind user\n\nIntent: attach\nApproach: precommit\nVerify: tests\nFormat: f3-pure-git\n",
+      "stamped": "feat(api): Bind user\n\nIntent: attach\nApproach: precommit\nVerify: tests\nFormat: f3-pure-git\n\nBBX-Run: batch\nBBX-Slice: api\nBBX-Round: r1\n",
+      "paths": [
+        {
+          "path": "src/safe",
+          "reject": false,
+          "expected": null
+        },
+        {
+          "path": "src/aa",
+          "reject": false,
+          "expected": null
+        }
+      ]
+    }
+  ],
+  "hook_sources": [
+    {
+      "path": "boxes/worktree_occ/hooks/pre-commit",
+      "blob_sha": "6eb871a0d772812a2da4cd8de4f0cab993d4b0ec"
+    },
+    {
+      "path": "boxes/worktree_occ/hooks/commit-msg",
+      "blob_sha": "4e1f8072d1dfdecc6a57b255b6a91a8423632e0b"
+    }
+  ]
+}
