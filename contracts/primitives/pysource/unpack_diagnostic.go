@@ -14,7 +14,7 @@ func literalTargetKind(first token) string {
 	if first.templateLiteral {
 		return "t-string expression"
 	}
-	if first.interpolations != nil {
+	if first.formattedLiteral {
 		return "f-string expression"
 	}
 	return "literal"

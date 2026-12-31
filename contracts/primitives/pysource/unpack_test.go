@@ -40,6 +40,8 @@ func TestUnpackDiagnostics(t *testing.T) {
 		{"item, {x:2},", "cannot assign to dict literal", 1},
 		{"item, {x},", "cannot assign to set display", 1},
 		{"item, f'{value}',", "cannot assign to f-string expression", 1},
+		{"item, f'fixed',", "cannot assign to f-string expression", 1},
+		{"item, t'fixed',", "cannot assign to t-string expression", 1},
 		{"item, t'{value}',", "cannot assign to t-string expression", 1},
 		{"q 'text'.k, x", "invalid syntax", 1},
 		{"lhs, [*x, *y]", "multiple starred expressions in assignment", 1},

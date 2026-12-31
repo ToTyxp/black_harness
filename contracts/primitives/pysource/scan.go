@@ -39,14 +39,15 @@ func unlocated(message string) *SyntaxError {
 }
 
 type token struct {
-	interpolations  [][]token // Parsed fields in evaluation order; retained only for this analysis.
-	text            string
-	name            string // Normalized identity, distinct from the exact spelling of keywords.
-	line, depth     int
-	decisions       int
-	bytesLiteral    bool
-	templateLiteral bool
-	literalStart    int // Physical start before a triple-quoted token advances line.
+	interpolations   [][]token // Parsed fields in evaluation order; retained only for this analysis.
+	text             string
+	name             string // Normalized identity, distinct from the exact spelling of keywords.
+	line, depth      int
+	decisions        int
+	bytesLiteral     bool
+	formattedLiteral bool // f- or t-string, even when it has no replacement fields.
+	templateLiteral  bool
+	literalStart     int // Physical start before a triple-quoted token advances line.
 }
 
 type statement struct {
@@ -253,7 +254,8 @@ func scanAt(source string, line int) ([]statement, *SyntaxError) {
 					current.tokens = current.tokens[:n-1]
 					mode.raw = strings.Contains(prefix, "r")
 					mode.binary = strings.Contains(prefix, "b")
-					mode.formatted = strings.ContainsAny(prefix, "ft")
+					t.formattedLiteral = strings.ContainsAny(prefix, "ft")
+					mode.formatted = t.formattedLiteral
 					t.templateLiteral = strings.Contains(prefix, "t")
 					mode.template = t.templateLiteral
 				}
