@@ -1,0 +1,10 @@
+{
+  "package": "contracts/primitives/runtimeenv",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/primitives/runtime_env.py"
+  ],
+  "fixture": "tests/fixtures/runtimeenv.json",
+  "contract": "TestRuntimeEnvContract",
+  "integration": "tests/integration/runtimeenv_test.go"
+}

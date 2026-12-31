@@ -1,0 +1,164 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "env": {
+        "HOME": "/fixture"
+      },
+      "dirs": [
+        "~/.config/bbx-runtime",
+        "~/.gemini-codex-runs/logs"
+      ],
+      "config": "/fixture/.config/bbx-runtime",
+      "log": "/fixture/.gemini-codex-runs/logs",
+      "cache": "/fixture/.cache/turn",
+      "plugins": "/fixture/.gemini/config/plugins",
+      "releases": "/fixture/.gemini-codex-runs/releases",
+      "runtime": null,
+      "codex": "/fixture/.codex",
+      "binary": "codex",
+      "smoke": null,
+      "host": "127.0.0.1",
+      "port": 18795,
+      "profile": "cli",
+      "git": {
+        "HOME": "/fixture"
+      },
+      "tools": {
+        "PATH": "/bin:/usr/bin:/opt/homebrew/bin:/usr/local/bin:/fixture/.local/bin:/fixture/.cargo/bin:/fixture/go/bin:/fixture/.bun/bin:/fixture/.moon/bin:/fixture/Library/pnpm:/fixture/.local/share/mise/shims",
+        "CARGO_TARGET_DIR": "/fixture/.config/bbx-runtime/cargo-target",
+        "GOCACHE": "/fixture/.config/bbx-runtime/go",
+        "GOMODCACHE": "/fixture/.config/bbx-runtime/go-mod",
+        "XDG_CACHE_HOME": "/fixture/.config/bbx-runtime/xdg",
+        "UV_CACHE_DIR": "/fixture/.config/bbx-runtime/uv",
+        "PIP_CACHE_DIR": "/fixture/.config/bbx-runtime/pip",
+        "npm_config_cache": "/fixture/.config/bbx-runtime/npm",
+        "pnpm_config_store_dir": "/fixture/.config/bbx-runtime/pnpm-store",
+        "npm_config_store_dir": "/fixture/.config/bbx-runtime/pnpm-store",
+        "YARN_CACHE_FOLDER": "/fixture/.config/bbx-runtime/yarn",
+        "YARN_GLOBAL_FOLDER": "/fixture/.config/bbx-runtime/yarn-global"
+      },
+      "sandbox": "turn-1adfd1c8cbf0987a5e90139529fa6842235bac4065e538bbb31b0ab50f723cf9-",
+      "binding": "edce95a94357fe7855fb18d58009d70a676998e782b68292685c7dcc276d7a7e"
+    },
+    {
+      "env": {
+        "HOME": "/alt",
+        "BBX_LOG_DIR": " ~/logs ",
+        "BBX_CONFIG_DIR": " ~/cfg ",
+        "BBX_CACHE_DIR": " ~/managed ",
+        "XDG_CACHE_HOME": "~/unused",
+        "BBX_RUNTIME_BIN": " ./run ",
+        "BBX_PLUGINS_DIR": "~/extensions",
+        "BBX_RELEASES_DIR": "~/versions",
+        "CODEX_HOME": "~/native",
+        "CODEX_BIN": "~/bin/command",
+        "BBX_SMOKE_TMPDIR": "~/temp",
+        "BBX_PROXY_HOST": "[::1]",
+        "BBX_PROXY_PORT": "65535",
+        "BBX_OUTPUT_PROFILE": "mcp",
+        "GIT_DIR": "injected",
+        "PATH": "bin:/alt/go/bin"
+      },
+      "dirs": [
+        "~/cfg",
+        "~/logs"
+      ],
+      "config": "/alt/cfg",
+      "log": "/alt/logs",
+      "cache": "/alt/managed/turn",
+      "plugins": "/alt/extensions",
+      "releases": "/alt/versions",
+      "runtime": "./run",
+      "codex": "/alt/native",
+      "binary": "/alt/bin/command",
+      "smoke": "/alt/temp",
+      "host": "::1",
+      "port": 65535,
+      "profile": "mcp",
+      "git": {
+        "HOME": "/alt",
+        "BBX_LOG_DIR": " ~/logs ",
+        "BBX_CONFIG_DIR": " ~/cfg ",
+        "BBX_CACHE_DIR": " ~/managed ",
+        "XDG_CACHE_HOME": "~/unused",
+        "BBX_RUNTIME_BIN": " ./run ",
+        "BBX_PLUGINS_DIR": "~/extensions",
+        "BBX_RELEASES_DIR": "~/versions",
+        "CODEX_HOME": "~/native",
+        "CODEX_BIN": "~/bin/command",
+        "BBX_SMOKE_TMPDIR": "~/temp",
+        "BBX_PROXY_HOST": "[::1]",
+        "BBX_PROXY_PORT": "65535",
+        "BBX_OUTPUT_PROFILE": "mcp",
+        "PATH": "bin:/alt/go/bin"
+      },
+      "tools": {
+        "PATH": "bin:/alt/go/bin:/opt/homebrew/bin:/usr/local/bin:/alt/.local/bin:/alt/.cargo/bin:/alt/.bun/bin:/alt/.moon/bin:/alt/Library/pnpm:/alt/.local/share/mise/shims",
+        "CARGO_TARGET_DIR": "/alt/cfg/cargo-target",
+        "GOCACHE": "/alt/cfg/go",
+        "GOMODCACHE": "/alt/cfg/go-mod",
+        "XDG_CACHE_HOME": "/alt/cfg/xdg",
+        "UV_CACHE_DIR": "/alt/cfg/uv",
+        "PIP_CACHE_DIR": "/alt/cfg/pip",
+        "npm_config_cache": "/alt/cfg/npm",
+        "pnpm_config_store_dir": "/alt/cfg/pnpm-store",
+        "npm_config_store_dir": "/alt/cfg/pnpm-store",
+        "YARN_CACHE_FOLDER": "/alt/cfg/yarn",
+        "YARN_GLOBAL_FOLDER": "/alt/cfg/yarn-global"
+      },
+      "sandbox": "turn-6041523ec6c5946156e698894e9a7d81a845b0a1e82eae790b1f4d35ec71f5d4-",
+      "binding": "6d7e15d664f24e5f8ffe7cd8c58f0bbfd4c5e8f0461da16bc481c333078349be"
+    },
+    {
+      "env": {
+        "HOME": "/alt",
+        "XDG_CACHE_HOME": "~/xdg",
+        "BBX_CACHE_DIR": " ",
+        "BBX_PROXY_HOST": "127.128.0.2",
+        "BBX_PROXY_PORT": " +0081 ",
+        "PATH": ""
+      },
+      "dirs": [
+        "~/.config/bbx-runtime",
+        "~/.gemini-codex-runs/logs"
+      ],
+      "config": "/alt/.config/bbx-runtime",
+      "log": "/alt/.gemini-codex-runs/logs",
+      "cache": "/alt/xdg/turn",
+      "plugins": "/alt/.gemini/config/plugins",
+      "releases": "/alt/.gemini-codex-runs/releases",
+      "runtime": null,
+      "codex": "/alt/.codex",
+      "binary": "codex",
+      "smoke": null,
+      "host": "127.128.0.2",
+      "port": 81,
+      "profile": "cli",
+      "git": {
+        "HOME": "/alt",
+        "XDG_CACHE_HOME": "~/xdg",
+        "BBX_CACHE_DIR": " ",
+        "BBX_PROXY_HOST": "127.128.0.2",
+        "BBX_PROXY_PORT": " +0081 ",
+        "PATH": ""
+      },
+      "tools": {
+        "PATH": ":/opt/homebrew/bin:/usr/local/bin:/alt/.local/bin:/alt/.cargo/bin:/alt/go/bin:/alt/.bun/bin:/alt/.moon/bin:/alt/Library/pnpm:/alt/.local/share/mise/shims",
+        "CARGO_TARGET_DIR": "/alt/.config/bbx-runtime/cargo-target",
+        "GOCACHE": "/alt/.config/bbx-runtime/go",
+        "GOMODCACHE": "/alt/.config/bbx-runtime/go-mod",
+        "XDG_CACHE_HOME": "/alt/.config/bbx-runtime/xdg",
+        "UV_CACHE_DIR": "/alt/.config/bbx-runtime/uv",
+        "PIP_CACHE_DIR": "/alt/.config/bbx-runtime/pip",
+        "npm_config_cache": "/alt/.config/bbx-runtime/npm",
+        "pnpm_config_store_dir": "/alt/.config/bbx-runtime/pnpm-store",
+        "npm_config_store_dir": "/alt/.config/bbx-runtime/pnpm-store",
+        "YARN_CACHE_FOLDER": "/alt/.config/bbx-runtime/yarn",
+        "YARN_GLOBAL_FOLDER": "/alt/.config/bbx-runtime/yarn-global"
+      },
+      "sandbox": "turn-927d00933001d6743fd1fce4a4c7e879906933b181cd03fd1a1266d81fc487ac-",
+      "binding": "879f7997e3cdbb5be778b5b76b565a727ce80edd44efb50606f227289d62e919"
+    }
+  ]
+}
