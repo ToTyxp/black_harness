@@ -1,0 +1,421 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "parent": [
+    "parentThreadId",
+    "parent_thread_id"
+  ],
+  "spawn": [
+    "thread_spawn",
+    "threadSpawn"
+  ],
+  "turns": [
+    [
+      {},
+      null
+    ],
+    [
+      {
+        "turnId": "a"
+      },
+      "a"
+    ],
+    [
+      {
+        "turnId": "a",
+        "turn": {}
+      },
+      null
+    ],
+    [
+      {
+        "turnId": "a",
+        "turn": {
+          "id": "t"
+        }
+      },
+      "t"
+    ],
+    [
+      {
+        "turnId": ""
+      },
+      null
+    ],
+    [
+      {
+        "turnId": "  "
+      },
+      "  "
+    ],
+    [
+      {
+        "turnId": 1
+      },
+      null
+    ]
+  ],
+  "cases": [
+    {
+      "method": "item/commandExecution/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": null,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "item/commandExecution/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": true,
+      "payload": {
+        "decision": "accept"
+      }
+    },
+    {
+      "method": "item/commandExecution/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": false,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "item/fileChange/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": null,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "item/fileChange/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": true,
+      "payload": {
+        "decision": "accept"
+      }
+    },
+    {
+      "method": "item/fileChange/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": false,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "item/permissions/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": null,
+      "payload": {
+        "permissions": {},
+        "scope": "turn"
+      }
+    },
+    {
+      "method": "item/permissions/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": true,
+      "payload": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          }
+        },
+        "scope": "turn"
+      }
+    },
+    {
+      "method": "item/permissions/requestApproval",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": false,
+      "payload": {
+        "permissions": {},
+        "scope": "turn"
+      }
+    },
+    {
+      "method": "unknown",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": null,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "unknown",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": true,
+      "payload": {
+        "decision": "decline"
+      }
+    },
+    {
+      "method": "unknown",
+      "params": {
+        "permissions": {
+          "fileSystem": {
+            "write": [
+              "/stage"
+            ]
+          },
+          "network": {
+            "enabled": true
+          },
+          "other": {
+            "ignored": true
+          }
+        }
+      },
+      "accept": false,
+      "payload": {
+        "decision": "decline"
+      }
+    }
+  ],
+  "frames": [
+    {
+      "line": "{\"frame_type\": \"approval\", \"approval_id\": 7}\n",
+      "kind": "approval"
+    },
+    {
+      "line": "{\"frame_type\": \"reserve_attempt\", \"approval_id\": 1}\n",
+      "kind": "reserve_attempt"
+    },
+    {
+      "line": "{\"frame_type\": \"started_attempt\"}\n",
+      "kind": "started_attempt"
+    },
+    {
+      "line": "{\"frame_type\": \"result\", \"status\": 0, \"final\": \"\u4f60\\n\\t\\\"\\\\\\u0000\"}\n",
+      "kind": "result"
+    }
+  ],
+  "leases": [
+    [
+      "ok",
+      1,
+      true
+    ],
+    [
+      " ",
+      1,
+      false
+    ],
+    [
+      "id",
+      false,
+      false
+    ],
+    [
+      null,
+      2,
+      false
+    ],
+    [
+      "id",
+      0,
+      false
+    ],
+    [
+      "\u001c",
+      1,
+      false
+    ],
+    [
+      "\u001d",
+      1,
+      false
+    ],
+    [
+      "\u001e",
+      1,
+      false
+    ],
+    [
+      "\u001f",
+      1,
+      false
+    ],
+    [
+      "\u001c  ",
+      1,
+      false
+    ]
+  ],
+  "oversized": {
+    "frame_type": "result",
+    "status": 70,
+    "final": "",
+    "metrics": {
+      "input_tokens": 8,
+      "partial_output_bytes": 0
+    },
+    "stop_unconfirmed": true,
+    "started_attempt_ids": [
+      "a"
+    ],
+    "reason": "result_too_large",
+    "can_retry_salvage": false,
+    "detail": "Turn result exceeds the pool frame limit of 16777216 bytes"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "package": "boxes/codex_runner/protocol",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/wire.py",
+    "boxes/codex_runner/app_server.py",
+    "boxes/codex_runner/_frames.py"
+  ],
+  "fixture": "tests/fixtures/codexwire.json",
+  "contract": "TestCodexWireContract",
+  "integration": "tests/integration/codexwire_test.go"
+}
