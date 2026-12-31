@@ -1,0 +1,33 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "command": "echo hi > file",
+      "reason": ""
+    },
+    {
+      "command": "echo hi > keep/f",
+      "reason": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "command": "echo hi > .git/config",
+      "reason": "Command touches a protected path."
+    },
+    {
+      "command": "echo hi > ../other",
+      "reason": "Command path is outside the locked checkout."
+    },
+    {
+      "command": "cat < input",
+      "reason": ""
+    },
+    {
+      "command": "echo hi > wt-x/f",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    },
+    {
+      "command": "echo hi > .bbx-worktrees-a/wt-task",
+      "reason": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    }
+  ]
+}
