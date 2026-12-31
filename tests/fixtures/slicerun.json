@@ -1,0 +1,285 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "numbers": [
+    [
+      null,
+      null
+    ],
+    [
+      "",
+      null
+    ],
+    [
+      "r0",
+      0
+    ],
+    [
+      "0",
+      0
+    ],
+    [
+      "r007",
+      7
+    ],
+    [
+      " 42 ",
+      42
+    ],
+    [
+      "\u001cr2\u001f",
+      2
+    ]
+  ],
+  "cases": [
+    {
+      "result": {},
+      "receipt": {
+        "ok": false
+      },
+      "exit": 1,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": true
+      },
+      "receipt": {
+        "ok": true
+      },
+      "exit": 0,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": false
+      },
+      "receipt": {
+        "ok": false
+      },
+      "exit": 1,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": true,
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "same"
+        }
+      },
+      "receipt": {
+        "ok": true,
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "same"
+        },
+        "preflight_event_id": "same"
+      },
+      "exit": 0,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "worker-finished"
+        }
+      },
+      "receipt": {
+        "ok": false,
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "worker-finished"
+        }
+      },
+      "exit": 1,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": false,
+        "turn": {
+          "ok": false,
+          "preflight_event_id": "failed"
+        }
+      },
+      "receipt": {
+        "ok": false,
+        "turn": {
+          "ok": false,
+          "preflight_event_id": "failed"
+        },
+        "preflight_event_id": "failed"
+      },
+      "exit": 1,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": true,
+        "preflight_event_id": "own",
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "other"
+        }
+      },
+      "receipt": {
+        "ok": true,
+        "preflight_event_id": "own",
+        "turn": {
+          "ok": true,
+          "preflight_event_id": "other"
+        }
+      },
+      "exit": 0,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    },
+    {
+      "result": {
+        "ok": false,
+        "turn": null
+      },
+      "receipt": {
+        "ok": false,
+        "turn": null
+      },
+      "exit": 1,
+      "options": {
+        "model": "frozen",
+        "effort": "high",
+        "auto_stage": true,
+        "continue_turn": true,
+        "note": "brief",
+        "findings": "[{\"title\":\"a\"}]",
+        "expect_round": 2,
+        "max_attempts": 2,
+        "fresh_session": false,
+        "rebase_target": true
+      }
+    }
+  ],
+  "reverify": [
+    {
+      "result": {},
+      "receipt": {
+        "ok": false
+      },
+      "exit": 1,
+      "options": {
+        "auto_stage": true,
+        "expect_round": 2,
+        "note": "brief"
+      }
+    },
+    {
+      "result": {
+        "ok": false,
+        "reason": "verify_failed"
+      },
+      "receipt": {
+        "ok": false,
+        "reason": "verify_failed"
+      },
+      "exit": 1,
+      "options": {
+        "auto_stage": true,
+        "expect_round": 2,
+        "note": "brief"
+      }
+    },
+    {
+      "result": {
+        "ok": true,
+        "round_id": "r3"
+      },
+      "receipt": {
+        "ok": true,
+        "round_id": "r3"
+      },
+      "exit": 0,
+      "options": {
+        "auto_stage": true,
+        "expect_round": 2,
+        "note": "brief"
+      }
+    }
+  ]
+}
