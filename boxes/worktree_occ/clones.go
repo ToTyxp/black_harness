@@ -142,7 +142,7 @@ func checkoutAt(checkout, repo, head, base, ref string) error {
 		return err
 	}
 	if base != "" {
-		if err = pinCowRef(checkout, repo, ref, base); err != nil {
+		if err = pinCowRef(checkout, repo, ref, base, false); err != nil {
 			return err
 		}
 	}
@@ -151,18 +151,21 @@ func checkoutAt(checkout, repo, head, base, ref string) error {
 		if err != nil || main == "" {
 			return err
 		}
-		return pinCowRef(checkout, repo, vocab.MainRef, main)
+		// A non-main comparison already has its required base. Main is an
+		// optional convenience for review and may move during the fetch.
+		return pinCowRef(checkout, repo, vocab.MainRef, main, true)
 	}
 	return nil
 }
 
-func pinCowRef(checkout, repo, ref, oid string) error {
+func pinCowRef(checkout, repo, ref, oid string, optional bool) error {
 	exists, err := CommitExists(checkout, oid)
 	if err != nil {
 		return err
 	}
 	if !exists {
-		if _, err = Git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", repo, oid); err != nil {
+		result, err := RunGit(checkout, GitOptions{Unchecked: optional}, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", repo, oid)
+		if err != nil || result.ReturnCode != 0 {
 			return err
 		}
 	}

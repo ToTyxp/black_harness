@@ -193,8 +193,20 @@ func TestCowFailures(t *testing.T) {
 		t.Fatal("ignored cache failure")
 	}
 	t.Setenv("PATH", t.TempDir())
-	if err := pinCowRef(repo, repo, vocab.MainRef, head); err == nil {
+	if err := pinCowRef(repo, repo, vocab.MainRef, head, false); err == nil {
 		t.Fatal("ignored Git launch failure")
+	}
+}
+
+func TestCowOptionalMain(t *testing.T) {
+	repo, head := cowRepo(t, "dev", "changed")
+	missing := strings.Repeat("f", len(head))
+	cowOK(t, pinCowRef(repo, repo, vocab.MainRef, missing, true))
+	if got, err := RefOID(repo, vocab.MainRef); err != nil || got != "" {
+		t.Fatalf("optional main must remain absent, got %q: %v", got, err)
+	}
+	if err := pinCowRef(repo, repo, "refs/heads/required", missing, false); err == nil {
+		t.Fatal("missing comparison base accepted")
 	}
 }
 
