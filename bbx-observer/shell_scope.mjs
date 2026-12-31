@@ -230,8 +230,9 @@ function inspectCommand(words, seg, hasStdin = false) {
   const [exec, ...args] = words;
   if (!exec || (!plain(exec) && exec.raw !== '[')) return false;
   const name = exec.value;
-  if (name === 'true' || name === 'false' || name === 'pwd') return !args.length;
-  if (name === 'echo') return args.every(plain);
+  if (name === 'true' || name === 'pwd') { if (!args.length) { seg.alwaysOk = true; return true; } return false; }
+  if (name === 'false') { if (!args.length) { seg.isFalse = true; return true; } return false; }
+  if (name === 'echo') { if (args.every(plain)) { seg.alwaysOk = true; return true; } return false; }
   if (name === 'cd') {
     if (args.length === 2 && plain(args[0]) && ['-L', '-P'].includes(args[0].value)) {
       seg.cdPhysical = args.shift().value === '-P';
@@ -261,48 +262,6 @@ function directBbx(words) {
   return bbxEntry.test(words[i]?.value ?? '');
 }
 
-// Unknown syntax never grants prose. Keep independent path evidence for conflict
-// reporting, including paths embedded in scripts and --option=value arguments.
-const embeddedPath = /(?:^|[\s'"`(,=;:])((?:file:\/\/\/|~\/|\/|\.\.?\/|[\w.-]+\/)[^'"`\s(),;]+)/g;
-const nonFileUrl = /\b(?!file:\/\/)[a-z][a-z0-9+.-]*:\/\/[^\s'"`(),;]*/gi;
-const systemBinPrefixRe = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/bin)\//;
-const shellWrappers = new Set(['env', 'command', 'exec', 'time', 'nohup']);
-const attachedPatterns = [
-  /^-[A-Za-z]((?:\/|\.\.?\/|~\/).+)$|^-[A-Za-z]+((?:\.\.?\/|~\/).+)$/,
-  /^-[A-Za-z]([A-Za-z0-9._@-]+\/.+)$/, /^-[A-Za-z]{2}([A-Za-z0-9._@-]+\/.+)$/,
-  /^-[A-Za-z]([A-Za-z0-9_-]*\.[A-Za-z0-9._-]+)$/, /^-[A-Za-z]{2}([A-Za-z0-9_-]*\.[A-Za-z0-9._-]+)$/,
-  /^-[A-Za-z]*f([A-Za-z0-9._-]+)$/,
-];
-function collectEvidence(words, seg, { includeFirst = false, heredoc = false } = {}) {
-  const paths = new Set(seg.readOps);
-  let progPos = 0;
-  if (!includeFirst && !heredoc) {
-    while (progPos < words.length) {
-      const wv = words[progPos].value;
-      if (shellWrappers.has(wv)) { progPos++; while (progPos < words.length && /^-[A-Za-z0-9-]+$/.test(words[progPos].value)) progPos++; continue; }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(wv)) { progPos++; continue; }
-      break;
-    }
-  }
-  for (const [index, word] of words.entries()) {
-    const v = word.value;
-    if (!includeFirst && !heredoc && index === progPos && !word.hasGlob && systemBinPrefixRe.test(v) && !/[\s'"`(),;=:]/.test(v)) continue;
-    if (word.hasGlob && word.globDir) seg.globDirs.push(word.globDir);
-    if (!heredoc && !word.hasGlob && !v.startsWith('-') && !/[\x00-\x1f\x7f]/.test(v) &&
-        !/^[a-z][a-z0-9+.-]*:\/\//i.test(v.replace(/^file:\/\//i, '')) &&
-        ((v.includes('/') && !/[()'"`;=]/.test(v) && !/\s\/\s/.test(v)) || ((includeFirst || index) && /^[\w.@+-]+$/.test(v)))) {
-      paths.add(pathValue(word));
-    }
-    for (const re of attachedPatterns) { const m = re.exec(v); if (m) paths.add(m[1] ?? m[2]); }
-    const eq = v.indexOf('=');
-    if (eq > 0 && /^[\w./~@+-]+$/.test(v.slice(eq + 1))) paths.add(v.slice(eq + 1));
-    const scan = v.replace(nonFileUrl, ' ');
-    for (const match of scan.matchAll(embeddedPath)) paths.add(match[1]);
-    for (const match of scan.matchAll(/(['"])((?:\/|~\/|\.\.?\/)[^'"\n]+)\1/g)) paths.add(match[2]);
-  }
-  seg.readOps = [...paths];
-}
-
 export function inspectShellSegments(line) {
   const commands = splitShellCommands(line), segments = [];
   let hasBbx = false, unverified = !commands.length, prevPipe = false;
@@ -316,46 +275,33 @@ export function inspectShellSegments(line) {
       shellOps: { readOps: [], writeOps: [] },
     };
     const words = [], all = [];
-    let valid = cmd.syntaxOk && !cmd.openParens && !cmd.closeParens && ['', '&&', ';', '\n'].includes(cmd.separator);
+    let valid = cmd.syntaxOk && !cmd.openParens && !cmd.closeParens &&
+      !cmd.heredocBodies?.length && ['', '&&', ';', '\n'].includes(cmd.separator);
     let hasStdinRedirect = false;
     for (const token of cmd.tokens) {
       const word = { raw: token.raw, ...decodeShellWord(token.raw) };
       all.push(word);
       if (!token.redirect) { words.push(word); continue; }
       if (token.redirect.includes('<')) hasStdinRedirect = true;
-      if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) {
-        valid = false;
-        word.badRedirect = true;
-        if (/^\d*<<-?$/.test(token.redirect)) {
-          word.badRedirectHandled = true;
-        } else if (/^\d*<<<$/.test(token.redirect)) {
-          word.isHereString = true;
-        } else if (pathWord(word)) {
-          seg.shellOps[token.redirect.includes('>') ? 'writeOps' : 'readOps'].push(pathValue(word));
-          word.badRedirectHandled = true;
-        }
-        continue;
-      }
+      if (!pathWord(word) || !['<', '>', '>>'].includes(token.redirect)) { valid = false; continue; }
       const bucket = token.redirect === '<' ? seg.shellOps.readOps : seg.shellOps.writeOps;
       bucket.push(pathValue(word));
-      word.consumed = true;
     }
     const direct = directBbx(words);
     const program = words[0]?.value ?? '';
-    const hasStdin = hasPipeIn || hasStdinRedirect;
-    const recognized = direct || inspectCommand(words, seg, hasStdin);
+    const recognized = direct || inspectCommand(words, seg, hasPipeIn || hasStdinRedirect);
     if (direct || /bbx[-_]runtime/i.test(program)) hasBbx = true;
     else if (!recognized && program !== 'git') {
       const joined = words.map(w => w.value).join(' ');
       if (rawBbx(joined) || rawBbx(joined.replace(/\\\n|['"\\]/g, ''))) hasBbx = true;
     }
     if (direct && (commands.length !== 1 || cmd.separator || words.length !== all.length || !words.every(plain))) valid = false;
-    if (cmd.heredocBodies?.length) valid = false;
     if (!valid || !recognized) {
       unverified = true;
-      for (const word of all) if (word.badRedirect && !word.badRedirectHandled) collectEvidence([word], seg, { includeFirst: !word.isHereString });
-      if (!recognized) { const ew = all.filter(w => !w.consumed && !w.badRedirect); if (ew.length) collectEvidence(ew, seg); }
-      if (cmd.heredocBodies?.length) collectEvidence(cmd.heredocBodies.map(b => ({ value: b, raw: b, hasGlob: false })), seg, { heredoc: true });
+      if (!recognized) {
+        seg.readOps = []; seg.recursiveReadOps = []; seg.globDirs = []; seg.gitDirs = [];
+        seg.cdTarget = undefined; seg.alwaysOk = false; seg.isFalse = false;
+      }
     }
     // Literal BBX argv is validated by cliTool against its own command contract.
     if (!direct || !valid) segments.push(seg);
@@ -402,68 +348,101 @@ export async function evaluateShellCalls({
     if (apply(checked) && kind === 'glob' &&
         await directoryHasEscapingSymlink(checked.physicalPath, ownsRead, pathMemo)) conflict = true;
   };
-  const advance = async (value, base, { physical = false, git = false, requireExisting = false }) => {
+  const advance = async (value, base, { physical = false, git = false }) => {
     const path = resolveOperand(value, base, homeRoot);
-    if (!path || safePseudoDevices.has(path)) { unverified = true; return { next: null, missing: false }; }
+    if (!path || safePseudoDevices.has(path)) { unverified = true; return { ok: false, next: null, missing: false, isDirectory: false }; }
     const checked = await verifyTargetPath(path, false);
     const ok = apply(checked);
     if (!git && /(?:^|\/)\.\.(?:\/|$)/.test(value)) {
       const logical = await verifyTargetPath(resolve(path), false);
-      if (!apply(logical) || !ok) return { next: null, missing: Boolean(checked.missing) };
-      if (logical.physicalPath !== checked.physicalPath) { unverified = true; return { next: null, missing: false }; }
+      if (!apply(logical) || !ok) return { ok: false, next: null, missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
+      if (logical.physicalPath !== checked.physicalPath) { unverified = true; return { ok: false, next: null, missing: false, isDirectory: false }; }
     }
-    if (!ok) return { next: null, missing: Boolean(checked.missing) };
-    if (requireExisting && checked.missing) { unverified = true; return { next: null, missing: true }; }
-    return { next: git || physical ? checked.physicalPath : resolve(path), missing: Boolean(checked.missing) };
+    if (!ok) return { ok: false, next: null, missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
+    return { ok: true, next: git || physical ? checked.physicalPath : resolve(path), missing: Boolean(checked.missing), isDirectory: Boolean(checked.isDirectory) };
   };
   for (const call of shellCalls) {
     if (call.unverified || call.explicitCwdUnverified) unverified = true;
     const initialCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
     if (!initialCwd) unverified = true;
     else apply(await verifyTargetPath(initialCwd, false));
-    let cwd = initialCwd, altCwd = null, missingOrigin = null, resumeCwd = null, preAndCwd = null;
-    const cwdStack = [], segments = call.segments ?? [];
-    for (const [index, seg] of segments.entries()) {
+    const maxCwds = 16;
+    const cap = set => {
+      if (set.size <= maxCwds) return set;
+      unverified = true;
+      const kept = initialCwd && set.has(initialCwd)
+        ? [initialCwd, ...[...set].filter(c => c !== initialCwd).slice(0, maxCwds - 1)] : [...set].slice(0, maxCwds);
+      return new Set(kept);
+    };
+    const addAll = (target, src) => { for (const v of src) target.add(v); return cap(target); };
+    let cwds = new Set([initialCwd]), fallthrough = new Set(), orTrue = new Set(), shortCircuited = false;
+    const cwdStack = [];
+    for (const seg of call.segments ?? []) {
       for (let k = 0; k < (seg.openParens ?? 0); k++) {
-        cwdStack.push({ cwd, altCwd, missingOrigin, resumeCwd, preAndCwd });
-        altCwd = null; missingOrigin = null; resumeCwd = null; preAndCwd = null;
+        cwdStack.push({ cwds: new Set(cwds), fallthrough: new Set(fallthrough), orTrue: new Set(orTrue), shortCircuited });
+        fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
       }
-      const activeCwds = altCwd && altCwd !== cwd ? [cwd, altCwd] : [cwd];
-      for (const c of activeCwds) {
-        if (c === null) unverified = true;
-        for (const path of seg.shellOps.readOps) await check(path, c, 'read');
-        for (const path of seg.shellOps.writeOps) await check(path, c, 'write');
-        let base = c;
-        for (const dir of seg.gitDirs) base = (await advance(dir.path, base, { git: true })).next;
-        for (const path of seg.readOps) await check(path, base, 'read');
-        for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
-        for (const path of seg.globDirs) await check(path, base, 'glob');
-      }
-      const origCwd = cwd;
-      let cdSucceeded = true, cdNext = cwd;
-      if (seg.cdTarget !== undefined) {
-        const res = await advance(seg.cdTarget, cwd, { physical: seg.cdPhysical, requireExisting: seg.separator !== '&&' && !seg.pipeIsolated });
-        if (!seg.pipeIsolated) { cdSucceeded = res.next !== null; cdNext = res.next; if (res.missing && missingOrigin === null) missingOrigin = origCwd; altCwd = null; }
+      let okCwds = new Set(), failCwds = new Set(), cdCertain = false;
+      if (!shortCircuited) {
+        for (const c of cwds) {
+          if (c === null) unverified = true;
+          for (const path of seg.shellOps.readOps) await check(path, c, 'read');
+          for (const path of seg.shellOps.writeOps) await check(path, c, 'write');
+          let base = c;
+          for (const dir of seg.gitDirs) {
+            const g = await advance(dir.path, base, { git: true });
+            if (g.ok && !g.missing && g.isDirectory === false) unverified = true;
+            base = g.next;
+          }
+          for (const path of seg.readOps) await check(path, base, 'read');
+          for (const path of seg.recursiveReadOps) await check(path, base, 'recursive');
+          for (const path of seg.globDirs) await check(path, base, 'glob');
+          if (seg.cdTarget === undefined) {
+            if (!seg.isFalse) okCwds.add(c);
+            if (!seg.alwaysOk) failCwds.add(c);
+          } else {
+            const res = await advance(seg.cdTarget, c, { physical: seg.cdPhysical });
+            if (seg.pipeIsolated) { okCwds.add(c); failCwds.add(c); }
+            else if (!res.ok) failCwds.add(c);
+            else if (!res.missing && !res.isDirectory) { unverified = true; failCwds.add(c); }
+            else if (res.missing) {
+              okCwds.add(res.next); failCwds.add(c);
+              if (seg.separator !== '&&') unverified = true;
+            } else { okCwds.add(res.next); cdCertain = true; }
+          }
+        }
       }
       if (seg.closeParens) {
         for (let k = 0; k < seg.closeParens; k++) {
-          if (!cwdStack.length) { unverified = true; cwd = null; altCwd = null; missingOrigin = null; resumeCwd = null; preAndCwd = null; }
-          else ({ cwd, altCwd, missingOrigin, resumeCwd, preAndCwd } = cwdStack.pop());
+          if (!cwdStack.length) { unverified = true; cwds = new Set([null]); fallthrough = new Set(); orTrue = new Set(); shortCircuited = false; }
+          else ({ cwds, fallthrough, orTrue, shortCircuited } = cwdStack.pop());
+        }
+        if (seg.separator === ';' || seg.separator === '\n' || seg.separator === '') {
+          cwds = addAll(addAll(cwds, fallthrough), orTrue);
+          fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
         }
         continue;
       }
       if (seg.separator === '&&') {
-        if (preAndCwd === null) preAndCwd = origCwd;
-        if (resumeCwd !== null && seg.cdTarget === undefined) { altCwd = resumeCwd; resumeCwd = null; cwd = origCwd; }
-        else cwd = cdSucceeded ? cdNext : null;
+        if (shortCircuited) { /* stay shortCircuited until ;, \n, or || */ }
+        else if (seg.isFalse) {
+          fallthrough = addAll(fallthrough, cwds);
+          if (orTrue.size) { cwds = cap(orTrue); orTrue = new Set(); }
+          else { cwds = new Set(); shortCircuited = true; }
+        } else {
+          if (!cdCertain && !seg.alwaysOk) fallthrough = addAll(fallthrough, failCwds);
+          cwds = addAll(okCwds, orTrue); orTrue = new Set();
+          if (!cwds.size) shortCircuited = true;
+        }
       } else if (seg.separator === '||') {
-        if (cdSucceeded && seg.cdTarget !== undefined && !seg.pipeIsolated) resumeCwd = cdNext;
-        cwd = seg.cdTarget !== undefined ? origCwd : (preAndCwd ?? origCwd); preAndCwd = null;
+        orTrue = addAll(orTrue, okCwds);
+        if (shortCircuited) { cwds = cap(fallthrough); fallthrough = new Set(); shortCircuited = false; }
+        else cwds = cap(failCwds);
       } else {
-        if (missingOrigin !== null) { if (index + 1 < segments.length) unverified = true; cwd = missingOrigin; missingOrigin = null; }
-        else { cwd = cdSucceeded ? cdNext : origCwd; if (resumeCwd !== null) { altCwd = resumeCwd; resumeCwd = null; } }
-        preAndCwd = null;
+        cwds = addAll(addAll(addAll(okCwds, failCwds), fallthrough), orTrue);
+        fallthrough = new Set(); orTrue = new Set(); shortCircuited = false;
       }
+      if (!shortCircuited && !cwds.size) cwds.add(null);
     }
     if (cwdStack.length) unverified = true;
   }
