@@ -1,0 +1,65 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "intent": "  Create\tone ",
+      "goal": "skip",
+      "delta": {
+        "src/one": {
+          "old_mode": "000000",
+          "new_mode": "100644",
+          "op": "add",
+          "source_oid": "0000000000000000000000000000000000000000",
+          "oid": "5626abf0f72e58d7a153368ba57db4c673c0e171"
+        }
+      },
+      "message": "feat(one): Create one\n\nIntent: Create one\nApproach: Export 1 declared changes against $BASE\nVerify: Run the frozen slice check on this candidate\nFormat: f3-pure-git\n\nBBX-Run: batch\nBBX-Slice: one\nBBX-Round: r1",
+      "author": "BBX Worker <bbx-worker@localhost>"
+    },
+    {
+      "intent": "  ",
+      "goal": " Go\nal ",
+      "delta": {
+        "src/one": {
+          "old_mode": "000000",
+          "new_mode": "100644",
+          "op": "add",
+          "source_oid": "0000000000000000000000000000000000000000",
+          "oid": "5626abf0f72e58d7a153368ba57db4c673c0e171"
+        }
+      },
+      "message": "feat(one): Go al\n\nIntent: Go al\nApproach: Export 1 declared changes against $BASE\nVerify: Run the frozen slice check on this candidate\nFormat: f3-pure-git\n\nBBX-Run: batch\nBBX-Slice: one\nBBX-Round: r1",
+      "author": "BBX Worker <bbx-worker@localhost>"
+    },
+    {
+      "intent": "",
+      "goal": "\t",
+      "delta": {
+        "src/one": {
+          "old_mode": "000000",
+          "new_mode": "100644",
+          "op": "add",
+          "source_oid": "0000000000000000000000000000000000000000",
+          "oid": "5626abf0f72e58d7a153368ba57db4c673c0e171"
+        }
+      },
+      "message": "feat(one): batch goal\n\nIntent: batch goal\nApproach: Export 1 declared changes against $BASE\nVerify: Run the frozen slice check on this candidate\nFormat: f3-pure-git\n\nBBX-Run: batch\nBBX-Slice: one\nBBX-Round: r1",
+      "author": "BBX Worker <bbx-worker@localhost>"
+    },
+    {
+      "intent": "\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57",
+      "goal": "",
+      "delta": {
+        "src/one": {
+          "old_mode": "000000",
+          "new_mode": "100644",
+          "op": "add",
+          "source_oid": "0000000000000000000000000000000000000000",
+          "oid": "5626abf0f72e58d7a153368ba57db4c673c0e171"
+        }
+      },
+      "message": "feat(one): \u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\n\nIntent: \u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\u5b57\nApproach: Export 1 declared changes against $BASE\nVerify: Run the frozen slice check on this candidate\nFormat: f3-pure-git\n\nBBX-Run: batch\nBBX-Slice: one\nBBX-Round: r1",
+      "author": "BBX Worker <bbx-worker@localhost>"
+    }
+  ]
+}
