@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"bbx-go/internal/check/candidate"
@@ -35,10 +33,10 @@ func (w workspace) history(rev string) error {
 	if len(first) > 0 {
 		return w.commit(rev)
 	}
-	// Older trees have no policy or only a subset. Apply today's complete policy.
-	policy, err := os.ReadFile(filepath.Join(w.root, policyFile))
+	// Older trees have no policy or only a subset. Ignore working tree changes.
+	policy, err := w.git("show", "HEAD:"+policyFile)
 	if err != nil {
-		return err
+		return fmt.Errorf("HEAD:%s: %w", policyFile, err)
 	}
 	return candidate.Check(w.root, w.env, rev, func(dir, tree, parent string) error {
 		fmt.Fprintf(w.out, "commit %s tree %s parent %s (登记清单前)\n", rev, tree, parent)

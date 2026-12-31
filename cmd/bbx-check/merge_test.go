@@ -19,13 +19,20 @@ func TestHistory(t *testing.T) {
 	gitTest(t, w, "rm", "-rq", "--cached", ".")
 	gitTest(t, w, "add", "docs")
 	gitTest(t, w, "commit", "-qm", "docs(test):无代码")
-	if err := w.replay("HEAD"); err != nil {
-		t.Fatal(err)
+	docs := gitTest(t, w, "rev-parse", "HEAD")
+	if err := w.replay(docs); err == nil || !strings.Contains(err.Error(), policyFile) {
+		t.Fatalf("missing committed policy: %v", err)
 	}
 	gitTest(t, w, "add", "go.mod", "internal")
 	gitTest(t, w, "commit", "-qm", "feat(test):首个包")
-	if err := w.replay("HEAD"); err != nil {
-		t.Fatal(err)
+	code := gitTest(t, w, "rev-parse", "HEAD")
+	gitTest(t, w, "add", policyFile)
+	gitTest(t, w, "commit", "-qm", "feat(test):冻结策略")
+	write(t, w.root, policyFile, "{}")
+	for _, rev := range []string{docs, code} {
+		if err := w.replay(rev); err != nil {
+			t.Fatal(rev, err)
+		}
 	}
 	if err := w.replay("does-not-exist"); err == nil {
 		t.Fatal("missing revision")
@@ -48,7 +55,7 @@ func TestHistory(t *testing.T) {
 	if err := os.Remove(filepath.Join(w.root, policyFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.replay("HEAD"); err == nil || !strings.Contains(err.Error(), policyFile) {
+	if err := w.replay(docs); err != nil {
 		t.Fatal(err)
 	}
 }
