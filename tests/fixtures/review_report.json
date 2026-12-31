@@ -1,0 +1,135 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "error": "",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": {
+        "assumptions": [],
+        "intent_aligned": true,
+        "issues": [],
+        "open_items": [],
+        "problem_summary": "Gate passed.",
+        "verdict": "PASS"
+      }
+    },
+    {
+      "error": "",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P1\",\"title\":\"Wrong\",\"location\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": {
+        "assumptions": [],
+        "intent_aligned": true,
+        "issues": [
+          {
+            "fix": "Return the value.",
+            "location": "a.py:3",
+            "severity": "P1",
+            "title": "Wrong"
+          }
+        ],
+        "open_items": [
+          "check docs"
+        ],
+        "problem_summary": "Wrong result.",
+        "verdict": "ISSUES_FOUND"
+      }
+    },
+    {
+      "error": "",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P0\",\"title\":\"Wrong\",\"location\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": {
+        "assumptions": [],
+        "intent_aligned": true,
+        "issues": [
+          {
+            "fix": "Return the value.",
+            "location": "a.py:3",
+            "severity": "P0",
+            "title": "Wrong"
+          }
+        ],
+        "open_items": [
+          "check docs"
+        ],
+        "problem_summary": "Wrong result.",
+        "verdict": "ISSUES_FOUND"
+      }
+    },
+    {
+      "error": "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+      "input": "{",
+      "result": null
+    },
+    {
+      "error": "Expected exactly ('verdict', 'intent_aligned', 'problem_summary', 'issues', 'assumptions', 'open_items')",
+      "input": "[]",
+      "result": null
+    },
+    {
+      "error": "Duplicate JSON key: verdict",
+      "input": "{\"verdict\":\"PASS\",\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Expected a verdict and boolean intent_aligned",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":1,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "PASS requires intent alignment",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":false,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Expected a verdict and boolean intent_aligned",
+      "input": "{\"verdict\":\"UNSURE\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Expected a nonblank problem_summary",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\" \",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "ISSUES_FOUND requires blockers and PASS requires an empty issues array",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":null,\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Expected a string array for assumptions",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[false],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Expected a string array for open_items",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":{}}",
+      "result": null
+    },
+    {
+      "error": "ISSUES_FOUND requires blockers and PASS requires an empty issues array",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Gate passed.\",\"issues\":[],\"assumptions\":[],\"open_items\":[]}",
+      "result": null
+    },
+    {
+      "error": "Invalid blocking issue",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P2\",\"title\":\"Wrong\",\"location\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": null
+    },
+    {
+      "error": "Invalid blocking issue",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P1\",\"title\":\" \",\"location\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": null
+    },
+    {
+      "error": "Invalid blocking issue",
+      "input": "{\"verdict\":\"ISSUES_FOUND\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P1\",\"title\":\"Wrong\",\"other\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": null
+    },
+    {
+      "error": "ISSUES_FOUND requires blockers and PASS requires an empty issues array",
+      "input": "{\"verdict\":\"PASS\",\"intent_aligned\":true,\"problem_summary\":\"Wrong result.\",\"issues\":[{\"severity\":\"P1\",\"title\":\"Wrong\",\"location\":\"a.py:3\",\"fix\":\"Return the value.\"}],\"assumptions\":[],\"open_items\":[\"check docs\"]}",
+      "result": null
+    }
+  ],
+  "source": "boxes.review_engine.report.parse_report"
+}
