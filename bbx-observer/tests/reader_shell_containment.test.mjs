@@ -1,25 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
-import { Duplex } from 'node:stream';
-import fs from 'node:fs/promises';
-import net from 'node:net';
-import { syncBuiltinESMExports } from 'node:module';
-import { authenticate } from '../lock.mjs';
-import { QueryError, assertTopologicalDag } from '../projection.mjs';
-import { childPath, requestStatus, resolveRepository } from '../vault.mjs';
-import { RETENTION_DAYS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
+import { mkdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readJournal, readDetail, readPool, readRepos, readStatus, readTraceReplay, readTraceSnapshot,
-  turnRepository, validDetail } from '../reader.mjs';
+import { readDetail, readStatus, readTraceReplay } from '../reader.mjs';
 import { auditReplay } from '../cli.mjs';
 import { fixture } from './fixture.mjs';
-import { diagnose } from '../public/diagnose.mjs';
 import { sessions } from '../public/timeline.mjs';
-
-import { jsonl, saveLead, diagnostics, assertDiagnostics, assertGraphAlerts, secondRepo, rollout,
-  agyResponse, toolReceipt, agyCall, savePlanRelay, mockEndpoint } from './reader_helpers.mjs';
+import { jsonl, agyResponse } from './reader_helpers.mjs';
 
 test('end-to-end squad lead preserves prose across published release symlink and bbx_delegate open while shell reads and nested git repos revoke prose', async t => {
   const f = fixture(t);
@@ -29,7 +17,6 @@ test('end-to-end squad lead preserves prose across published release symlink and
   save(join(repo, 'README.md'), '# repo A');
   save(join(repo, 'sub/note.txt'), 'local note');
   save(join(repo, 'sub/filter.jq'), '.ok');
-  save(join(repo, 'data.json'), '{"ok":true}');
   save(join(foreignRepo, 'secret.txt'), 'SIBLING_SHELL_SECRET_BODY');
   save(join(foreignRepo, 'secret.json'), '{"secret":"SIBLING_SHELL_SECRET_BODY"}');
 
@@ -102,12 +89,12 @@ test('end-to-end squad lead preserves prose across published release symlink and
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE',
       tool_calls: [{ id: 'ls3', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n LOCAL_VENDOR_GUIDE vendor/local-notes && jq -f sub/filter.jq data.json',
+        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n LOCAL_VENDOR_GUIDE vendor/local-notes',
       }) }] },
-    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A\ntrue' },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A\nvendor/local-notes/guide.txt:1:LOCAL_VENDOR_GUIDE' },
   ]));
 
-  // 2. Coordinator running cat -n / rg -n / jq -f local.jq reading sibling repo-b file from repo A
+  // 2. Coordinator using a local jq filter to read a sibling repo-b file from repo A
   const shellCoordId = 'c0000000-0000-4000-8000-000000000402';
   const shellCoordPath = join(dir, `.gemini/antigravity/brain/${shellCoordId}/.system_generated/logs/transcript.jsonl`);
   save(shellCoordPath, jsonl([
@@ -430,10 +417,44 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'LOCAL_DIR_DIFF_STEP2_PROSE',
       tool_calls: [{ id: 'ld2', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'git diff --no-index sub/inner vendor/clean-notes && git diff --no-index -- sub/inner vendor/clean-notes && git -C sub/inner stripspace < sub/inner/local.txt && (cd sub/inner || cat sub/inner/local.txt) && (cd sub/inner || true; cat local.txt) && cat sub/*/*.txt && make -sC sub -C inner check && make -w -sC sub -C inner check && npm --prefix=sub/inner test && cat links-dir/clean-notes-link/../clean-notes/note.txt',
+        CommandLine: 'git diff -- sub/inner/local.txt && cat links-dir/clean-notes-link/../clean-notes/note.txt',
       }) }] },
     { type: 'GENERIC', created_at: at(2), tool_call_id: 'ld2', content: 'LOCAL_DIR_DIFF_STDOUT_OK' },
   ]));
+
+  // Isolate each unsupported command so another boundary cannot mask a regression.
+  save(join(repo, 'sub/filter.jq'), '.ok');
+  save(join(repo, 'data.json'), '{"ok":true}');
+  const unsupported = [
+    'jq -f sub/filter.jq data.json',
+    'git diff --no-index sub/inner vendor/clean-notes',
+    'git diff --no-index -- sub/inner vendor/clean-notes',
+    'git -C sub/inner stripspace < sub/inner/local.txt',
+    '(cd sub/inner && cat local.txt)',
+    'cd sub/inner || cat sub/inner/local.txt',
+    'cd sub/inner || true; cat local.txt',
+    'cat sub/inner/local.txt | grep local',
+    'cat sub/*/*.txt',
+    'make -sC sub -C inner check',
+    'make -w -sC sub -C inner check',
+    'npm --prefix=sub/inner test',
+    'cat --unknown sub/inner/local.txt',
+  ].map((CommandLine, i) => {
+    const id = `c0000000-0000-4000-8000-000000000${600 + i}`;
+    const path = join(dir, `.gemini/antigravity/brain/${id}/.system_generated/logs/transcript.jsonl`);
+    save(path, jsonl([
+      { type: 'USER_INPUT', created_at: at(0), content: 'UNVERIFIED_PROMPT' },
+      { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'UNVERIFIED_STEP1',
+        tool_calls: [{ id: 'u1', name: 'bbx_branch', arguments: JSON.stringify({ repo, branch: 'feat/ui', gate: 'true', goal: 'g' }) }] },
+      { type: 'GENERIC', created_at: at(1), tool_call_id: 'u1', content: JSON.stringify({
+        ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+      }) },
+      { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'UNVERIFIED_STEP2',
+        tool_calls: [{ id: 'u2', name: 'run_command', arguments: JSON.stringify({ CommandLine }) }] },
+      { type: 'GENERIC', created_at: at(2), tool_call_id: 'u2', content: 'UNVERIFIED_OUTPUT' },
+    ]));
+    return { id, path, CommandLine };
+  });
 
   const nestedDiffId = 'c0000000-0000-4000-8000-000000000505';
   const nestedDiffPath = join(dir, `.gemini/antigravity/brain/${nestedDiffId}/.system_generated/logs/transcript.jsonl`);
@@ -590,6 +611,12 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
   ]));
 
   save(journal, jsonl([
+    ...unsupported.flatMap(({ id, path }) => [
+      { event_id: `evt_${id}`, ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+        exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+        local_only: { repo, workspace: repo, conversation_id: id, transcript_path: path, raw_diag: '' } },
+      agyResponse(repo, id, 1, at(1), 10), agyResponse(repo, id, 2, at(2), 11),
+    ]),
     { event_id: 'evt_ld_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
       exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
       local_only: { repo, workspace: repo, conversation_id: localDiffId, transcript_path: localDiffPath, raw_diag: '' } },
@@ -643,6 +670,12 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
   const localDiffDetail = await readDetail(repo, `agy:${localDiffId}`);
   assert.match(JSON.stringify(localDiffDetail), /LOCAL_DIR_DIFF_PROMPT/);
   assert.match(JSON.stringify(localDiffDetail), /LOCAL_DIR_DIFF_STDOUT_OK/);
+
+  for (const { id, CommandLine } of unsupported) {
+    const detail = await readDetail(repo, `agy:${id}`);
+    assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']], CommandLine);
+    assert.doesNotMatch(JSON.stringify(detail), /UNVERIFIED_/, CommandLine);
+  }
 
   const nestedDiffDetail = await readDetail(repo, `agy:${nestedDiffId}`);
   assert.deepEqual(nestedDiffDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
