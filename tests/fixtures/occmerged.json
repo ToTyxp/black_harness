@@ -1,0 +1,68 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "parent": "HEAD^",
+      "tip": "HEAD",
+      "changes": [
+        [
+          "src/after",
+          "100644",
+          "3367afdbbf91e638efe983616377c60477cc6612"
+        ],
+        [
+          "src/before",
+          "000000",
+          "0000000000000000000000000000000000000000"
+        ],
+        [
+          "src/change",
+          "100644",
+          "3e757656cf36eca53338e520d134963a44f793f8"
+        ],
+        [
+          "src/more",
+          "100644",
+          "2d07079b480b13444602b4534b5a26e0932787b5"
+        ]
+      ],
+      "links": null,
+      "merged": null
+    },
+    {
+      "parent": "HEAD",
+      "tip": "HEAD",
+      "changes": [],
+      "links": null,
+      "merged": null
+    },
+    {
+      "parent": "HEAD",
+      "tip": "HEAD^",
+      "changes": [
+        [
+          "src/after",
+          "000000",
+          "0000000000000000000000000000000000000000"
+        ],
+        [
+          "src/before",
+          "100644",
+          "3367afdbbf91e638efe983616377c60477cc6612"
+        ],
+        [
+          "src/change",
+          "100644",
+          "df967b96a579e45a18b8251732d16804b2e56a55"
+        ],
+        [
+          "src/more",
+          "000000",
+          "0000000000000000000000000000000000000000"
+        ]
+      ],
+      "links": null,
+      "merged": null
+    }
+  ]
+}
