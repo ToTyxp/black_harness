@@ -1,0 +1,33 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "pattern": "**",
+      "literal": false
+    },
+    {
+      "pattern": "src/**",
+      "literal": false
+    },
+    {
+      "pattern": "*.go",
+      "literal": true
+    },
+    {
+      "pattern": "x/?",
+      "literal": false
+    },
+    {
+      "pattern": "x/a*b",
+      "literal": false
+    },
+    {
+      "pattern": "x/abc",
+      "literal": true
+    },
+    {
+      "pattern": "x/[id]",
+      "literal": true
+    }
+  ]
+}
