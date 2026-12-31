@@ -1,0 +1,8 @@
+{
+  "package":"assembly/cli",
+  "suite":"cli-and-protocol",
+  "source":["assembly/bbx_cli.py"],
+  "fixture":"tests/fixtures/cli_projection.json",
+  "contract":"TestCLIProjectionContract",
+  "integration":"tests/integration/cli_projection_test.go"
+}
