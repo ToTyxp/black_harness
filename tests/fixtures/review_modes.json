@@ -1,0 +1,66 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "mode": "trunk_final",
+      "multi": false,
+      "name": "fresh",
+      "prior": null
+    },
+    {
+      "mode": "trunk_final",
+      "multi": true,
+      "name": "child",
+      "prior": null
+    },
+    {
+      "mode": "incremental",
+      "multi": false,
+      "name": "delta",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "mode": "gate_only_skip",
+      "multi": false,
+      "name": "sync",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "mode": "incremental",
+      "multi": false,
+      "name": "focus",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "mode": "incremental",
+      "multi": false,
+      "name": "fast",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "mode": "incremental",
+      "multi": false,
+      "name": "protect",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "mode": "trunk_final",
+      "multi": false,
+      "name": "missing_base",
+      "prior": null
+    },
+    {
+      "mode": "trunk_final",
+      "multi": false,
+      "name": "child_missing",
+      "prior": null
+    },
+    {
+      "mode": "gate_only_skip",
+      "multi": false,
+      "name": "child_sync",
+      "prior": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "source": "boxes.review_engine.modes.choose_route and Route.multi_agent"
+}

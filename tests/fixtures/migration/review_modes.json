@@ -1,0 +1,8 @@
+{
+  "package":"boxes/review_engine",
+  "suite":"review-engine",
+  "source":["boxes/review_engine/modes.py"],
+  "fixture":"tests/fixtures/review_modes.json",
+  "contract":"TestReviewModes",
+  "integration":"tests/integration/review_modes_test.go"
+}
