@@ -1,0 +1,49 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source": "receipt",
+  "cases": [
+    {
+      "result": {
+        "ok": true
+      },
+      "auto": false,
+      "expected": {
+        "run_id": "absent",
+        "slice_id": "one",
+        "ok": true
+      }
+    },
+    {
+      "result": {
+        "ok": false,
+        "reason": "stopped"
+      },
+      "auto": true,
+      "expected": {
+        "run_id": "absent",
+        "slice_id": "one",
+        "ok": false,
+        "reason": "stopped"
+      }
+    },
+    {
+      "result": {
+        "ok": true
+      },
+      "auto": true,
+      "expected": {
+        "run_id": "absent",
+        "slice_id": "one",
+        "ok": false,
+        "staged": false,
+        "reason": "RUN_NOT_FOUND",
+        "stage_error": {
+          "ok": false,
+          "phase": "state",
+          "code": "RUN_NOT_FOUND",
+          "error": "absent"
+        }
+      }
+    }
+  ]
+}
