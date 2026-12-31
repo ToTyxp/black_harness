@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"bbx-go/contracts/cli/grammar"
@@ -123,6 +125,17 @@ func numericOperand(kind string, value any) bool {
 	return false
 }
 
+// jsonstrict preserves out-of-range machine integers as json.Number. Only
+// number options must survive the reference bridge’s float finiteness test.
+func integerOverflowsFloat(kind string, value any) bool {
+	n, ok := value.(json.Number)
+	if !ok || kind != "number" || strings.ContainsAny(string(n), ".Ee") {
+		return false
+	}
+	_, err := n.Float64()
+	return errors.Is(err, strconv.ErrRange)
+}
+
 func encodeOption(opt grammar.OptionSpec, value any) (string, error) {
 	if slices.Contains(grammar.JSONOptionNames(), opt.Flag) {
 		return encodeJSON(opt.Flag, value)
@@ -135,7 +148,11 @@ func encodeOption(opt grammar.OptionSpec, value any) (string, error) {
 	if text, ok := value.(string); ok {
 		return text, nil
 	}
-	if numericOperand(numericKind(opt.Flag), value) {
+	kind := numericKind(opt.Flag)
+	if integerOverflowsFloat(kind, value) {
+		return "", fmt.Errorf("int too large to convert to float")
+	}
+	if numericOperand(kind, value) {
 		if encoded, err := jsonstrict.Marshal(value); err == nil {
 			return string(encoded), nil
 		}

@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"encoding/json"
 	"math"
+	"math/big"
 	"os"
 	"reflect"
 	"slices"
@@ -214,5 +215,59 @@ func TestNumericAndJSONErrors(t *testing.T) {
 	}
 	if _, _, err := mcp.ArgsToCLI("wait", map[string]any{"repo": "/r", "branch": "feat/x", "timeout_sec": math.Inf(-1)}, nil); err == nil {
 		t.Fatal("accepted infinity")
+	}
+}
+
+// The original number options call isfinite, preserving the integer's text
+// unless its conversion overflows. Integer options perform no such conversion.
+func TestMCPIntegerAtNumberBoundary(t *testing.T) {
+	// The tie after the largest binary64 value rounds to infinity.
+	pow2 := func(n uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), n) }
+	tie := new(big.Int).Sub(pow2(1024), pow2(970))
+	last := new(big.Int).Sub(tie, big.NewInt(1))
+	for _, tc := range []struct {
+		value    string
+		overflow bool
+	}{
+		{"9223372036854775808", false},
+		{"1" + strings.Repeat("0", 308), false},
+		{last.String(), false},
+		{tie.String(), true},
+		{"1" + strings.Repeat("0", 309), true},
+		{"-1" + strings.Repeat("0", 309), true},
+		{strings.Repeat("7", 4300), true},
+	} {
+		value, err := jsonstrict.Decode([]byte(tc.value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range []string{"wait", "branch"} {
+			args := map[string]any{"repo": "/repo", "branch": "feat/x"}
+			flag := "--timeout-sec="
+			if command == "wait" {
+				args["timeout_sec"] = value
+			} else {
+				args["goal"], args["gate"], args["deadline_ts"] = "test", "true", value
+				flag = "--deadline-ts="
+			}
+			argv, body, err := mcp.ArgsToCLI(command, args, nil)
+			if tc.overflow {
+				if err == nil || err.Error() != "int too large to convert to float" || argv != nil || body != nil {
+					t.Errorf("%s accepted overflowing %d-byte integer or lost original diagnostic: %v", command, len(tc.value), err)
+				}
+			} else if err != nil || body != nil || !slices.Contains(argv, flag+tc.value) {
+				t.Errorf("%s lost original %d-byte integer: %v", command, len(tc.value), err)
+			}
+		}
+		run := map[string]any{"repo": "/repo", "run_id": "test", "slice_id": "one", "max_attempts": value}
+		argv, _, err := mcp.ArgsToCLI("run", run, nil)
+		if err != nil || !slices.Contains(argv, "--max-attempts="+tc.value) {
+			t.Errorf("integer option changed: %v", err)
+		}
+		wait := map[string]any{"repo": "/repo", "branch": "job", "timeout_sec": tc.value}
+		argv, _, err = mcp.ArgsToCLI("wait", wait, nil)
+		if err != nil || !slices.Contains(argv, "--timeout-sec="+tc.value) {
+			t.Errorf("literal option changed: %v", err)
+		}
 	}
 }
