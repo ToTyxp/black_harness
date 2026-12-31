@@ -1,0 +1,21 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "pool": {
+        "running": false,
+        "stopping": false,
+        "pid": null,
+        "snapshot_root": "",
+        "active_turns": 0,
+        "live_turns": [],
+        "recent_tok_per_sec": null,
+        "cache_hit_rate": null,
+        "reachable": true,
+        "error": "",
+        "pool_instance_id": null
+      },
+      "cows": []
+    }
+  ]
+}
