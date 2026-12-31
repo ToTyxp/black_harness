@@ -1,0 +1,109 @@
+// bbx-check is run at the root of an independent BBX-GO checkout.
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"bbx-go/internal/check/architecture"
+	"bbx-go/internal/check/catalog"
+	"bbx-go/internal/check/deps"
+	"bbx-go/internal/check/source"
+)
+
+const policyFile = "check-policy.json"
+
+type workspace struct {
+	root string
+	home string
+	env  []string
+	out  io.Writer
+}
+
+func main() { launch(os.Args, os.Exit) }
+
+func launch(args []string, exit func(int)) {
+	root, err := os.Getwd()
+	if err == nil {
+		err = run(root, args, os.Stdout)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bbx-check:", err)
+		exit(1)
+	}
+}
+
+// Keep tool downloads, telemetry, test sandboxes and reports inside the repository.
+func open(root string, out io.Writer) (workspace, error) {
+	home := filepath.Join(root, ".git", "bbx")
+	tmp := filepath.Join(home, "tmp")
+	git := filepath.Dir(home)
+	for _, dir := range []string{git, home, tmp, filepath.Join(home, "home"), filepath.Join(home, "cache"), filepath.Join(home, "mod")} {
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) && dir != git {
+			err = os.Mkdir(dir, 0700)
+			if err == nil {
+				continue
+			}
+		}
+		if err != nil || !info.IsDir() {
+			return workspace{}, fmt.Errorf("需要仓内独立目录 %s (%v)", dir, err)
+		}
+	}
+	return workspace{root, home, []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Join(home, "home"), "TMPDIR=" + tmp,
+		"GOCACHE=" + filepath.Join(home, "cache"), "GOMODCACHE=" + filepath.Join(home, "mod"),
+		"GOPATH=" + filepath.Join(home, "home", "go"),
+		"GOPROXY=off", "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "CGO_ENABLED=0",
+		"GOFLAGS=-mod=readonly -buildvcs=false",
+	}, out}, nil
+}
+
+func run(root string, args []string, out io.Writer) error {
+	w, err := open(root, out)
+	if err != nil {
+		return err
+	}
+	args = args[1:]
+	if len(args) == 1 {
+		switch args[0] {
+		case "fast":
+			return w.fast(root)
+		}
+	}
+	return fmt.Errorf("用法 bbx-check fast")
+}
+
+func (w workspace) fast(dir string) error {
+	policy, err := os.ReadFile(filepath.Join(dir, policyFile))
+	if err != nil {
+		return err
+	}
+	return w.static(dir, policy, true)
+}
+
+func (w workspace) static(dir string, policy []byte, checkCatalog bool) error {
+	start := time.Now()
+	checks := []struct {
+		name  string
+		check func() error
+	}{
+		{"source", func() error { return source.Check(dir, policy) }},
+		{"deps", func() error { return deps.Check(dir, policy, w.env) }},
+		{"architecture", func() error { return architecture.Check(dir) }},
+		{"catalog", func() error { return catalog.Check(dir) }},
+	}
+	for _, rule := range checks {
+		if rule.name == "catalog" && !checkCatalog {
+			continue
+		}
+		if err := rule.check(); err != nil {
+			return fmt.Errorf("%s: %w", rule.name, err)
+		}
+	}
+	fmt.Fprintf(w.out, "fast OK %s\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
