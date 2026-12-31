@@ -31,7 +31,11 @@ func TestCodexActiveRelease(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte("verified rules"), 0444); err != nil {
+		mode := os.FileMode(0444)
+		if asset == codexproject.Entry {
+			mode = 0555
+		}
+		if err := os.WriteFile(path, []byte("verified rules"), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

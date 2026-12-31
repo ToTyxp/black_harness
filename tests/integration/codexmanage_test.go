@@ -24,7 +24,11 @@ func TestCodexModeIsProjectLocal(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(file, []byte("test fixture"), 0444); err != nil {
+		mode := os.FileMode(0444)
+		if asset == codexproject.Entry {
+			mode = 0555
+		}
+		if err := os.WriteFile(file, []byte("test fixture"), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

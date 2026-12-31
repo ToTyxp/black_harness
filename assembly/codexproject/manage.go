@@ -181,8 +181,15 @@ func encodeConfig(config, hooks map[string]any) ([]byte, error) {
 
 func releaseReady(current string) bool {
 	for _, name := range []string{Entry, Prompt} {
-		info, err := os.Stat(filepath.Join(current, name))
+		path := filepath.Join(current, name)
+		info, err := os.Stat(path)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0 {
+			return false
+		}
+		// Check the caller's execute access. A bit belonging to another
+		// permission class alone cannot make the hook runnable.
+		const execute = 1 // POSIX X_OK
+		if name == Entry && syscall.Access(path, execute) != nil {
 			return false
 		}
 	}

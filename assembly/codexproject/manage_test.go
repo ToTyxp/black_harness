@@ -33,7 +33,11 @@ func prepareAssets(t *testing.T, current string) {
 	for _, asset := range []string{Entry, Prompt} {
 		file := filepath.Join(current, asset)
 		must(t, os.MkdirAll(filepath.Dir(file), 0700))
-		must(t, os.WriteFile(file, []byte("test asset"), 0444))
+		mode := fs.FileMode(0444)
+		if asset == Entry {
+			mode = 0555
+		}
+		must(t, os.WriteFile(file, []byte("test asset"), mode))
 	}
 }
 
@@ -273,5 +277,31 @@ func TestInstallationErrorsPreserveInputs(t *testing.T) {
 	must(t, err)
 	if string(data) != "pinned" {
 		t.Fatal("original changed")
+	}
+}
+
+func TestCodexEntryMustBeExecutable(t *testing.T) {
+	repo, current := project(t)
+	prepareAssets(t, current)
+	entry := filepath.Join(current, Entry)
+	for _, mode := range []fs.FileMode{0444, 0401, 0450, 0555} {
+		must(t, os.Chmod(entry, mode))
+		status, err := Manage("status", repo)
+		must(t, err)
+		allowed := mode == 0555
+		t.Logf("entry %04o, release ready %v, want %v", mode, status["release_ready"], allowed)
+		if status["release_ready"] != allowed {
+			t.Errorf("mode %04o does not reflect caller access", mode)
+			continue
+		}
+		if !allowed {
+			_, err = Manage("enable", repo)
+			if err == nil {
+				t.Fatalf("installed an unusable hook with mode %04o", mode)
+			}
+			if _, err := os.Stat(filepath.Join(repo, Hooks)); !os.IsNotExist(err) {
+				t.Fatal("created hooks after access check failed")
+			}
+		}
 	}
 }

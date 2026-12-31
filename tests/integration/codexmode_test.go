@@ -36,7 +36,11 @@ func TestCodexModeBinary(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(file, []byte("offline fixture"), 0444); err != nil {
+		mode := os.FileMode(0444)
+		if name == codexproject.Entry {
+			mode = 0555
+		}
+		if err := os.WriteFile(file, []byte("offline fixture"), mode); err != nil {
 			t.Fatal(err)
 		}
 	}
