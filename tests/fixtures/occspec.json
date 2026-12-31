@@ -1,0 +1,85 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": {},
+      "expected": {
+        "scope": {
+          "allowed": [],
+          "protected": []
+        },
+        "intent": "",
+        "verify_cmd": "",
+        "context_refs": []
+      }
+    },
+    {
+      "raw": {
+        "intent": "  fix  ",
+        "verify_cmd": "go test",
+        "scope": {
+          "allowed": [
+            "src/**"
+          ],
+          "protected": [
+            "docs"
+          ]
+        },
+        "context_refs": [
+          "README.md"
+        ],
+        "effort": "high",
+        "goal": " hi ",
+        "plan": " p ",
+        "agy_session_dir": "   "
+      },
+      "expected": {
+        "scope": {
+          "allowed": [
+            "src/**"
+          ],
+          "protected": [
+            "docs"
+          ]
+        },
+        "intent": "fix",
+        "verify_cmd": "go test",
+        "goal": "hi",
+        "effort": "high",
+        "plan": " p ",
+        "context_refs": [
+          "README.md"
+        ]
+      }
+    },
+    {
+      "raw": {
+        "edits": [
+          {
+            "op": "create",
+            "path": "a",
+            "new": "x"
+          }
+        ]
+      },
+      "expected": {
+        "scope": {
+          "allowed": [],
+          "protected": []
+        },
+        "intent": "",
+        "verify_cmd": "",
+        "context_refs": [],
+        "edits": [
+          {
+            "op": "create",
+            "path": "a",
+            "old": null,
+            "new": "x",
+            "from_path": null
+          }
+        ]
+      }
+    }
+  ]
+}
