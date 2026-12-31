@@ -1,0 +1,10 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": [
+    "boxes/security_guard/policy.py"
+  ],
+  "fixture": "tests/fixtures/guard_workerroots.json",
+  "contract": "TestWorkerRootsContract",
+  "integration": "tests/integration/guard_workerroots_test.go"
+}

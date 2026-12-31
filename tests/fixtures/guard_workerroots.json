@@ -1,0 +1,74 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "home": "/host",
+      "denied": [
+        "/host/.agents/skills",
+        "/host/.aws",
+        "/host/.codex/.env",
+        "/host/.codex/auth.json",
+        "/host/.codex/config.toml",
+        "/host/.codex/proxy-switcher-backups",
+        "/host/.config/bbx-runtime",
+        "/host/.gemini-codex-runs/logs",
+        "/host/.gemini/antigravity/agyhub_summaries_proto.pb",
+        "/host/.gemini/antigravity/antigravity_state.pbtxt",
+        "/host/.gemini/antigravity/conversation_summaries.db",
+        "/host/.gemini/antigravity/conversation_summaries.db-shm",
+        "/host/.gemini/antigravity/conversation_summaries.db-wal",
+        "/host/.gemini/antigravity/conversations",
+        "/host/.gemini/antigravity/daemon",
+        "/host/.gemini/antigravity/installation_id",
+        "/host/.gemini/antigravity/jetbox_summaries_proto.pb",
+        "/host/.gemini/antigravity/jetski_state.pbtxt",
+        "/host/.gemini/antigravity/persistent_terminals",
+        "/host/.gemini/antigravity/plugin_data",
+        "/host/.gemini/antigravity/sidecar_data",
+        "/host/.netrc",
+        "/host/.ssh"
+      ],
+      "readonly": [
+        "/host/.gemini/antigravity/brain"
+      ]
+    },
+    {
+      "home": "/host",
+      "config": "/cfg",
+      "codex_home": "/user/codex",
+      "denied": [
+        "/cfg",
+        "/host/.agents/skills",
+        "/host/.aws",
+        "/host/.codex/.env",
+        "/host/.codex/auth.json",
+        "/host/.codex/config.toml",
+        "/host/.codex/proxy-switcher-backups",
+        "/host/.config/bbx-runtime",
+        "/host/.gemini-codex-runs/logs",
+        "/host/.gemini/antigravity/agyhub_summaries_proto.pb",
+        "/host/.gemini/antigravity/antigravity_state.pbtxt",
+        "/host/.gemini/antigravity/conversation_summaries.db",
+        "/host/.gemini/antigravity/conversation_summaries.db-shm",
+        "/host/.gemini/antigravity/conversation_summaries.db-wal",
+        "/host/.gemini/antigravity/conversations",
+        "/host/.gemini/antigravity/daemon",
+        "/host/.gemini/antigravity/installation_id",
+        "/host/.gemini/antigravity/jetbox_summaries_proto.pb",
+        "/host/.gemini/antigravity/jetski_state.pbtxt",
+        "/host/.gemini/antigravity/persistent_terminals",
+        "/host/.gemini/antigravity/plugin_data",
+        "/host/.gemini/antigravity/sidecar_data",
+        "/host/.netrc",
+        "/host/.ssh",
+        "/user/codex/.env",
+        "/user/codex/auth.json",
+        "/user/codex/config.toml",
+        "/user/codex/proxy-switcher-backups"
+      ],
+      "readonly": [
+        "/host/.gemini/antigravity/brain"
+      ]
+    }
+  ]
+}
