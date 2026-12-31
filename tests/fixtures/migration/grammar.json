@@ -1,0 +1,8 @@
+{
+  "package": "contracts/cli/grammar",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/cli/_cli_grammar.py", "contracts/cli/cli_contract.py"],
+  "fixture": "tests/fixtures/grammar.json",
+  "contract": "TestGrammarContract",
+  "integration": "tests/integration/grammar_test.go"
+}

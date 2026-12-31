@@ -1,0 +1,2683 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "version": "16.0",
+  "commands": [
+    {
+      "mcp_repo_default": null,
+      "name": "branch",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "agy",
+            "codex"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--coordinator",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--base",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--plan",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--goal",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--gate",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--protect",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--agy-session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--frozen-model",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--max-effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "max_attempts",
+          "file_operand": false,
+          "flag": "--max-attempts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "max_parallel",
+          "file_operand": false,
+          "flag": "--max-parallel",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "deadline_ts",
+          "file_operand": false,
+          "flag": "--deadline-ts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--reset",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "delegate",
+      "options": [
+        {
+          "choices": [
+            "open",
+            "shrink",
+            "escalate",
+            "takeover",
+            "abort"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--action",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--deputy-id",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--allow",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--read-pins",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--protect",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--goal",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--gate",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--max-attempts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--max-parallel",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--deadline-ts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--max-effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--draft-sha",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--reason",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "lead",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "flash",
+            "inherit"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--tier",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--conversation",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "sync",
+            "repair"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--action",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "submit",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--request-id",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--intent",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--slices",
+          "mcp_exposed": true,
+          "mutex_group": "submit_mode",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--slices-file",
+          "mcp_exposed": false,
+          "mutex_group": "submit_mode",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--verify-cmd",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--allow",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--read-pins",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--protect",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--context-refs",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--plan",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--prior-review",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--agy-session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--model",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "max_attempts",
+          "file_operand": false,
+          "flag": "--max-attempts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--run-id",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "wait",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--lease-ids",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "timeout_sec",
+          "file_operand": false,
+          "flag": "--timeout-sec",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "abort",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--lease-id",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": "",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--reason",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "review",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--focus",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--multi-agent",
+          "mcp_exposed": true,
+          "mutex_group": "multi_agent",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--no-multi-agent",
+          "mcp_exposed": false,
+          "mutex_group": "multi_agent",
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--gate",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--plan",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--prior-review",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--protect",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--out",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--agy-session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": "high",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--model",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "exec",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--prompt",
+          "mcp_exposed": true,
+          "mutex_group": "prompt",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--prompt-text",
+          "mcp_exposed": true,
+          "mutex_group": "prompt",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--instructions",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--schema",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--out",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "readonly",
+            "cow"
+          ],
+          "default": "readonly",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--sandbox",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--model",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--agy-session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "multi_agent",
+          "file_operand": false,
+          "flag": "--multi-agent",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": ".",
+      "name": "consult",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": true,
+          "flag": "--prompt",
+          "mcp_exposed": true,
+          "mutex_group": "prompt",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--prompt-text",
+          "mcp_exposed": true,
+          "mutex_group": "prompt",
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "multi_agent",
+          "file_operand": false,
+          "flag": "--multi-agent",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "merge-main",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--cleanup",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        [
+          "branch",
+          true
+        ],
+        [
+          "verified_sha",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "merge-branch",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--cleanup",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        [
+          "branch",
+          true
+        ],
+        [
+          "verified_sha",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "status",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--pool",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--probe",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--stats",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--branch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--history",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        [
+          "repo",
+          false
+        ],
+        [
+          "run_id",
+          false
+        ],
+        [
+          "slice_id",
+          false
+        ]
+      ],
+      "repo": false
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "run",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--model",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--effort",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--auto-stage",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "continue_turn",
+          "file_operand": false,
+          "flag": "--continue",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": "",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--note",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--findings",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--expect-round",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "max_attempts",
+          "file_operand": false,
+          "flag": "--max-attempts",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "fresh_session",
+          "file_operand": false,
+          "flag": "--fresh-session",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": "rebase_target",
+          "file_operand": false,
+          "flag": "--rebase-target",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        [
+          "run_id",
+          true
+        ],
+        [
+          "slice_id",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "reverify",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--auto-stage",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        },
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--expect-round",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        },
+        {
+          "choices": [],
+          "default": "",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--note",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [
+        [
+          "run_id",
+          true
+        ],
+        [
+          "slice_id",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "update-spec",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--patch",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": true,
+          "takes_value": true
+        }
+      ],
+      "positionals": [
+        [
+          "run_id",
+          true
+        ],
+        [
+          "slice_id",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "recast",
+      "options": [
+        {
+          "choices": [],
+          "default": "",
+          "dest": null,
+          "file_operand": false,
+          "flag": "--reason",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": true
+        }
+      ],
+      "positionals": [
+        [
+          "run_id",
+          true
+        ],
+        [
+          "slice_id",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "land-batch",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--handoff",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [
+        [
+          "run_id",
+          true
+        ]
+      ],
+      "repo": true
+    },
+    {
+      "mcp_repo_default": null,
+      "name": "gc",
+      "options": [
+        {
+          "choices": [],
+          "default": null,
+          "dest": null,
+          "file_operand": false,
+          "flag": "--apply",
+          "mcp_exposed": true,
+          "mutex_group": null,
+          "required": false,
+          "takes_value": false
+        }
+      ],
+      "positionals": [],
+      "repo": true
+    }
+  ],
+  "cases": [
+    {
+      "argv": [
+        "bbx",
+        "-h"
+      ],
+      "code": 0,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\n\nHeadless BBX V10 sandboxed worker & OCC runtime\n\npositional arguments:\n  {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc}\n\noptions:\n  -h, --help            show this help message and exit\n"
+    },
+    {
+      "argv": [
+        "bbx"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: the following arguments are required: command\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "unknown"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: argument command: invalid choice: 'unknown' (choose from 'branch', 'delegate', 'lead', 'submit', 'wait', 'abort', 'review', 'exec', 'consult', 'merge-main', 'merge-branch', 'status', 'run', 'reverify', 'update-spec', 'recast', 'land-batch', 'gc')\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "--bad"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: the following arguments are required: command\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "--help=no"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: argument -h/--help: ignored explicit argument 'no'\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "--bad",
+        "gc",
+        "/repo"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: --bad\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--bad"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: --bad\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--apply=1"
+      ],
+      "code": 2,
+      "text": "usage: bbx gc [-h] [--apply] repo\nbbx gc: error: argument --apply: ignored explicit argument '1'\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "review",
+        "/repo",
+        "--branch=feat/test",
+        "--multi-agent",
+        "--no-multi-agent"
+      ],
+      "code": 2,
+      "text": "usage: bbx review [-h] --branch BRANCH [--focus FOCUS] [--multi-agent |\n                  --no-multi-agent] [--gate GATE] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--protect PROTECT]\n                  [--out OUT] [--agy-session AGY_SESSION]\n                  [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                  repo\nbbx review: error: argument --no-multi-agent: not allowed with argument --multi-agent\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "submit",
+        "/repo",
+        "--branch=x",
+        "--request-id=a",
+        "--slices=[]",
+        "--slices-file=y"
+      ],
+      "code": 2,
+      "text": "usage: bbx submit [-h] --branch BRANCH --request-id REQUEST_ID\n                  [--intent INTENT] [--slices SLICES |\n                  --slices-file SLICES_FILE] [--verify-cmd VERIFY_CMD]\n                  [--allow ALLOW] [--read-pins READ_PINS] [--protect PROTECT]\n                  [--context-refs CONTEXT_REFS] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--agy-session AGY_SESSION]\n                  [--model MODEL] [--effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--run-id RUN_ID]\n                  repo\nbbx submit: error: argument --slices-file: not allowed with argument --slices\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "/repo"
+      ],
+      "code": 2,
+      "text": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\nbbx consult: error: one of the arguments --prompt --prompt-text is required\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "exec",
+        "/repo",
+        "--prompt=a",
+        "--prompt-text=b"
+      ],
+      "code": 2,
+      "text": "usage: bbx exec [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                [--instructions INSTRUCTIONS] [--schema SCHEMA] [--out OUT]\n                [--sandbox {readonly,cow}]\n                [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                [--session SESSION] [--agy-session AGY_SESSION]\n                [--multi-agent]\n                repo\nbbx exec: error: argument --prompt-text: not allowed with argument --prompt\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "lead",
+        "/repo",
+        "--tier=bad"
+      ],
+      "code": 2,
+      "text": "usage: bbx lead [-h] --branch BRANCH --tier {flash,inherit}\n                [--conversation CONVERSATION] [--action {sync,repair}]\n                repo\nbbx lead: error: argument --tier: invalid choice: 'bad' (choose from 'flash', 'inherit')\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "/r",
+        "a",
+        "b",
+        "c"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: c\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "exec",
+        "/repo",
+        "--prompt-text"
+      ],
+      "code": 2,
+      "text": "usage: bbx exec [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                [--instructions INSTRUCTIONS] [--schema SCHEMA] [--out OUT]\n                [--sandbox {readonly,cow}]\n                [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                [--session SESSION] [--agy-session AGY_SESSION]\n                [--multi-agent]\n                repo\nbbx exec: error: argument --prompt-text: expected one argument\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "wait",
+        "/r",
+        "--branch",
+        "--timeout-sec=1"
+      ],
+      "code": 2,
+      "text": "usage: bbx wait [-h] --branch BRANCH [--lease-ids LEASE_IDS]\n                [--timeout-sec TIMEOUT_SEC]\n                repo\nbbx wait: error: argument --branch: expected one argument\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "--stats",
+        "--history"
+      ],
+      "code": 0,
+      "values": {
+        "branch": null,
+        "command": "status",
+        "history": true,
+        "pool": false,
+        "probe": false,
+        "repo": null,
+        "run_id": null,
+        "slice_id": null,
+        "stats": true
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "run",
+        "/r",
+        "a",
+        "b",
+        "--effort=max"
+      ],
+      "code": 2,
+      "text": "usage: bbx run [-h] [--model MODEL] [--effort {low,medium,high}]\n               [--auto-stage] [--continue] [--note NOTE] [--findings FINDINGS]\n               [--expect-round EXPECT_ROUND] [--max-attempts MAX_ATTEMPTS]\n               [--fresh-session] [--rebase-target]\n               repo run_id slice_id\nbbx run: error: argument --effort: invalid choice: 'max' (choose from 'low', 'medium', 'high')\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "/r",
+        "--stats",
+        "id"
+      ],
+      "code": 0,
+      "values": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": "/r",
+        "run_id": "id",
+        "slice_id": null,
+        "stats": true
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "--",
+        "-1",
+        "-2",
+        "-3"
+      ],
+      "code": 0,
+      "values": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": "-1",
+        "run_id": "-2",
+        "slice_id": "-3",
+        "stats": false
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "review",
+        "/repo",
+        "--branch=test",
+        "--no-multi-agent"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "branch": "test",
+        "command": "review",
+        "effort": "high",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": false,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "submit",
+        "/repo",
+        "--branch",
+        "x",
+        "--request-id",
+        "r",
+        "--intent",
+        "i",
+        "--verify-cmd",
+        "test",
+        "--max-attempts",
+        "-2",
+        "--protect=a,b"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "allow": null,
+        "branch": "x",
+        "command": "submit",
+        "context_refs": null,
+        "effort": null,
+        "intent": "i",
+        "max_attempts": "-2",
+        "model": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": "a,b",
+        "read_pins": null,
+        "repo": "/repo",
+        "request_id": "r",
+        "run_id": null,
+        "slices": null,
+        "slices_file": null,
+        "verify_cmd": "test"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "--apply",
+        "--apply",
+        "/repo"
+      ],
+      "code": 0,
+      "values": {
+        "apply": true,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--",
+        "-h"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: -h\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "-hA"
+      ],
+      "code": 0,
+      "text": "usage: bbx gc [-h] [--apply] repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help  show this help message and exit\n  --apply\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "run",
+        "/repo",
+        "run",
+        "s",
+        "--continue",
+        "--note",
+        "first",
+        "--note",
+        "second"
+      ],
+      "code": 0,
+      "values": {
+        "auto_stage": false,
+        "command": "run",
+        "continue_turn": true,
+        "effort": null,
+        "expect_round": null,
+        "findings": null,
+        "fresh_session": false,
+        "max_attempts": null,
+        "model": null,
+        "note": "second",
+        "rebase_target": false,
+        "repo": "/repo",
+        "run_id": "run",
+        "slice_id": "s"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "branch",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx branch [-h] --branch BRANCH [--coordinator {agy,codex}]\n                  [--base BASE] [--plan PLAN] [--goal GOAL] --gate GATE\n                  [--protect PROTECT] [--agy-session AGY_SESSION]\n                  [--frozen-model FROZEN_MODEL]\n                  [--max-effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--max-parallel MAX_PARALLEL]\n                  [--deadline-ts DEADLINE_TS] [--reset]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --coordinator {agy,codex}\n  --base BASE\n  --plan PLAN\n  --goal GOAL\n  --gate GATE\n  --protect PROTECT\n  --agy-session AGY_SESSION\n  --frozen-model FROZEN_MODEL\n  --max-effort {low,medium,high}\n  --max-attempts MAX_ATTEMPTS\n  --max-parallel MAX_PARALLEL\n  --deadline-ts DEADLINE_TS\n  --reset\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "branch"
+      ],
+      "code": 2,
+      "text": "usage: bbx branch [-h] --branch BRANCH [--coordinator {agy,codex}]\n                  [--base BASE] [--plan PLAN] [--goal GOAL] --gate GATE\n                  [--protect PROTECT] [--agy-session AGY_SESSION]\n                  [--frozen-model FROZEN_MODEL]\n                  [--max-effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--max-parallel MAX_PARALLEL]\n                  [--deadline-ts DEADLINE_TS] [--reset]\n                  repo\nbbx branch: error: the following arguments are required: repo, --branch, --gate\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "delegate",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx delegate [-h] --action {open,shrink,escalate,takeover,abort}\n                    --branch BRANCH [--deputy-id DEPUTY_ID] [--allow ALLOW]\n                    [--read-pins READ_PINS] [--protect PROTECT] [--goal GOAL]\n                    [--gate GATE] [--max-attempts MAX_ATTEMPTS]\n                    [--max-parallel MAX_PARALLEL] [--deadline-ts DEADLINE_TS]\n                    [--max-effort {low,medium,high}] [--draft-sha DRAFT_SHA]\n                    [--reason REASON]\n                    repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --action {open,shrink,escalate,takeover,abort}\n  --branch BRANCH\n  --deputy-id DEPUTY_ID\n  --allow ALLOW\n  --read-pins READ_PINS\n  --protect PROTECT\n  --goal GOAL\n  --gate GATE\n  --max-attempts MAX_ATTEMPTS\n  --max-parallel MAX_PARALLEL\n  --deadline-ts DEADLINE_TS\n  --max-effort {low,medium,high}\n  --draft-sha DRAFT_SHA\n  --reason REASON\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "delegate"
+      ],
+      "code": 2,
+      "text": "usage: bbx delegate [-h] --action {open,shrink,escalate,takeover,abort}\n                    --branch BRANCH [--deputy-id DEPUTY_ID] [--allow ALLOW]\n                    [--read-pins READ_PINS] [--protect PROTECT] [--goal GOAL]\n                    [--gate GATE] [--max-attempts MAX_ATTEMPTS]\n                    [--max-parallel MAX_PARALLEL] [--deadline-ts DEADLINE_TS]\n                    [--max-effort {low,medium,high}] [--draft-sha DRAFT_SHA]\n                    [--reason REASON]\n                    repo\nbbx delegate: error: the following arguments are required: repo, --action, --branch\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "lead",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx lead [-h] --branch BRANCH --tier {flash,inherit}\n                [--conversation CONVERSATION] [--action {sync,repair}]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --tier {flash,inherit}\n  --conversation CONVERSATION\n  --action {sync,repair}\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "lead"
+      ],
+      "code": 2,
+      "text": "usage: bbx lead [-h] --branch BRANCH --tier {flash,inherit}\n                [--conversation CONVERSATION] [--action {sync,repair}]\n                repo\nbbx lead: error: the following arguments are required: repo, --branch, --tier\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "submit",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx submit [-h] --branch BRANCH --request-id REQUEST_ID\n                  [--intent INTENT] [--slices SLICES |\n                  --slices-file SLICES_FILE] [--verify-cmd VERIFY_CMD]\n                  [--allow ALLOW] [--read-pins READ_PINS] [--protect PROTECT]\n                  [--context-refs CONTEXT_REFS] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--agy-session AGY_SESSION]\n                  [--model MODEL] [--effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--run-id RUN_ID]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --request-id REQUEST_ID\n  --intent INTENT\n  --slices SLICES\n  --slices-file SLICES_FILE\n  --verify-cmd VERIFY_CMD\n  --allow ALLOW\n  --read-pins READ_PINS\n  --protect PROTECT\n  --context-refs CONTEXT_REFS\n  --plan PLAN\n  --prior-review PRIOR_REVIEW\n  --agy-session AGY_SESSION\n  --model MODEL\n  --effort {low,medium,high}\n  --max-attempts MAX_ATTEMPTS\n  --run-id RUN_ID\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "submit"
+      ],
+      "code": 2,
+      "text": "usage: bbx submit [-h] --branch BRANCH --request-id REQUEST_ID\n                  [--intent INTENT] [--slices SLICES |\n                  --slices-file SLICES_FILE] [--verify-cmd VERIFY_CMD]\n                  [--allow ALLOW] [--read-pins READ_PINS] [--protect PROTECT]\n                  [--context-refs CONTEXT_REFS] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--agy-session AGY_SESSION]\n                  [--model MODEL] [--effort {low,medium,high}]\n                  [--max-attempts MAX_ATTEMPTS] [--run-id RUN_ID]\n                  repo\nbbx submit: error: the following arguments are required: repo, --branch, --request-id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "wait",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx wait [-h] --branch BRANCH [--lease-ids LEASE_IDS]\n                [--timeout-sec TIMEOUT_SEC]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --lease-ids LEASE_IDS\n  --timeout-sec TIMEOUT_SEC\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "wait"
+      ],
+      "code": 2,
+      "text": "usage: bbx wait [-h] --branch BRANCH [--lease-ids LEASE_IDS]\n                [--timeout-sec TIMEOUT_SEC]\n                repo\nbbx wait: error: the following arguments are required: repo, --branch\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "abort",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx abort [-h] --branch BRANCH --lease-id LEASE_ID [--reason REASON]\n                 repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help           show this help message and exit\n  --branch BRANCH\n  --lease-id LEASE_ID\n  --reason REASON\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "abort"
+      ],
+      "code": 2,
+      "text": "usage: bbx abort [-h] --branch BRANCH --lease-id LEASE_ID [--reason REASON]\n                 repo\nbbx abort: error: the following arguments are required: repo, --branch, --lease-id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "review",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx review [-h] --branch BRANCH [--focus FOCUS] [--multi-agent |\n                  --no-multi-agent] [--gate GATE] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--protect PROTECT]\n                  [--out OUT] [--agy-session AGY_SESSION]\n                  [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                  repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --branch BRANCH\n  --focus FOCUS\n  --multi-agent\n  --no-multi-agent\n  --gate GATE\n  --plan PLAN\n  --prior-review PRIOR_REVIEW\n  --protect PROTECT\n  --out OUT\n  --agy-session AGY_SESSION\n  --effort {low,medium,high,xhigh,max}\n  --model MODEL\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "review"
+      ],
+      "code": 2,
+      "text": "usage: bbx review [-h] --branch BRANCH [--focus FOCUS] [--multi-agent |\n                  --no-multi-agent] [--gate GATE] [--plan PLAN]\n                  [--prior-review PRIOR_REVIEW] [--protect PROTECT]\n                  [--out OUT] [--agy-session AGY_SESSION]\n                  [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                  repo\nbbx review: error: the following arguments are required: repo, --branch\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "exec",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx exec [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                [--instructions INSTRUCTIONS] [--schema SCHEMA] [--out OUT]\n                [--sandbox {readonly,cow}]\n                [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                [--session SESSION] [--agy-session AGY_SESSION]\n                [--multi-agent]\n                repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --prompt PROMPT\n  --prompt-text PROMPT_TEXT\n  --instructions INSTRUCTIONS\n  --schema SCHEMA\n  --out OUT\n  --sandbox {readonly,cow}\n  --effort {low,medium,high,xhigh,max}\n  --model MODEL\n  --session SESSION\n  --agy-session AGY_SESSION\n  --multi-agent\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "exec"
+      ],
+      "code": 2,
+      "text": "usage: bbx exec [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                [--instructions INSTRUCTIONS] [--schema SCHEMA] [--out OUT]\n                [--sandbox {readonly,cow}]\n                [--effort {low,medium,high,xhigh,max}] [--model MODEL]\n                [--session SESSION] [--agy-session AGY_SESSION]\n                [--multi-agent]\n                repo\nbbx exec: error: the following arguments are required: repo\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help            show this help message and exit\n  --prompt PROMPT\n  --prompt-text PROMPT_TEXT\n  --effort {low,medium,high,xhigh,max}\n  --multi-agent\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult"
+      ],
+      "code": 2,
+      "text": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\nbbx consult: error: the following arguments are required: repo\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-main",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx merge-main [-h] [--cleanup] repo branch verified_sha\n\npositional arguments:\n  repo\n  branch\n  verified_sha\n\noptions:\n  -h, --help    show this help message and exit\n  --cleanup\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-main"
+      ],
+      "code": 2,
+      "text": "usage: bbx merge-main [-h] [--cleanup] repo branch verified_sha\nbbx merge-main: error: the following arguments are required: repo, branch, verified_sha\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-branch",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx merge-branch [-h] [--cleanup] repo branch verified_sha\n\npositional arguments:\n  repo\n  branch\n  verified_sha\n\noptions:\n  -h, --help    show this help message and exit\n  --cleanup\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-branch"
+      ],
+      "code": 2,
+      "text": "usage: bbx merge-branch [-h] [--cleanup] repo branch verified_sha\nbbx merge-branch: error: the following arguments are required: repo, branch, verified_sha\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx status [-h] [--pool] [--probe] [--stats] [--branch BRANCH]\n                  [--history]\n                  [repo] [run_id] [slice_id]\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help       show this help message and exit\n  --pool\n  --probe\n  --stats\n  --branch BRANCH\n  --history\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status"
+      ],
+      "code": 0,
+      "values": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": null,
+        "run_id": null,
+        "slice_id": null,
+        "stats": false
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "run",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx run [-h] [--model MODEL] [--effort {low,medium,high}]\n               [--auto-stage] [--continue] [--note NOTE] [--findings FINDINGS]\n               [--expect-round EXPECT_ROUND] [--max-attempts MAX_ATTEMPTS]\n               [--fresh-session] [--rebase-target]\n               repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help            show this help message and exit\n  --model MODEL\n  --effort {low,medium,high}\n  --auto-stage\n  --continue\n  --note NOTE\n  --findings FINDINGS\n  --expect-round EXPECT_ROUND\n  --max-attempts MAX_ATTEMPTS\n  --fresh-session\n  --rebase-target\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "run"
+      ],
+      "code": 2,
+      "text": "usage: bbx run [-h] [--model MODEL] [--effort {low,medium,high}]\n               [--auto-stage] [--continue] [--note NOTE] [--findings FINDINGS]\n               [--expect-round EXPECT_ROUND] [--max-attempts MAX_ATTEMPTS]\n               [--fresh-session] [--rebase-target]\n               repo run_id slice_id\nbbx run: error: the following arguments are required: repo, run_id, slice_id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "reverify",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx reverify [-h] [--auto-stage] [--expect-round EXPECT_ROUND]\n                    [--note NOTE]\n                    repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help            show this help message and exit\n  --auto-stage\n  --expect-round EXPECT_ROUND\n  --note NOTE\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "reverify"
+      ],
+      "code": 2,
+      "text": "usage: bbx reverify [-h] [--auto-stage] [--expect-round EXPECT_ROUND]\n                    [--note NOTE]\n                    repo run_id slice_id\nbbx reverify: error: the following arguments are required: repo, run_id, slice_id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "update-spec",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx update-spec [-h] --patch PATCH repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help     show this help message and exit\n  --patch PATCH\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "update-spec"
+      ],
+      "code": 2,
+      "text": "usage: bbx update-spec [-h] --patch PATCH repo run_id slice_id\nbbx update-spec: error: the following arguments are required: repo, run_id, slice_id, --patch\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "recast",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx recast [-h] [--reason REASON] repo run_id slice_id\n\npositional arguments:\n  repo\n  run_id\n  slice_id\n\noptions:\n  -h, --help       show this help message and exit\n  --reason REASON\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "recast"
+      ],
+      "code": 2,
+      "text": "usage: bbx recast [-h] [--reason REASON] repo run_id slice_id\nbbx recast: error: the following arguments are required: repo, run_id, slice_id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "land-batch",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx land-batch [-h] [--handoff] repo run_id\n\npositional arguments:\n  repo\n  run_id\n\noptions:\n  -h, --help  show this help message and exit\n  --handoff\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "land-batch"
+      ],
+      "code": 2,
+      "text": "usage: bbx land-batch [-h] [--handoff] repo run_id\nbbx land-batch: error: the following arguments are required: repo, run_id\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "--help"
+      ],
+      "code": 0,
+      "text": "usage: bbx gc [-h] [--apply] repo\n\npositional arguments:\n  repo\n\noptions:\n  -h, --help  show this help message and exit\n  --apply\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc"
+      ],
+      "code": 2,
+      "text": "usage: bbx gc [-h] [--apply] repo\nbbx gc: error: the following arguments are required: repo\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "branch",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--goal",
+        "ship",
+        "--gate",
+        "test",
+        "--coordinator",
+        "agy",
+        "--reset"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "base": null,
+        "branch": "feat/demo",
+        "command": "branch",
+        "coordinator": "agy",
+        "deadline_ts": null,
+        "frozen_model": null,
+        "gate": "test",
+        "goal": "ship",
+        "max_attempts": null,
+        "max_effort": null,
+        "max_parallel": null,
+        "plan": null,
+        "protect": null,
+        "repo": "/repo",
+        "reset": true
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "delegate",
+        "/repo",
+        "--action",
+        "open",
+        "--branch",
+        "feat/demo",
+        "--deputy-id",
+        "api",
+        "--allow",
+        "src",
+        "--goal",
+        "ship",
+        "--gate",
+        "test"
+      ],
+      "code": 0,
+      "values": {
+        "action": "open",
+        "allow": "src",
+        "branch": "feat/demo",
+        "command": "delegate",
+        "deadline_ts": null,
+        "deputy_id": "api",
+        "draft_sha": null,
+        "gate": "test",
+        "goal": "ship",
+        "max_attempts": null,
+        "max_effort": null,
+        "max_parallel": null,
+        "protect": null,
+        "read_pins": null,
+        "reason": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "lead",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--tier",
+        "flash",
+        "--action",
+        "sync",
+        "--conversation",
+        "x"
+      ],
+      "code": 0,
+      "values": {
+        "action": "sync",
+        "branch": "feat/demo",
+        "command": "lead",
+        "conversation": "x",
+        "repo": "/repo",
+        "tier": "flash"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "submit",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--request-id",
+        "abc",
+        "--slices=[{}]",
+        "--protect=a,b"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "allow": null,
+        "branch": "feat/demo",
+        "command": "submit",
+        "context_refs": null,
+        "effort": null,
+        "intent": null,
+        "max_attempts": null,
+        "model": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": "a,b",
+        "read_pins": null,
+        "repo": "/repo",
+        "request_id": "abc",
+        "run_id": null,
+        "slices": "[{}]",
+        "slices_file": null,
+        "verify_cmd": null
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "wait",
+        "/repo",
+        "--branch=feat/demo",
+        "--lease-ids",
+        "l1,l2",
+        "--timeout-sec",
+        "10"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "feat/demo",
+        "command": "wait",
+        "lease_ids": "l1,l2",
+        "repo": "/repo",
+        "timeout_sec": "10"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "abort",
+        "/repo",
+        "--branch=feat/demo",
+        "--lease-id",
+        "l1",
+        "--reason",
+        "bye"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "feat/demo",
+        "command": "abort",
+        "lease_id": "l1",
+        "reason": "bye",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "review",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--effort",
+        "max",
+        "--multi-agent"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "branch": "feat/demo",
+        "command": "review",
+        "effort": "max",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": true,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "exec",
+        "/repo",
+        "--prompt-text",
+        "test",
+        "--sandbox",
+        "cow",
+        "--multi-agent"
+      ],
+      "code": 0,
+      "values": {
+        "agy_session": null,
+        "command": "exec",
+        "effort": null,
+        "instructions": null,
+        "model": null,
+        "multi_agent": true,
+        "out": null,
+        "prompt": null,
+        "prompt_text": "test",
+        "repo": "/repo",
+        "sandbox": "cow",
+        "schema": null,
+        "session": null
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "/repo",
+        "--prompt=/q"
+      ],
+      "code": 0,
+      "values": {
+        "command": "consult",
+        "effort": null,
+        "multi_agent": false,
+        "prompt": "/q",
+        "prompt_text": null,
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-main",
+        "/repo",
+        "feat/demo",
+        "hash",
+        "--cleanup"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "feat/demo",
+        "cleanup": true,
+        "command": "merge-main",
+        "repo": "/repo",
+        "verified_sha": "hash"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "merge-branch",
+        "/repo",
+        "feat/demo",
+        "hash"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "feat/demo",
+        "cleanup": false,
+        "command": "merge-branch",
+        "repo": "/repo",
+        "verified_sha": "hash"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "/repo",
+        "--branch",
+        "feat/demo",
+        "--history"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "feat/demo",
+        "command": "status",
+        "history": true,
+        "pool": false,
+        "probe": false,
+        "repo": "/repo",
+        "run_id": null,
+        "slice_id": null,
+        "stats": false
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "run",
+        "/repo",
+        "r",
+        "s",
+        "--findings=[{}]",
+        "--continue",
+        "--fresh-session"
+      ],
+      "code": 0,
+      "values": {
+        "auto_stage": false,
+        "command": "run",
+        "continue_turn": true,
+        "effort": null,
+        "expect_round": null,
+        "findings": "[{}]",
+        "fresh_session": true,
+        "max_attempts": null,
+        "model": null,
+        "note": "",
+        "rebase_target": false,
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "reverify",
+        "/repo",
+        "r",
+        "s",
+        "--auto-stage"
+      ],
+      "code": 0,
+      "values": {
+        "auto_stage": true,
+        "command": "reverify",
+        "expect_round": null,
+        "note": "",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "update-spec",
+        "/repo",
+        "r",
+        "s",
+        "--patch={}"
+      ],
+      "code": 0,
+      "values": {
+        "command": "update-spec",
+        "patch": "{}",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "recast",
+        "/repo",
+        "r",
+        "s",
+        "--reason=new"
+      ],
+      "code": 0,
+      "values": {
+        "command": "recast",
+        "reason": "new",
+        "repo": "/repo",
+        "run_id": "r",
+        "slice_id": "s"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "land-batch",
+        "/repo",
+        "r",
+        "--handoff"
+      ],
+      "code": 0,
+      "values": {
+        "command": "land-batch",
+        "handoff": true,
+        "repo": "/repo",
+        "run_id": "r"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--apply"
+      ],
+      "code": 0,
+      "values": {
+        "apply": true,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--apply",
+        "--"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: --\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--"
+      ],
+      "code": 0,
+      "values": {
+        "apply": false,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "--apply",
+        "/repo",
+        "--"
+      ],
+      "code": 0,
+      "values": {
+        "apply": true,
+        "command": "gc",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "gc",
+        "/repo",
+        "--apply",
+        "--",
+        "foo"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: -- foo\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "/repo",
+        "--stats",
+        "--"
+      ],
+      "code": 0,
+      "values": {
+        "branch": null,
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": "/repo",
+        "run_id": null,
+        "slice_id": null,
+        "stats": true
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "/repo",
+        "id",
+        "s",
+        "--stats",
+        "--"
+      ],
+      "code": 2,
+      "text": "usage: bbx [-h]\n           {branch,delegate,lead,submit,wait,abort,review,exec,consult,merge-main,merge-branch,status,run,reverify,update-spec,recast,land-batch,gc} ...\nbbx: error: unrecognized arguments: --\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "/repo",
+        "--prompt-text",
+        "--flag=some text"
+      ],
+      "code": 0,
+      "values": {
+        "command": "consult",
+        "effort": null,
+        "multi_agent": false,
+        "prompt": null,
+        "prompt_text": "--flag=some text",
+        "repo": "/repo"
+      }
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "/repo",
+        "--prompt-text",
+        "--effort=some text"
+      ],
+      "code": 2,
+      "text": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\nbbx consult: error: argument --prompt-text: expected one argument\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "consult",
+        "/repo",
+        "--prompt-text",
+        "--help=some text"
+      ],
+      "code": 2,
+      "text": "usage: bbx consult [-h] (--prompt PROMPT | --prompt-text PROMPT_TEXT)\n                   [--effort {low,medium,high,xhigh,max}] [--multi-agent]\n                   repo\nbbx consult: error: argument --prompt-text: expected one argument\n"
+    },
+    {
+      "argv": [
+        "bbx",
+        "status",
+        "--branch=some text"
+      ],
+      "code": 0,
+      "values": {
+        "branch": "some text",
+        "command": "status",
+        "history": false,
+        "pool": false,
+        "probe": false,
+        "repo": null,
+        "run_id": null,
+        "slice_id": null,
+        "stats": false
+      }
+    }
+  ]
+}
