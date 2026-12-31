@@ -35,6 +35,9 @@ func replacement(chars []rune, line int) (int, int, *SyntaxError) {
 			depth--
 		case ':', '!':
 			if depth == 0 && !(c == '!' && i+1 < len(chars) && chars[i+1] == '=') {
+				if c == '!' && (i+2 >= len(chars) || !strings.ContainsRune("sra", chars[i+1]) || !strings.ContainsRune(":}", chars[i+2])) {
+					return 0, 0, invalid(line, "invalid conversion character")
+				}
 				end = i
 			}
 		case '}':

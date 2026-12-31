@@ -85,7 +85,7 @@ func TestPythonNumbers(t *testing.T) {
 
 func TestReplacementFields(t *testing.T) {
 	for _, source := range []string{
-		"f'{}'", "f'}'", "f'{x+}'", "f'{x:{}}'", "f'{x:{'", "f'{x:'", "f'{(x}'",
+		"f'{}'", "f'}'", "f'{x+}'", "f'{x:{}}'", "f'{x:{'", "f'{x:'", "f'{(x}'", "f'{x!z}'", "f'{x!aa}'",
 	} {
 		if err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"x.py": []byte(source)}); err == nil {
 			t.Errorf("accepted %q", source)

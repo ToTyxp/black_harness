@@ -813,6 +813,14 @@
       "valid": true,
       "cc": 1,
       "function": "f"
+    },
+    {
+      "path": "src/file3.py",
+      "source": "def f():\n    return f'{a!z}'\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
