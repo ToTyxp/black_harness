@@ -29,6 +29,11 @@ import(
 )
 func main(){
     config,mode:=os.Args[1],os.Args[2]
+    source,present:=os.LookupEnv("CODEX_HOME")
+    if mode=="ready" {
+        if !present || source!=filepath.Join(os.Getenv("HOME"),"source home"){panic("source Codex home lost at launch")}
+    } else if present {panic("invented source Codex home")}
+    if _,leaked:=os.LookupEnv("CODEX_UNRELATED_SETTING");leaked{panic("unexpected host variable")}
     if mode=="failure"{fmt.Fprint(os.Stderr,"head"+strings.Repeat("x",6000)+"tail");os.Exit(1)}
     if mode=="wait"{time.Sleep(10*time.Second);return}
     if os.Args[3]!="snapshot"||os.Args[4]!="3"||os.Getenv("UNRELATED_HOST_SETTING")!=""{panic("invalid launch arguments")}
@@ -79,6 +84,12 @@ func TestPrivatePoolLaunch(t *testing.T) {
 	binary := buildPeer(t)
 	t.Chdir(t.TempDir())
 	t.Setenv("UNRELATED_HOST_SETTING", "must not be inherited")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_UNRELATED_SETTING", "must not be inherited")
+	t.Setenv("CODEX_HOME", "")
+	if err := os.Unsetenv("CODEX_HOME"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir("cfg", 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +109,11 @@ func TestPrivatePoolLaunch(t *testing.T) {
 	if err = launch("failure", time.Now().Add(5*time.Second)); err == nil || !strings.HasPrefix(err.Error(), "head") || !strings.Contains(err.Error(), "elided") || !strings.HasSuffix(err.Error(), "tail") {
 		t.Fatalf("failure diagnostics: %v", err)
 	}
+	source := filepath.Join(os.Getenv("HOME"), "source home")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", source)
 	if err = launch("ready", time.Now().Add(5*time.Second)); err != nil || log.String() != "local peer ready" {
 		t.Fatalf("startup %v log %q", err, log.String())
 	}

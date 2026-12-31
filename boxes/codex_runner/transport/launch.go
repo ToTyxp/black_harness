@@ -85,6 +85,11 @@ func (t UnixPoolTransport) Launch(config string, lock *os.File, identity protoco
 	}
 	cmd := exec.Command(binary, config, codex, snapshot, "3")
 	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "TMPDIR=" + os.TempDir(), "PATH=" + os.Getenv("PATH")}
+	// The daemon checks the same source profile as its caller. The private
+	// app-server home is selected later, beyond this launch boundary.
+	if source, ok := os.LookupEnv("CODEX_HOME"); ok {
+		cmd.Env = append(cmd.Env, "CODEX_HOME="+source)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{lock}
 	cmd.Stderr = log
