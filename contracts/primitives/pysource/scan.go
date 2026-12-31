@@ -32,6 +32,7 @@ type token struct {
 	decisions       int
 	bytesLiteral    bool
 	templateLiteral bool
+	literalStart    int // Physical start before a triple-quoted token advances line.
 }
 
 type statement struct {
@@ -60,8 +61,8 @@ func asciiByteLiteral(chars []rune) bool {
 	return true
 }
 
-// CPython locates an incompatible concatenation at the last literal of
-// the group, including triples and adjacent literals on following lines.
+// A template mismatch points at the preceding literal. Mixing bytes with
+// text instead reports the end of the entire adjacent group.
 func checkLiteralGroups(tokens []token) *SyntaxError {
 	for i := 0; i < len(tokens); {
 		first := tokens[i]
@@ -69,18 +70,17 @@ func checkLiteralGroups(tokens []token) *SyntaxError {
 		if first.text != "'" {
 			continue
 		}
-		var problem string
+		mixedBytes := false
 		for i < len(tokens) && tokens[i].text == "'" {
 			next := tokens[i]
-			i++
-			if first.templateLiteral != next.templateLiteral {
-				problem = "cannot mix t-string literals with string or bytes literals"
-			} else if first.bytesLiteral != next.bytesLiteral && problem == "" {
-				problem = "cannot mix bytes and nonbytes literals"
+			if !mixedBytes && first.templateLiteral != next.templateLiteral {
+				return invalid(tokens[i-1].literalStart, "cannot mix t-string literals with string or bytes literals")
 			}
+			mixedBytes = mixedBytes || first.bytesLiteral != next.bytesLiteral
+			i++
 		}
-		if problem != "" {
-			return invalid(tokens[i-1].line, problem)
+		if mixedBytes {
+			return invalid(tokens[i-1].line, "cannot mix bytes and nonbytes literals")
 		}
 	}
 	return nil
@@ -234,6 +234,7 @@ func scan(source string) ([]statement, *SyntaxError) {
 			if t.bytesLiteral && !asciiByteLiteral(chars[start:start+n]) {
 				return nil, invalid(line, "bytes can only contain ASCII literal characters")
 			}
+			t.literalStart = line
 			line, i = end, start+n
 			t.decisions = cc
 			t.line = end

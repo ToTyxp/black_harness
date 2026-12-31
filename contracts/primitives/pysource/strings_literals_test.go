@@ -6,7 +6,7 @@ import (
 	"bbx-go/contracts/primitives/pysource"
 )
 
-// The failure line is the end of the adjacent group, even inside a field.
+// Frozen CPython 3.14.11 diagnostics for groups, including nested fields.
 func TestPythonLiteralGroups(t *testing.T) {
 	const mixedBytes = "cannot mix bytes and nonbytes literals"
 	const mixedTemplate = "cannot mix t-string literals with string or bytes literals"
@@ -20,6 +20,11 @@ func TestPythonLiteralGroups(t *testing.T) {
 		{"f'''{b'a'\n 's'}'''", 4, mixedBytes},
 		{"(t'x' b'a')", 3, mixedTemplate},
 		{"(t'x' 'a')", 3, mixedTemplate},
+		{"(t'x'\n 'a')", 3, mixedTemplate},
+		{"('x'\n 'x'\n t'a')", 4, mixedTemplate},
+		{"(t\"\"\"start\nend\"\"\"\n 'a')", 3, mixedTemplate},
+		{"(b'x'\n 'x'\n t'a')", 5, mixedBytes},
+		{"(t'{x}'\n t'hello')", 0, ""},
 		{"(br'hi'\n b'foo'\n B'bar')", 0, ""},
 		{"b'hello' + 'there'", 0, ""},
 	} {
