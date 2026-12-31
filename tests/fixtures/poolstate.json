@@ -1,0 +1,7 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "cases":[
+  {"turn":{"expected_pool_instance_id":"other"},"reply":{"frame_type":"result","status":75,"reason":"POOL_BINDING_MISMATCH","start_unknown":false,"can_retry_salvage":false}},
+  {"identity":{},"turn":{},"reply":{"frame_type":"result","status":75,"reason":"pool_draining","start_unknown":false,"pool_instance_id":"pool"}}
+ ]
+}
