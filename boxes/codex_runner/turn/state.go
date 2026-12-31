@@ -63,6 +63,9 @@ type Turn struct {
 	output                   outputState
 	lastLiveness             time.Time
 	progress                 bool
+	resolved                 string
+	start                    *startCall
+	previous                 map[appserver.TurnKey]bool
 }
 
 func text(v any) string { s, _ := v.(string); return s }

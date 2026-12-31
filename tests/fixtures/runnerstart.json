@@ -1,0 +1,27 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "response": {
+        "thread": {
+          "id": "s"
+        },
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "activePermissionProfile": "test",
+        "cwd": "/repo",
+        "sandbox": {
+          "networkAccess": false,
+          "type": "readOnly"
+        },
+        "model": "fixed"
+      },
+      "method": "thread/resume",
+      "params": {
+        "threadId": "s",
+        "excludeTurns": true
+      },
+      "model": "fixed"
+    }
+  ]
+}
