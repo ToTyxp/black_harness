@@ -56,15 +56,23 @@ var retirements = map[string]string{
 
 type scenario struct {
 	ID, State, Owner, Gate, Trigger, Scope, Evidence, Reject, Retire string
+	Required                                                         []string `json:"required,omitempty"`
+	Release                                                          []string `json:"release,omitempty"`
+	External                                                         []string `json:"external,omitempty"`
 }
 
 type catalog struct {
 	Baseline       string
 	Checks, Suites []scenario
+	Version        int `json:"activation_version,omitempty"`
 }
 
 // Check validates a tree with no dependency on a checkout of the old project.
 func Check(root string) error {
+	return inspect(root, local)
+}
+
+func inspect(root string, stage checkpoint) error {
 	raw, err := os.ReadFile(filepath.Join(root, manifest))
 	if err != nil {
 		return err
@@ -78,10 +86,13 @@ func Check(root string) error {
 	if decoder.Decode(new(any)) != io.EOF || plans.Baseline != baseline {
 		return fmt.Errorf("%s: expected one manifest at %s", manifest, baseline)
 	}
-	if err := validate("checks", plans.Checks, checks); err != nil {
+	if plans.Version != 0 && plans.Version != activeVersion {
+		return fmt.Errorf("%s: unknown activation_version %d", manifest, plans.Version)
+	}
+	if err := plans.validate("checks", plans.Checks, checks); err != nil {
 		return err
 	}
-	if err := validate("suites", plans.Suites, suites); err != nil {
+	if err := plans.validate("suites", plans.Suites, suites); err != nil {
 		return err
 	}
 	if err := checkDoc(root, "docs/migration.md", baseline); err != nil {
@@ -93,14 +104,18 @@ func Check(root string) error {
 	tree := migrationTree{
 		packages: make(map[string]bool),
 		fixtures: make(map[string]bool),
+		units:    make(map[string]registration),
 	}
 	if err := fs.WalkDir(os.DirFS(root), ".", tree.checkOwnership); err != nil {
 		return err
 	}
-	return tree.checkRegistrations(root)
+	if err := tree.checkRegistrations(root); err != nil || stage == local {
+		return err
+	}
+	return plans.checkActivation(root, tree.units, stage)
 }
 
-func validate(group string, entries []scenario, expected map[string]string) error {
+func (plans catalog) validate(group string, entries []scenario, expected map[string]string) error {
 	seen := make(map[string]bool)
 	for i, entry := range entries {
 		id := entry.ID
@@ -109,7 +124,7 @@ func validate(group string, entries []scenario, expected map[string]string) erro
 			return fmt.Errorf("%s: duplicate or unknown baseline ID", where)
 		}
 		seen[id] = true
-		if entry.State != expected[id] || entry.Retire != retirements[id] {
+		if !entry.validState(plans.Version, expected[id]) || entry.Retire != retirements[id] {
 			return fmt.Errorf("%s: expected %s with approved exclusions only", where, expected[id])
 		}
 		if !entry.assigned() {
@@ -168,14 +183,14 @@ func (tree *migrationTree) checkOwnership(path string, entry fs.DirEntry, err er
 		tree.fixtures[path] = false
 	case strings.HasSuffix(path, ".go") && productPath(path):
 		tree.packages[dir] = false
-	case strings.HasSuffix(path, "_test.go") && !hasTestOwner(path):
+	case strings.HasSuffix(path, "_test.go") && !testDirectory(dir):
 		return fmt.Errorf("%s: no test owner in %s", path, manifest)
 	}
 	return nil
 }
 
-func hasTestOwner(path string) bool {
-	dir := filepath.ToSlash(filepath.Dir(path))
+func testDirectory(dir string) bool {
+	path := dir + "/"
 	return dir == "tests/integration" || dir == "tests/system" ||
 		strings.HasPrefix(path, "internal/check/") || strings.HasPrefix(path, "cmd/bbx-check/") ||
 		strings.HasPrefix(path, "experiments/")

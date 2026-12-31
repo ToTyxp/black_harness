@@ -43,6 +43,7 @@ type registration struct {
 type migrationTree struct {
 	records            []string
 	packages, fixtures map[string]bool
+	units              map[string]registration
 }
 
 func productPath(name string) bool {
@@ -73,6 +74,7 @@ func (tree migrationTree) checkRegistrations(root string) error {
 			return fmt.Errorf("%s: duplicate contract %s registered in %s", name, key, prior)
 		}
 		owners[key] = name
+		tree.units[match[1]] = r
 		tree.packages[r.Package] = true
 		tree.fixtures[r.Fixture] = true
 	}
@@ -119,7 +121,7 @@ func (tree migrationTree) verify(root, id string, r registration) error {
 	if err := checkFixture(root, r.Fixture); err != nil {
 		return err
 	}
-	if err := r.checkContract(root); err != nil {
+	if err := checkTest(root, r.Package, r.Contract); err != nil {
 		return err
 	}
 	dir, file := filepath.Split(filepath.Join(root, r.Integration))
@@ -153,13 +155,13 @@ func checkFixture(root, name string) error {
 	return nil
 }
 
-func (r registration) checkContract(root string) error {
-	dir := filepath.Join(root, r.Package)
+func checkTest(root, relative, test string) error {
+	dir := filepath.Join(root, relative)
 	ctx := build.Default
 	ctx.CgoEnabled = false
 	pkg, err := ctx.ImportDir(dir, 0)
-	if err != nil || len(pkg.GoFiles) == 0 {
-		return fmt.Errorf("%s: missing active Go package (error=%v)", r.Package, err)
+	if err != nil || len(pkg.GoFiles) == 0 && relative != "tests/system" && relative != "tests/integration" {
+		return fmt.Errorf("%s: missing active Go package (error=%v)", relative, err)
 	}
 	count := 0
 	for _, file := range slices.Concat(pkg.TestGoFiles, pkg.XTestGoFiles) {
@@ -168,13 +170,13 @@ func (r registration) checkContract(root string) error {
 			return err
 		}
 		for _, name := range names {
-			if name == r.Contract {
+			if name == test {
 				count++
 			}
 		}
 	}
 	if count != 1 {
-		return fmt.Errorf("%s: expected one runnable contract %q, got %d", r.Package, r.Contract, count)
+		return fmt.Errorf("%s: expected one runnable contract %q, got %d", relative, test, count)
 	}
 	return nil
 }
