@@ -1,0 +1,8 @@
+{
+ "package":"assembly/container",
+ "suite":"assembly-occ-delivery",
+ "source":["assembly/container.py"],
+ "fixture":"tests/fixtures/worker_events.json",
+ "contract":"TestWorkerEventsContract",
+ "integration":"tests/integration/worker_events_test.go"
+}

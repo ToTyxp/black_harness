@@ -1,0 +1,274 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "attempt_id": "one",
+      "branch": "feat/demo",
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_complete",
+        "exit_code": 0,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "",
+        "duration_ms": 0,
+        "metrics": {
+          "branch": "feat/demo",
+          "count": 42,
+          "session_id": "current"
+        },
+        "preflight_event_id": "first",
+        "merge_telemetry": null,
+        "idempotency_key": "one:finish",
+        "correlation_id": "one",
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 0,
+        "metrics": {
+          "branch": "old",
+          "count": 42,
+          "session_id": "old"
+        },
+        "ok": true,
+        "preflight_event_id": "first",
+        "reason": "",
+        "session_id": "current"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 130,
+        "is_anomaly": false,
+        "anomaly_type": "NONE",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "turn_cancelled",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 130,
+        "ok": false,
+        "reason": "turn_cancelled"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_complete",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "LEDGER_WRITE_FAILED",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "LEDGER_WRITE_FAILED",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": true,
+        "reason": "LEDGER_WRITE_FAILED"
+      }
+    },
+    {
+      "attempt_id": "two",
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "TURN_TIMEOUT",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "timer deadline",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": "two:finish",
+        "correlation_id": "two",
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "detail": "timer deadline",
+        "exit_code": 1,
+        "ok": false,
+        "reason": "turn_timeout"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "TURN_LOOP_BREAKER",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "turn_loop_breaker",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "turn_loop_breaker"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "PROXY_PREFLIGHT_FAIL",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "BadPRoxYStart",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "BadPRoxYStart"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "turn_failed",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "TURN_EXEC_ERROR",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "failed",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "failed"
+      }
+    },
+    {
+      "attempt_id": "",
+      "event": {
+        "component": "codex_runner",
+        "action": "budget_rejected",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "BUDGET_REJECTED",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "budget_rejected",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": "",
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "budget_rejected"
+      }
+    },
+    {
+      "event": {
+        "component": "codex_runner",
+        "action": "budget_rejected",
+        "exit_code": 1,
+        "is_anomaly": true,
+        "anomaly_type": "BUDGET_REJECTED",
+        "workspace": "/repo",
+        "repo": "/repo",
+        "conversation_id": "",
+        "transcript_path": "",
+        "raw_diag": "BUDGET_PARALLEL_EXCEEDED",
+        "duration_ms": 0,
+        "metrics": {},
+        "preflight_event_id": null,
+        "merge_telemetry": null,
+        "idempotency_key": null,
+        "correlation_id": null,
+        "provider": "codex"
+      },
+      "operation": "turn",
+      "repo": "/repo",
+      "turn": {
+        "exit_code": 1,
+        "ok": false,
+        "reason": "BUDGET_PARALLEL_EXCEEDED"
+      }
+    }
+  ],
+  "source": "assembly.container.record_codex_turn_event / record_repo_registration / record_worker_audit with a capture-only ledger (elapsed milliseconds checked separately)"
+}
