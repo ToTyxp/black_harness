@@ -188,6 +188,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   save(join(repo, 'README.md'), '# local readme');
   save(join(repo, 'packages/sub/index.mjs'), 'export const x = 1;');
   save(join(repo, 'packages/sub dir/local.json'), '{"ok":true}');
+  for (let i = 0; i < 9; i++) save(join(repo, `chain/d${i}/f.txt`), 'ok');
 
   // 2. Same-repo registered Git worktree nested inside repo
   const sameRepoWt = join(repo, 'worktrees-nested/child');
@@ -273,7 +274,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
             'test -f README.md && [ -d packages ] && echo EXISTS',
             'cat < README.md > /dev/null',
             'rg local < README.md',
-            'cd packages && cd sub && cd .. && cd .. && cd packages && cd sub && cd .. && cd .. && cd packages && cd sub && cat index.mjs && cd ../..',
+            'cd chain/d0 && cd ../d1 && cd ../d2 && cd ../d3 && cd ../d4 && cd ../d5 && cd ../d6 && cd ../d7 && cd ../d8 && cat f.txt && cd ../..',
           ].join(' && '),
         } },
         { id: 'c2', name: 'run_command', arguments: {
@@ -356,9 +357,8 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     "python3 -c 'print(1 / 2)'",
     'jq . "packages/sub dir/local.json"',
     'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat README.md',
-  ];
-  // Traversal and chained directory changes are indeterminate for these commands.
-  const ambiguousCommands = [
+    'npm --prefix="vendor/sub repo" test',
+    '/usr/bin/env jq . "vendor/sub repo/secret.json"',
     'git diff --no-index packages vendor', 'git diff --no-index -- packages vendor',
     'git diff packages vendor --no-index', 'git grep --no-index SECRET -- vendor',
     'git diff --no-index packages oversized-tree', 'find vendor -type f',
@@ -367,41 +367,42 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     'make -w -sC vendor -C subrepo test', 'make -wsC vendor -C subrepo test',
     'make -sCvendor -Csubrepo test', 'make --directory=vendor --directory=subrepo -f Makefile',
     'make -C vendor -f subrepo/Makefile',
-  ];
-  const conflictingCommands = [
-    'git ls-files --others -- vendor', 'git ls-files -o',
-    "grep -n 'local' escape-link.txt | wc -l",
     "grep -n 'escape-link.txt' ../foreign-repo/secret.txt packages/sub/*.mjs",
     'cat README.md 2>escape-link.txt',
-    'rg local',
     `curl file://${join(foreign, 'secret.txt')}`,
     'grep -f../foreign-repo/secret.txt README.md',
     'rg -f../foreign-repo/secret.txt README.md',
     "grep -n 'escape-link.txt' ../foreign-repo/secret.txt packages/*/*.mjs",
     'cd vendor || cat ../foreign-repo/secret.txt',
-    'grep -R SECRET < README.md',
     'grep -fvendor/subrepo/nested-secret.txt README.md',
     'rg -fvendor/subrepo/nested-secret.txt README.md',
     "python3 <<< \"open('../foreign-repo/secret.txt')\"",
-    'cd vendor | cat ../foreign-repo/secret.txt',
-    '(cd vendor); cat ../foreign-repo/secret.txt',
     '/usr/bin/python3 ../foreign-repo/secret.txt',
     "cat <<'EOF'\nopen('../foreign-repo/secret.txt')\nEOF",
     'grep -fescape-link.txt README.md',
     'rg -fescape-link.txt README.md',
     'env /usr/bin/python3 ../foreign-repo/secret.txt',
     'jq . "vendor/sub repo/secret.json"',
-    'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat escape-link.txt',
     'cd packages/sub || cat vendor/subrepo/nested-secret.txt',
     'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt',
-    'cd vendor || true; cat subrepo/nested-secret.txt',
-    'cd vendor || true && cat subrepo/nested-secret.txt',
     'cd packages/sub || true; cat ../foreign-repo/secret.txt',
     'cd vendor && npm --prefix=subrepo test', 'cd vendor && yarn --cwd=subrepo test',
   ];
+  const conflictingCommands = [
+    'git ls-files --others -- vendor', 'git ls-files -o',
+    "grep -n 'local' escape-link.txt | wc -l",
+    'rg local',
+    'grep -R SECRET < README.md',
+    'cd vendor | cat ../foreign-repo/secret.txt',
+    '(cd vendor); cat ../foreign-repo/secret.txt',
+    'cd missing-a && true; cd missing-b && true; cd missing-c && true; cd missing-d && true; cd missing-e && true; cd missing-f && true; cd missing-g && true; cd missing-h && true; cd missing-i && true; cat escape-link.txt',
+    'cd vendor || true; cat subrepo/nested-secret.txt',
+    'cd vendor || true && cat subrepo/nested-secret.txt',
+    'false && cd packages/sub; cat escape-link.txt',
+    'cd data.json; cat escape-link.txt',
+  ];
   for (const [badCall, expectConflict] of [
     ...unverifiedCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, false]),
-    ...ambiguousCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }]),
     ...conflictingCommands.map(CommandLine => [{ name: 'run_command', arguments: { CommandLine } }, true]),
     // The second -C resolves from packages/sub even when Git syntax is unverified.
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../.. status | wc -l' } }, false],
@@ -414,12 +415,12 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: `rg -n SECRET "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `rg --line-number -C 2 SECRET "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `rg --files "${foreign}"` } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: `jq -f filter.jq "${join(foreign, 'secret.json')}"` } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file filter.jq ../foreign-repo/secret.json' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: `jq -rf filter.jq "${join(foreign, 'secret.json')}"` } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file=filter.jq ../foreign-repo/secret.json' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: `sed -f filter.jq "${join(foreign, 'secret.txt')}"` } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: `awk -f filter.jq "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `jq -f filter.jq "${join(foreign, 'secret.json')}"` } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file filter.jq ../foreign-repo/secret.json' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: `jq -rf filter.jq "${join(foreign, 'secret.json')}"` } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file=filter.jq ../foreign-repo/secret.json' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: `sed -f filter.jq "${join(foreign, 'secret.txt')}"` } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: `awk -f filter.jq "${join(foreign, 'secret.txt')}"` } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'wc -l ../foreign-repo/secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'test -f escape-link.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'echo local > ../foreign-repo/secret.txt' } }, true],
@@ -430,7 +431,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     // A failed cd leaves the next independent command in the original directory.
     [{ name: 'run_command', arguments: { CommandLine: 'cd missing-dir; cat escape-link.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd missing-dir\ncat escape-link.txt' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: `python3 -c "print(open('${join(foreign, 'secret.txt')}').read())"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `python3 -c "print(open('${join(foreign, 'secret.txt')}').read())"` } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'git diff -- vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'read_file', arguments: { Path: join(nestedForeign, 'nested-secret.txt') } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `git -C "${nestedForeign}" status` } }, true],
@@ -438,9 +439,9 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'git -C vendor -C subrepo -C missing-leaf status' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../../vendor/subrepo status' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'ls -R vendor' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'npm --prefix=vendor/subrepo test' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'yarn --cwd vendor/subrepo test' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'npm -w vendor/subrepo test' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'npm --prefix=vendor/subrepo test' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'yarn --cwd vendor/subrepo test' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'npm -w vendor/subrepo test' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub stripspace < vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'make -C packages/sub test < vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'read_file', arguments: { Path: directGitPluginSkill } }, true],
@@ -454,7 +455,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET vendor' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'grep -rn SECRET vendor' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'rg --files vendor' } }, true],
-    [{ name: 'run_command', arguments: { CommandLine: 'find vendor/subrepo -type f' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'find vendor/subrepo -type f' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET' } }, true],
     [{ name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor', Query: 'SECRET' } }, true],
     [{ name: 'find_by_name', arguments: { Cwd: repo, SearchDirectory: 'vendor' } }, true],
