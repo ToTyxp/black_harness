@@ -102,10 +102,10 @@ func RequireOpen(run, item map[string]any, rebase, recast bool) error {
 	if _, ok := rowMap(rowMap(run["partial_landed"])["slice_heads"])[id]; ok {
 		return vocab.NewError("run", "SLICE_ALREADY_LANDED", id)
 	}
-	if !rebase && !recast && (suppliedString(item["staged_oid"]) || len(rowMap(item["pending_stage"])) > 0) {
+	if !rebase && !recast && (suppliedString(item["staged_oid"]) || hasPendingValue(item["pending_stage"])) {
 		return vocab.NewError("run", "SLICE_ALREADY_STAGED", id)
 	}
-	if len(rowMap(item["pending_recast"])) > 0 && !recast {
+	if !recast && hasPendingValue(item["pending_recast"]) {
 		return vocab.NewError("run", "RECAST_INTERRUPTED", id)
 	}
 	pending, err := PendingRebase(item)

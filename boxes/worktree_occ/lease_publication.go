@@ -12,7 +12,7 @@ import (
 
 // Preserve the original record's truth test. An unexpected nonempty
 // journal value must not be erased by casting it to a map.
-func hasPendingRecast(raw any) bool {
+func hasPendingValue(raw any) bool {
 	v := reflect.ValueOf(raw)
 	switch v.Kind() {
 	case reflect.Slice, reflect.Array, reflect.String, reflect.Map:
@@ -27,7 +27,7 @@ func Publishable(item map[string]any) (bool, error) {
 		return false, nil
 	}
 	pending, err := PendingRebase(item)
-	return err == nil && len(pending) == 0 && !hasPendingRecast(item["pending_recast"]), err
+	return err == nil && len(pending) == 0 && !hasPendingValue(item["pending_recast"]), err
 }
 
 func publicationParticipants(pending, prior map[string]any) map[string]bool {

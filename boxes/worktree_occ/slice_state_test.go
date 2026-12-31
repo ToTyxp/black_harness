@@ -1,14 +1,18 @@
 package worktree_occ
 
 import (
+	"errors"
 	"reflect"
 	"slices"
 	"testing"
+
+	"bbx-go/vocab"
 )
 
 func TestOCCSliceStateContract(t *testing.T) {
 	f, err := ReadJSON("../../tests/fixtures/occslicestate.json")
 	stateMust(t, err)
+	t.Run("pending", func(t *testing.T) { testPendingSliceMarkers(t, f["pending"].([]any)) })
 	run := rowMap(f["run"])
 	for _, raw := range f["cases"].([]any) {
 		row := rowMap(raw)
@@ -25,6 +29,27 @@ func TestOCCSliceStateContract(t *testing.T) {
 		}
 		if !reflect.DeepEqual(Latest(item), row["latest"]) || !reflect.DeepEqual(StagedRound(item), row["staged"]) || SliceBase(run, item) != row["base"] {
 			t.Fatalf("wrong round or base for %v", item)
+		}
+	}
+}
+
+func testPendingSliceMarkers(t *testing.T, cases []any) {
+	run := map[string]any{"run_id": "run", "landed": nil}
+	if len(cases) != 13 {
+		t.Fatal("incomplete pending journal cases")
+	}
+	for i, raw := range cases {
+		c := raw.(map[string]any)
+		item := map[string]any{"slice_id": "s", "staged_oid": nil,
+			"pending_stage": c["pending_stage"], "pending_recast": c["pending_recast"]}
+		err := RequireOpen(run, item, c["rebase"] == true, c["recast"] == true)
+		if c["code"] == nil {
+			stateMust(t, err)
+			continue
+		}
+		var failure *vocab.BbxError
+		if !errors.As(err, &failure) || failure.Phase != c["phase"] || failure.Code != c["code"] || failure.Message != c["message"] {
+			t.Errorf("case %d: got %#v, want %v", i, err, c)
 		}
 	}
 }

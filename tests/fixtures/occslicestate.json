@@ -84,5 +84,83 @@
       },
       "base": "new"
     }
+  ],
+  "pending": [
+    {
+      "pending_stage": "staging",
+      "phase": "run",
+      "code": "SLICE_ALREADY_STAGED",
+      "message": "s"
+    },
+    {
+      "pending_stage": [
+        "staging"
+      ],
+      "phase": "run",
+      "code": "SLICE_ALREADY_STAGED",
+      "message": "s"
+    },
+    {
+      "pending_stage": true,
+      "phase": "run",
+      "code": "SLICE_ALREADY_STAGED",
+      "message": "s"
+    },
+    {
+      "pending_recast": "recasting",
+      "phase": "run",
+      "code": "RECAST_INTERRUPTED",
+      "message": "s"
+    },
+    {
+      "pending_recast": [
+        "recasting"
+      ],
+      "phase": "run",
+      "code": "RECAST_INTERRUPTED",
+      "message": "s"
+    },
+    {
+      "pending_recast": 1,
+      "phase": "run",
+      "code": "RECAST_INTERRUPTED",
+      "message": "s"
+    },
+    {
+      "pending_stage": "s",
+      "pending_recast": "r",
+      "phase": "run",
+      "code": "SLICE_ALREADY_STAGED",
+      "message": "s"
+    },
+    {
+      "pending_stage": "s",
+      "pending_recast": "r",
+      "rebase": true,
+      "phase": "run",
+      "code": "RECAST_INTERRUPTED",
+      "message": "s"
+    },
+    {
+      "pending_stage": "s",
+      "rebase": true
+    },
+    {
+      "pending_stage": true,
+      "pending_recast": true,
+      "recast": true
+    },
+    {
+      "pending_stage": [],
+      "pending_recast": {}
+    },
+    {
+      "pending_stage": "",
+      "pending_recast": 0
+    },
+    {
+      "pending_stage": false,
+      "pending_recast": null
+    }
   ]
 }
