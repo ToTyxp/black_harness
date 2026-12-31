@@ -28,7 +28,16 @@ def emit_cli_receipt(payload: Mapping[str, Any], profile: OutputProfile, *, comm
         sys.stdout.write(frame.decode("utf-8"))
         sys.stdout.flush()
     except BrokenPipeError:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        # Redirect the descriptor so interpreter shutdown can flush the original stream.
+        try:
+            stdout_fd = sys.stdout.fileno()
+            if type(stdout_fd) is not int or stdout_fd < 0:
+                raise ValueError("Invalid stdout descriptor")
+        except (AttributeError, OSError, TypeError, ValueError):
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        else:
+            with open(os.devnull, "w", encoding="utf-8") as sink:
+                os.dup2(sink.fileno(), stdout_fd)
         return False
     return True
 
