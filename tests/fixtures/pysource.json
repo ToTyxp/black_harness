@@ -1212,6 +1212,81 @@
       "line": 1,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "matching0.py",
+      "source": "match x:\n    case _: pass\n    case 1: pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching1.py",
+      "source": "def f():\n    match x:\n        case value: return value\n        case 2: return 0\n",
+      "valid": false,
+      "line": 3,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "matching2.py",
+      "source": "match x: pass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching3.py",
+      "source": "match x:\n    pass\n",
+      "valid": false,
+      "line": 2,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching4.py",
+      "source": "case 1: pass\n",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching5.py",
+      "source": "def pick(x):\n    match x:\n        case _ if x and flag: return 1\n        case _: return 0\n",
+      "valid": true,
+      "cc": 2,
+      "function": "pick"
+    },
+    {
+      "path": "matching6.py",
+      "source": "match thing:\n    case True: pass\n    case False: pass\n    case None: pass\n    case 1: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching7.py",
+      "source": "match x:\n    case Point(x, y): pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching8.py",
+      "source": "match x:\n    case 1:\n        match y:\n            case 1: pass\n            case _: pass\n    case _: pass\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "matching9.py",
+      "source": "case = 1\nmatch = case + 1\n",
+      "valid": true,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [

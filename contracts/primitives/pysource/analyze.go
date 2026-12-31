@@ -51,6 +51,7 @@ type function struct {
 type scope struct {
 	fn                      *function
 	inFunction, loop, async bool
+	cases                   bool
 	*bindings
 }
 
@@ -92,6 +93,7 @@ func atDepth(tokens []token, depth int, text string) int {
 
 func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 	previous := ""
+	irrefutable := 0
 	last := 0
 	level := depth
 	for len(p.lines) > 0 && p.lines[0].indent >= indent {
@@ -107,7 +109,16 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 			return invalid(line, "inconsistent use of tabs and spaces in indentation")
 		}
 		kind, colon := header(tokens)
+		if (kind == "case") != s.cases || kind == "match" && colon+1 != len(tokens) {
+			return invalid(line, "expected a case block inside match")
+		}
 		if p.compile {
+			if irrefutable != 0 {
+				return invalid(irrefutable, "pattern makes remaining cases unreachable")
+			}
+			if kind == "case" && colon == 2 && identifier(tokens[1].text) {
+				irrefutable = line
+			}
 			if err := checkCallKeywords(tokens); err != nil {
 				return err
 			}
@@ -138,6 +149,7 @@ func (p *analyzer) block(s scope, indent, prefixChars, depth int) *SyntaxError {
 		if err != nil {
 			return err
 		}
+		child.cases = kind == "match"
 		index := len(p.symbols)
 		if kind == "def" || kind == "class" {
 			p.symbols = append(p.symbols, describe(tokens, level, p.endLine))
