@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bbx-go/boxes/codex_runner/defaults"
 	"bbx-go/boxes/codex_runner/protocol"
 	"bufio"
 	"encoding/json"
@@ -17,6 +18,17 @@ import (
 )
 
 type message = protocol.Message
+
+func TestControlInterval(t *testing.T) {
+	if got := ControlInterval(nil); got != defaults.ControlTimeout {
+		t.Fatalf("uninterruptible control wait: %v", got)
+	}
+	called := false
+	check := func() bool { called = true; return true }
+	if got := ControlInterval(check); got != defaults.CancelPoll || called {
+		t.Fatalf("interruptible control wait: %v, callback invoked: %t", got, called)
+	}
+}
 
 func TestCodexTransportContract(t *testing.T) {
 	data, err := os.ReadFile("../../../tests/fixtures/codextransport.json")

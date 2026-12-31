@@ -114,10 +114,7 @@ func (t UnixPoolTransport) Launch(config string, lock *os.File, identity protoco
 }
 
 func (t UnixPoolTransport) awaitReady(config, path string, pid int, done <-chan int, deadline time.Time, check runner.CancelCheck) error {
-	interval := defaults.ControlTimeout
-	if check != nil {
-		interval = defaults.CancelPoll
-	}
+	interval := ControlInterval(check)
 	for time.Until(deadline) > 0 {
 		if err := CheckCancelled(check); err != nil {
 			return err

@@ -147,10 +147,7 @@ func samePool(status, identity message) bool {
 // Keep the launch gate across rotation. A replacement must wait for every
 // previously observed process even when its lock has already been released.
 func (r *CodexRunner) rotate(p preparedTurn, check runner.CancelCheck, deadline time.Time) error {
-	interval := defaults.ControlTimeout
-	if check != nil {
-		interval = defaults.CancelPoll
-	}
+	interval := transport.ControlInterval(check)
 	o := r.options
 	observed := processes{}
 	for time.Now().Before(deadline) {

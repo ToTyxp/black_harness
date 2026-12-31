@@ -30,6 +30,15 @@ type PoolTransport interface {
 
 var ErrTurnCancelled = errors.New("turn cancelled")
 
+// ControlInterval bounds a single control request during pool startup or
+// rotation. The caller checks cancellation and retains its overall deadline.
+func ControlInterval(check runner.CancelCheck) time.Duration {
+	if check != nil {
+		return defaults.CancelPoll
+	}
+	return defaults.ControlTimeout
+}
+
 func CheckCancelled(check runner.CancelCheck) error {
 	if check != nil && check() {
 		return ErrTurnCancelled
