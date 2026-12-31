@@ -1,0 +1,54 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": [],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: the following arguments are required: --event\"}\n"
+    },
+    {
+      "args": [
+        "--event"
+      ],
+      "raw": "",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: argument --event: expected one argument\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "PreToolUse"
+      ],
+      "raw": "{}",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: Missing toolCall object\"}\n"
+    },
+    {
+      "args": [
+        "--event",
+        "Stop"
+      ],
+      "raw": "{broken",
+      "status": 0,
+      "stdout": ""
+    },
+    {
+      "args": [
+        "--event",
+        "PostToolUse"
+      ],
+      "raw": "{}",
+      "status": 0,
+      "stdout": ""
+    },
+    {
+      "args": [
+        "--event=PreToolUse"
+      ],
+      "raw": "{\"rootConversationId\":\"parent\",\"toolCall\":{\"name\":\"read\"}}",
+      "status": 0,
+      "stdout": "{\"decision\": \"deny\", \"reason\": \"HOOK_FAIL_CLOSED: Field 'rootConversationId' requires a nonblank 'conversationId'\"}\n"
+    }
+  ]
+}

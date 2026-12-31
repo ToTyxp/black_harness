@@ -1,0 +1,10 @@
+{
+  "package": "assembly/cmd/bbx-runtime-hook",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/runtime_hook.py"
+  ],
+  "fixture": "tests/fixtures/runtimehookcmd.json",
+  "contract": "TestRuntimeHookCommand",
+  "integration": "tests/integration/runtimehookcmd_test.go"
+}
