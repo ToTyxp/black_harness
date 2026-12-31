@@ -1,0 +1,8 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {"input":["消息","b"],"items":["消息","b"]},
+    {"input":["x","x"],"error":"Invalid items: duplicate entries"},
+    {"input":["x"," y"],"error":"Invalid items[]: expected trimmed non-empty string"}
+  ]
+}

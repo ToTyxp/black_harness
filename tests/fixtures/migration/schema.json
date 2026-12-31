@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/schema",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/schema.py"],
+  "fixture": "tests/fixtures/schema.json",
+  "contract": "TestSchemaContract",
+  "integration": "tests/integration/schema_test.go"
+}
