@@ -1,0 +1,8 @@
+{
+  "package":"boxes/codex_runner/home",
+  "suite":"codex-runner",
+  "source":["boxes/codex_runner/home.py"],
+  "fixture":"tests/fixtures/runnerhome.json",
+  "contract":"TestRunnerHomeContract",
+  "integration":"tests/integration/runnerhome_test.go"
+}

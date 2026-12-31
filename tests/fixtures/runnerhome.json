@@ -1,0 +1,11 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"boxes.codex_runner.home.proxy_settings + proxy_digest",
+  "cases":[
+    {
+      "proxy":{"HTTPS_PROXY":"http://[::1]:8080","ALL_PROXY":"socks5h://[::1]:8080"},
+      "settings":"ALL_PROXY=socks5h://[::1]:8080\nHTTPS_PROXY=http://[::1]:8080\n",
+      "digest":"691bbe7700f6655586d8cb579e1ca91f5ba12d777fec424db7aef1b01589edef"
+    }
+  ]
+}
