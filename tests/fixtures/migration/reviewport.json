@@ -1,0 +1,10 @@
+{
+  "package": "contracts/ports/review",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/ports/review_contract.py"
+  ],
+  "fixture": "tests/fixtures/reviewport.json",
+  "contract": "TestReviewPortContract",
+  "integration": "tests/integration/reviewport_test.go"
+}

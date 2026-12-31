@@ -1,0 +1,368 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "record": {
+        "round": 1,
+        "contract_version": 2,
+        "reviewed_sha": "a",
+        "main_base_sha": "base",
+        "diff_stat": "stat",
+        "out_path": "out",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": true,
+        "plan_sha256": "plan",
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": null,
+        "review_mode": "trunk_final",
+        "merged_child_count": 0
+      },
+      "history": [],
+      "passing_root": false,
+      "accepted": true
+    },
+    {
+      "record": {
+        "round": 2,
+        "contract_version": 2,
+        "reviewed_sha": "b",
+        "main_base_sha": "base",
+        "diff_stat": "stat",
+        "out_path": "out",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": true,
+        "plan_sha256": "plan",
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": "a",
+        "review_mode": "incremental",
+        "merged_child_count": 0
+      },
+      "history": [
+        {
+          "round": 1,
+          "contract_version": 2,
+          "reviewed_sha": "a",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "ISSUES_FOUND",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": null,
+          "review_mode": "trunk_final",
+          "merged_child_count": 0
+        },
+        {
+          "round": 2,
+          "contract_version": 2,
+          "reviewed_sha": "b",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "a",
+          "review_mode": "incremental",
+          "merged_child_count": 0
+        }
+      ],
+      "passing_root": false,
+      "accepted": true
+    },
+    {
+      "record": {
+        "round": 2,
+        "contract_version": 2,
+        "reviewed_sha": "b",
+        "main_base_sha": "base",
+        "diff_stat": "stat",
+        "out_path": "out",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": true,
+        "plan_sha256": "plan",
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": "a",
+        "review_mode": "incremental",
+        "merged_child_count": 0
+      },
+      "history": [
+        {
+          "round": 1,
+          "contract_version": 2,
+          "reviewed_sha": "a",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "ISSUES_FOUND",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": null,
+          "review_mode": "trunk_final",
+          "merged_child_count": 0
+        },
+        {
+          "round": 2,
+          "contract_version": 2,
+          "reviewed_sha": "b",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "a",
+          "review_mode": "incremental",
+          "merged_child_count": 0
+        }
+      ],
+      "passing_root": true,
+      "accepted": false
+    },
+    {
+      "record": {
+        "round": 3,
+        "contract_version": 2,
+        "reviewed_sha": "c",
+        "main_base_sha": "base",
+        "diff_stat": "stat",
+        "out_path": "out",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": true,
+        "plan_sha256": "plan",
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": "b",
+        "review_mode": "gate_only_skip",
+        "merged_child_count": 0
+      },
+      "history": [
+        {
+          "round": 1,
+          "contract_version": 2,
+          "reviewed_sha": "a",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "ISSUES_FOUND",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": null,
+          "review_mode": "trunk_final",
+          "merged_child_count": 0
+        },
+        {
+          "round": 2,
+          "contract_version": 2,
+          "reviewed_sha": "b",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "a",
+          "review_mode": "incremental",
+          "merged_child_count": 0
+        },
+        {
+          "round": 3,
+          "contract_version": 2,
+          "reviewed_sha": "c",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "b",
+          "review_mode": "gate_only_skip",
+          "merged_child_count": 0
+        }
+      ],
+      "passing_root": false,
+      "accepted": false
+    },
+    {
+      "record": {
+        "round": 3,
+        "contract_version": 2,
+        "reviewed_sha": "c",
+        "main_base_sha": "base",
+        "diff_stat": "stat",
+        "out_path": "out",
+        "verdict": "PASS",
+        "intent_aligned": true,
+        "base_refresh_only": false,
+        "gate_only_refresh": false,
+        "frozen_objective_reviewed": true,
+        "plan_sha256": "plan",
+        "base_ref": "refs/heads/main",
+        "prior_reviewed_sha": "b",
+        "review_mode": "gate_only_skip",
+        "merged_child_count": 0
+      },
+      "history": [
+        {
+          "round": 1,
+          "contract_version": 2,
+          "reviewed_sha": "a",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": null,
+          "review_mode": "trunk_final",
+          "merged_child_count": 0
+        },
+        {
+          "round": 2,
+          "contract_version": 2,
+          "reviewed_sha": "b",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "a",
+          "review_mode": "incremental",
+          "merged_child_count": 0
+        },
+        {
+          "round": 3,
+          "contract_version": 2,
+          "reviewed_sha": "c",
+          "main_base_sha": "base",
+          "diff_stat": "stat",
+          "out_path": "out",
+          "verdict": "PASS",
+          "intent_aligned": true,
+          "base_refresh_only": false,
+          "gate_only_refresh": false,
+          "frozen_objective_reviewed": true,
+          "plan_sha256": "plan",
+          "base_ref": "refs/heads/main",
+          "prior_reviewed_sha": "b",
+          "review_mode": "gate_only_skip",
+          "merged_child_count": 0
+        }
+      ],
+      "passing_root": false,
+      "accepted": true
+    }
+  ],
+  "request": {
+    "repo": "/r",
+    "branch": "b",
+    "gate": null,
+    "plan": null,
+    "prior_review": null,
+    "focus": null,
+    "protect": [],
+    "out": null,
+    "agy_session": null,
+    "model": null,
+    "effort": null,
+    "multi_agent": null
+  },
+  "ok": {
+    "ok": true,
+    "rows": [
+      {
+        "text": "ok"
+      }
+    ]
+  },
+  "bad": {
+    "ok": false,
+    "exit_code": 2,
+    "reason": null
+  },
+  "envelope": {
+    "review_mode": "trunk_final",
+    "branch": "b",
+    "head_sha": "head",
+    "base_ref": "refs/heads/main",
+    "base_sha": "base",
+    "diff_stat": "stat",
+    "base_refresh_only": false,
+    "preflight_checks": {
+      "ok": true,
+      "rows": [
+        {
+          "text": "ok"
+        }
+      ]
+    },
+    "objective": {
+      "goal": [
+        "g"
+      ]
+    },
+    "scope": {
+      "paths": [
+        "scope"
+      ]
+    },
+    "multi_agent": true,
+    "main_base_sha": "base"
+  },
+  "outcome": {
+    "verdict": "PASS",
+    "items": [
+      {
+        "message": "verified"
+      }
+    ]
+  }
+}
