@@ -91,6 +91,18 @@ func augmentedAssignment(op string) bool {
 	return false
 }
 
+// Parentheses make an annotated name a non-simple target. Without
+// an initializer there is no store, nor a receiver or subscript to read.
+func parenthesizedName(target []token) bool {
+	if len(target) < 3 || target[0].text != "(" {
+		return false
+	}
+	for len(target) >= 3 && target[0].text == "(" && target[len(target)-1].text == ")" {
+		target = target[1 : len(target)-1]
+	}
+	return len(target) == 1 && identifier(target[0].text)
+}
+
 func (s scope) recordAssignments(stmt []token) {
 	if stmt[0].text == "del" {
 		s.recordTuple(stmt[1:])
@@ -108,8 +120,12 @@ func (s scope) recordAssignments(stmt []token) {
 		case t.text == ":":
 			// An annotation is evaluated in a separate scope. Only
 			// the target and its optional initializer belong here.
+			equal := atDepth(stmt[i+1:], 0, "=")
+			if equal < 0 && parenthesizedName(stmt[start:i]) {
+				return
+			}
 			s.recordTuple(stmt[start:i])
-			if equal := atDepth(stmt[i+1:], 0, "="); equal >= 0 {
+			if equal >= 0 {
 				s.recordReads(stmt[i+2+equal:])
 			}
 			return
