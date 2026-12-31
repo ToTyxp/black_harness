@@ -106,7 +106,13 @@ func (g *groupEvaluation) evaluate() (BisectOutcome, error) {
 	}
 	rank := len(g.group)
 	if rank == 0 {
-		return BisectOutcome{GroupResults: map[string]any{}}, nil
+		// No group candidate can own a failure at this tip.
+		commands := groupCommands(g.prior, nil)
+		failure, err := g.check(g.tip, commands)
+		if failure != nil {
+			return BisectOutcome{}, fmt.Errorf("cannot attribute failed prior command %q to an empty group", failure.Command)
+		}
+		return BisectOutcome{GroupResults: map[string]any{}, VerifiedPriorCommands: commands}, err
 	}
 	failed, err := g.prefix(rank)
 	if err != nil {

@@ -119,6 +119,15 @@ func TestGroupBisectPrefixAndMemo(t *testing.T) {
 }
 
 func TestGroupBisectBaseline(t *testing.T) {
+	empty := (&bisectScript{}).evaluator(0)
+	empty.prior = []GroupObligation{{"old", "git ls-files"}}
+	if out, err := empty.evaluate(); err != nil || !slices.Equal(out.VerifiedPriorCommands, []string{"git ls-files"}) {
+		t.Fatalf("empty group prior: %v %v", out, err)
+	}
+	empty.verify = (&bisectScript{failures: map[GroupProof]string{{"tip", "git ls-files"}: "VERIFY_NONZERO_EXIT"}}).run
+	if _, err := empty.evaluate(); err == nil {
+		t.Error("empty group consumed a failing prior command")
+	}
 	for _, tc := range []struct {
 		tree, base string
 		passed     bool
