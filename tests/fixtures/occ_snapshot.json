@@ -1,0 +1,187 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "snapshot": {
+        "target_ref": "refs/heads/feat/topic",
+        "instance_id": "inst_ffffffffffffffffffffffffffffffff",
+        "contract_version": 2,
+        "contract": {
+          "protect": [
+            "docs/**"
+          ],
+          "plan": null,
+          "goal": "test",
+          "gate": "",
+          "agy_session_dir": null,
+          "base_ref": "refs/heads/main",
+          "frozen_model": null,
+          "max_effort": null,
+          "max_attempts": null,
+          "max_parallel": null,
+          "deadline_ts": null,
+          "delegation_id": null,
+          "delegation_depth": 0,
+          "allowed_scope": []
+        },
+        "reviews": [
+          {
+            "round": 1,
+            "contract_version": 2,
+            "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "main_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "diff_stat": "diff",
+            "out_path": "review.md",
+            "verdict": "PASS",
+            "intent_aligned": true,
+            "base_refresh_only": false,
+            "gate_only_refresh": false,
+            "frozen_objective_reviewed": false,
+            "plan_sha256": null,
+            "base_ref": "refs/heads/main",
+            "prior_reviewed_sha": null,
+            "review_mode": null,
+            "merged_child_count": 1
+          }
+        ],
+        "merged_verified_sha": null,
+        "merged_children": [
+          {
+            "child_ref": "refs/heads/feat/child",
+            "instance_id": "inst_child",
+            "verified_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "parent_before": "dddddddddddddddddddddddddddddddddddddddd",
+            "parent_after": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "changed_files": [],
+            "merge_parents": []
+          }
+        ],
+        "coordinator": "agy",
+        "gate_verified_sha": null,
+        "gate_verified_contract_version": null
+      },
+      "stored": {
+        "contract": {
+          "agy_session_dir": null,
+          "base_ref": "refs/heads/main",
+          "deadline_ts": null,
+          "frozen_model": null,
+          "gate": "",
+          "goal": "test",
+          "max_attempts": null,
+          "max_effort": null,
+          "max_parallel": null,
+          "plan": null,
+          "protect": [
+            "docs/**"
+          ]
+        },
+        "contract_version": 2,
+        "coordinator": "agy",
+        "gate_evidence": {
+          "child_wt": "/workspace/children/topic-79476cf071af9c7e",
+          "instance_id": "inst_ffffffffffffffffffffffffffffffff",
+          "review_times": {
+            "review.md": {
+              "preflight_gate_ms": 2,
+              "review_llm_ms": 10,
+              "started_at": "2026-12-01T08:00:00+00:00"
+            }
+          }
+        },
+        "instance_id": "inst_ffffffffffffffffffffffffffffffff",
+        "merged_children": [
+          {
+            "changed_files": [],
+            "child_ref": "refs/heads/feat/child",
+            "instance_id": "inst_child",
+            "merge_parents": [],
+            "parent_after": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "parent_before": "dddddddddddddddddddddddddddddddddddddddd",
+            "verified_sha": "cccccccccccccccccccccccccccccccccccccccc"
+          }
+        ],
+        "merged_verified_sha": null,
+        "reviews": [
+          {
+            "base_ref": "refs/heads/main",
+            "base_refresh_only": false,
+            "contract_version": 2,
+            "diff_stat": "diff",
+            "frozen_objective_reviewed": false,
+            "gate_only_refresh": false,
+            "intent_aligned": true,
+            "main_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "merged_child_count": 1,
+            "out_path": "review.md",
+            "plan_sha256": null,
+            "prior_reviewed_sha": null,
+            "review_mode": null,
+            "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "round": 1,
+            "verdict": "PASS"
+          }
+        ],
+        "target_ref": "refs/heads/feat/topic"
+      },
+      "loaded": {
+        "target_ref": "refs/heads/feat/topic",
+        "instance_id": "inst_ffffffffffffffffffffffffffffffff",
+        "contract_version": 2,
+        "contract": {
+          "protect": [
+            "docs/**"
+          ],
+          "plan": null,
+          "goal": "test",
+          "gate": "",
+          "agy_session_dir": null,
+          "base_ref": "refs/heads/main",
+          "frozen_model": null,
+          "max_effort": null,
+          "max_attempts": null,
+          "max_parallel": null,
+          "deadline_ts": null,
+          "delegation_id": null,
+          "delegation_depth": 0,
+          "allowed_scope": []
+        },
+        "reviews": [
+          {
+            "round": 1,
+            "contract_version": 2,
+            "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "main_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "diff_stat": "diff",
+            "out_path": "review.md",
+            "verdict": "PASS",
+            "intent_aligned": true,
+            "base_refresh_only": false,
+            "gate_only_refresh": false,
+            "frozen_objective_reviewed": false,
+            "plan_sha256": null,
+            "base_ref": "refs/heads/main",
+            "prior_reviewed_sha": null,
+            "review_mode": null,
+            "merged_child_count": 1
+          }
+        ],
+        "merged_verified_sha": null,
+        "merged_children": [
+          {
+            "child_ref": "refs/heads/feat/child",
+            "instance_id": "inst_child",
+            "verified_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "parent_before": "dddddddddddddddddddddddddddddddddddddddd",
+            "parent_after": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "changed_files": [],
+            "merge_parents": []
+          }
+        ],
+        "coordinator": "agy",
+        "gate_verified_sha": null,
+        "gate_verified_contract_version": null
+      }
+    }
+  ]
+}
