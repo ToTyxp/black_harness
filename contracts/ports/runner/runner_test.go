@@ -198,7 +198,7 @@ func TestPoolBoundaries(t *testing.T) {
 func TestTurnPolicyAndRelease(t *testing.T) {
 	ctx := WithTurnCancelCheck(t.Context(), func() bool { return true })
 	req := NewTurnRequest(ctx, "dir", "repo", "prompt")
-	if req.CWD != "dir" || req.Repo != "repo" || req.Prompt != "prompt" || req.Sandbox != "readonly" || req.Role != "exec" || !req.CancelCheck() ||
+	if req.CWD != "dir" || req.Repo != "repo" || req.Prompt != "prompt" || req.Sandbox != DefaultExecSandbox || req.Role != ExecRole || !req.CancelCheck() ||
 		NewTurnRequest(context.Background(), "d", "r", "p").CancelCheck != nil {
 		t.Fatalf("incorrect request %+v", req)
 	}

@@ -169,7 +169,7 @@ func TestCLITurnContract(t *testing.T) {
 		if err != nil || code != tc.Exit || payload["ok"] != tc.OK || payload["raw_text"] != tc.Text || payload["reason"] != tc.Reason || payload["metrics"].(map[string]any)["step_count"] != tc.Steps {
 			t.Fatal(payload, code, err)
 		}
-		if !occ.closed || occ.stopped != tc.Release || len(r.requests) != 1 || r.requests[0].CWD != checkout || r.requests[0].Repo != repo || r.requests[0].Prompt != "Read" {
+		if !occ.closed || occ.stopped != tc.Release || len(r.requests) != 1 || r.requests[0].Sandbox != "cow" || r.requests[0].CWD != checkout || r.requests[0].Repo != repo || r.requests[0].Prompt != "Read" {
 			t.Fatal(occ, r.requests)
 		}
 	}
@@ -197,7 +197,7 @@ func TestExecRequestAndOutput(t *testing.T) {
 		t.Fatal("partial file retained", err)
 	}
 	req := r.requests[0]
-	if req.Prompt != "Read\nnow" || req.Role != "exec" || req.Sandbox != "readonly" || !req.MultiAgent || *req.SessionID != session || *req.Model != model || *req.Instructions != "instructions" || req.OutputSchema["type"] != "object" || req.CancelCheck() == true {
+	if req.Prompt != "Read\nnow" || req.Role != runner.ExecRole || req.Sandbox != runner.DefaultExecSandbox || !req.MultiAgent || *req.SessionID != session || *req.Model != model || *req.Instructions != "instructions" || req.OutputSchema["type"] != "object" || req.CancelCheck() == true {
 		t.Fatal(req)
 	}
 	cancelled = true
@@ -289,6 +289,9 @@ func TestConsultArchive(t *testing.T) {
 	payload, code, err := HandleConsult(t.Context(), rt, ns, strings.NewReader("Read"))
 	if err != nil || code != 0 || r.requests[0].Prompt != "Read" || payload["raw_text_truncated"] != true || turnContents(t, payload["out"]) != text || payload["summary"] != nil {
 		t.Fatal("archive result", code, err)
+	}
+	if req := r.requests[0]; req.Role != runner.ExecRole || req.Sandbox != runner.SandboxReadOnly || req.SessionID != nil {
+		t.Fatalf("consult must stay read-only and sessionless: %+v", req)
 	}
 	r.result = runner.TurnResult{OK: false, Summary: "partial", Metrics: map[string]any{"idle_for_sec": 3}}
 	payload, code, err = HandleConsult(t.Context(), rt, ns, strings.NewReader("Read"))

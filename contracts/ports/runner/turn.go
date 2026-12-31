@@ -63,7 +63,7 @@ type TurnRequest struct {
 
 func NewTurnRequest(ctx context.Context, cwd, repo, prompt string) TurnRequest {
 	cancel, _ := ctx.Value(cancelKey{}).(CancelCheck)
-	return TurnRequest{CWD: cwd, Repo: repo, Prompt: prompt, Sandbox: "readonly", Role: "exec", CancelCheck: cancel}
+	return TurnRequest{CWD: cwd, Repo: repo, Prompt: prompt, Sandbox: DefaultExecSandbox, Role: ExecRole, CancelCheck: cancel}
 }
 
 type TurnResult struct {

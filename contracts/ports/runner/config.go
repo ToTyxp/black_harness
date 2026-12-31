@@ -3,6 +3,11 @@
 package runner
 
 const (
+	ExecRole        = "exec"
+	SandboxReadOnly = "readonly"
+	// Exec follows this default. Consult requires read-only access independently.
+	DefaultExecSandbox = SandboxReadOnly
+
 	CodexHomeMaxLogDBBytes        = 128 * 1024 * 1024
 	JobHostGoTimeoutSec           = 15.0
 	RunnerAuthorityProtocol       = 2

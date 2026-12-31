@@ -26,7 +26,7 @@ func optionalTurnText(raw any) *string {
 }
 
 func execPolicy(effort, model *string) (modelpolicy.RoleTurnPolicy, error) {
-	policy, err := modelpolicy.ResolveRoleTurnPolicy("exec", modelpolicy.Overrides{Model: model, Effort: effort})
+	policy, err := modelpolicy.ResolveRoleTurnPolicy(runner.ExecRole, modelpolicy.Overrides{Model: model, Effort: effort})
 	if err != nil {
 		return modelpolicy.RoleTurnPolicy{}, cliInputError("cli", "INVALID_ARGUMENTS", err.Error())
 	}
@@ -61,8 +61,6 @@ func prompt(args grammar.Namespace, in io.Reader) (string, error) {
 func turnRequest(ctx context.Context, args grammar.Namespace, text string, policy modelpolicy.RoleTurnPolicy) runner.TurnRequest {
 	repo := args.Values["repo"].(string)
 	request := runner.NewTurnRequest(ctx, repo, repo, text)
-	request.Role = "exec"
-	request.Sandbox = "readonly"
 	request.Model, request.Effort = policy.Model, policy.Effort
 	request.MultiAgent, _ = args.Values["multi_agent"].(bool)
 	return request
@@ -82,7 +80,9 @@ func HandleConsult(ctx context.Context, rt *container.RuntimeContainer, args gra
 	if err != nil {
 		return nil, 2, err
 	}
-	return executeTurn(rt, args, turnRequest(ctx, args, text, policy))
+	request := turnRequest(ctx, args, text, policy)
+	request.Sandbox = runner.SandboxReadOnly
+	return executeTurn(rt, args, request)
 }
 
 func execRequest(ctx context.Context, rt *container.RuntimeContainer, args grammar.Namespace, in io.Reader) (runner.TurnRequest, error) {

@@ -5,8 +5,10 @@ import (
 	"slices"
 	"strings"
 
+	"bbx-go/contracts/policies/guardpolicy"
 	"bbx-go/contracts/policies/modelpolicy"
 	"bbx-go/contracts/ports/lead"
+	"bbx-go/contracts/ports/runner"
 	"bbx-go/contracts/ports/worktree/snapshot"
 )
 
@@ -105,7 +107,7 @@ func optionalText(text *string) any {
 // invocation's defaults, choices or permitted argument combinations.
 func Commands() []SubcommandSpec {
 	roles := modelpolicy.Default().Roles
-	worker, review, execute := roles["worker"], roles["review"], roles["exec"]
+	worker, review, execute := roles["worker"], roles["review"], roles[runner.ExecRole]
 	var actions []string
 	for _, action := range DelegateOptions() {
 		actions = append(actions, action.Name)
@@ -147,7 +149,7 @@ func Commands() []SubcommandSpec {
 			withDefault(choice("--effort", review.AllowedEfforts...), optionalText(review.Effort)), withDefault(value("--model"), optionalText(review.Model)),
 		}},
 		{Name: "exec", Repo: true, Options: []OptionSpec{
-			prompt, text, file("--instructions"), file("--schema"), file("--out"), withDefault(choice("--sandbox", "readonly", "cow"), "readonly"),
+			prompt, text, file("--instructions"), file("--schema"), file("--out"), withDefault(choice("--sandbox", guardpolicy.ValidSandboxModes()...), runner.DefaultExecSandbox),
 			execEffort(), withDefault(value("--model"), optionalText(execute.Model)), value("--session"), value("--agy-session"), toggle("--multi-agent"),
 		}},
 		{Name: "consult", Repo: true, MCPRepoDefault: ".", Options: []OptionSpec{prompt, text, execEffort(), toggle("--multi-agent")}},
