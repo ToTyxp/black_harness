@@ -184,6 +184,9 @@ func TestPrivateRead(t *testing.T) {
 	path := filepath.Join(dir, "file")
 	must(t, os.Mkdir(dir, 0755))
 	must(t, os.WriteFile(path, []byte("{}"), 0644))
+	// Pin both non-private modes even when the creator has a restrictive umask.
+	must(t, os.Chmod(dir, 0755))
+	must(t, os.Chmod(path, 0644))
 	_, err := ReadPrivate(path)
 	rejected(t, err)
 	must(t, os.Chmod(dir, 0700))
