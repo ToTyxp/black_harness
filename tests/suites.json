@@ -77,7 +77,7 @@
       "trigger": "新建临时目录、进程或长期资源", "scope": "候选隔离和资源释放，业务接入时补生命周期登记",
       "required": ["@occcow", "@occgccache", "@occgclocks", "@runtime", "cmd/bbx-check:TestLayerScenarioIsolation",
         "cmd/bbx-check:TestLayerScenarioLifecycleErrors",
-        "tests/integration:TestUnstagedRepairAndStaleReports"],
+        "tests/integration:TestUnstagedRepairAndStaleReports", "tests/integration:TestConcurrentAffectedTrees"],
       "release": ["@occgc", "@rtgc", "@runnergc", "tests/system:TestBBXJobAbort", "tests/system:TestBBXPoolProtocol",
         "tests/system:TestBBXReviewCancellation", "tests/system:TestBBXRunCancellation",
         "tests/system:TestBBXVerifierEarlyExit"],
