@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 
 	"bbx-go/internal/check/affected"
-	"bbx-go/internal/check/candidate"
 	"bbx-go/internal/check/catalog"
 	"bbx-go/internal/check/inventory"
 	"bbx-go/internal/check/receipt"
@@ -17,13 +16,16 @@ import (
 func (w workspace) git(args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"--no-replace-objects"}, args...)...)
 	cmd.Dir = w.root
-	cmd.Env = w.env
+	cmd.Env = w.gitEnv()
 	return cmd.Output()
 }
 
 func (w workspace) indexEnv() []string {
+	if w.task != nil {
+		return w.gitEnv()
+	}
 	if index := os.Getenv("GIT_INDEX_FILE"); index != "" {
-		return append(w.env, "GIT_INDEX_FILE="+index)
+		return append(w.env[:len(w.env):len(w.env)], "GIT_INDEX_FILE="+index)
 	}
 	return w.env
 }
@@ -52,7 +54,7 @@ func (w workspace) delta(dir, tree, parent string) error {
 }
 
 func (w workspace) changed(dir, tree, parent string, packages []inventory.Package) error {
-	selected, err := affected.Select(w.root, w.env, parent, tree, packages)
+	selected, err := affected.Select(w.root, w.gitEnv(), parent, tree, packages)
 	if err != nil {
 		return err
 	}
@@ -69,7 +71,7 @@ func (w workspace) commit(rev string) error {
 
 func (w workspace) checkIndex(rev string, record bool) error {
 	var checkedTree, checkedParent string
-	err := candidate.Check(w.root, w.indexEnv(), rev, func(dir, tree, parent string) error {
+	err := w.checkTree(rev, func(dir, tree, parent string) error {
 		checkedTree, checkedParent = tree, parent
 		fmt.Fprintf(w.out, "commit %s tree %s parent %s\n", rev, tree, parent)
 		policy, err := os.ReadFile(filepath.Join(dir, policyFile))

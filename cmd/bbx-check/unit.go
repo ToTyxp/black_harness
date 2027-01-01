@@ -34,7 +34,11 @@ func (w workspace) measure(dir string, packages []inventory.Package) error {
 	}
 	fmt.Fprintln(w.out, "unit", evidence)
 	var events bytes.Buffer
-	err = unit.Run(dir, w.env, evidence, packages, &events)
+	run := unit.Run
+	if w.task != nil {
+		run = w.task.budget.Run
+	}
+	err = run(dir, w.env, evidence, packages, &events)
 	if events.Len() > 0 {
 		err = errors.Join(err, report.Summary(events.Bytes(), w.out))
 	}

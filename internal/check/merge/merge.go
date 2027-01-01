@@ -2,6 +2,7 @@
 package merge
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -18,19 +19,27 @@ type revisions struct {
 }
 
 // Check treats base as an already accepted target, or checks all history if it
-// is empty. Both callbacks receive immutable commit IDs, never moving names.
-func Check(root string, env []string, base string, replay, final func(rev string) error) error {
+// is empty. The final check runs once, after every visit and the output flush.
+func Check(root string, env []string, base string, history History, final func(rev string) error) error {
+	if history.Workers <= 0 || history.Output == nil || history.Visit == nil || final == nil {
+		return errors.New("历史复验需要正数并发量、输出和完整的验收回调")
+	}
 	repo := repository{root, env}
 	before, err := repo.snapshot(base)
 	if err != nil {
 		return err
 	}
-	if err := repo.replay(before, replay); err != nil {
+	// Inspect the worktree only after every visitor has released its scratch tree.
+	if err := errors.Join(repo.replay(before, history), repo.recheck(base, before)); err != nil {
 		return err
 	}
-	if err := final(before.head); err != nil {
-		return fmt.Errorf("最终候选 %s 验收失败: %w", before.head, err)
+	if err = final(before.head); err != nil {
+		err = fmt.Errorf("最终候选 %s 验收失败: %w", before.head, err)
 	}
+	return errors.Join(err, repo.recheck(base, before))
+}
+
+func (repo repository) recheck(base string, before revisions) error {
 	after, err := repo.snapshot(base)
 	if err != nil {
 		return err
@@ -78,8 +87,8 @@ func (repo repository) resolve(ref string) (string, error) {
 	return repo.git("rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 }
 
-func (repo repository) replay(revs revisions, visit func(string) error) error {
-	args := []string{"rev-list", "--reverse", "--topo-order", revs.head}
+func (repo repository) replay(revs revisions, history History) error {
+	args := []string{"rev-list", "--reverse", "--topo-order", "--boundary", "--no-commit-header", "--format=%m%H%x09%T%x09%P", revs.head}
 	if revs.base != "" {
 		if _, err := repo.git("merge-base", "--is-ancestor", revs.base, revs.head); err != nil {
 			return fmt.Errorf("无法确认候选已包含目标: %w", err)
@@ -90,12 +99,11 @@ func (repo repository) replay(revs revisions, visit func(string) error) error {
 	if err != nil {
 		return err
 	}
-	for _, rev := range strings.Fields(list) {
-		if err := visit(rev); err != nil {
-			return fmt.Errorf("提交 %s 复验失败: %w", rev, err)
-		}
+	tasks, err := revs.plan(list)
+	if err != nil {
+		return err
 	}
-	return nil
+	return history.run(tasks)
 }
 
 func (repo repository) git(args ...string) (string, error) {

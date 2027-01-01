@@ -43,7 +43,8 @@
       "required": ["cmd/bbx-check:TestCatalogHistoryInputs", "cmd/bbx-check:TestHistory",
         "cmd/bbx-check:TestMergePreservesAllCatalogParents", "cmd/bbx-check:TestMergeRejectsRepairedHistory",
         "cmd/bbx-check:TestMergedCatalogRemainsRequired", "internal/check/catalog:TestActivationTransition",
-        "internal/check/merge:TestBrokenIntermediateCommit"],
+        "internal/check/merge:TestBrokenIntermediateCommit", "internal/check/merge:TestRejectDamagedHistory",
+        "internal/check/merge:TestRevisionMetadataAndBoundary", "internal/check/merge:TestHistoryRechecksBeforeFinal"],
       "external": ["manual-review"],
       "evidence": "父树、候选树、基线与评审结论", "reject": "浮动版本替代冻结提交"
     },
@@ -277,7 +278,10 @@
         "cmd/bbx-check:TestUnit", "internal/check/coverage:TestCheck",
         "internal/check/inventory:TestOmissions", "internal/check/merge:TestFinalCandidate",
         "internal/check/report:TestSummaryRejectedEvidence", "internal/check/suite:TestRaceToolMissing",
-        "tests/system:TestCommitThroughInstalledHooks"],
+        "internal/check/merge:TestParallelReplayKeepsOrder", "internal/check/merge:TestHistoryOutputFailures",
+        "internal/check/merge:TestMissingAndMisplacedReceipts", "cmd/bbx-check:TestReplayLimits",
+        "cmd/bbx-check:TestFrozenReplay", "cmd/bbx-check:TestReplayPrivateState",
+        "tests/system:TestCommitThroughInstalledHooks", "tests/system:TestParallelHistory"],
       "evidence": "正反例、逐包原始覆盖块及独立运行事件", "reject": "遗漏一个包仍报告全覆盖"
     },
     {

@@ -35,11 +35,15 @@ func (w workspace) history(rev string) error {
 		return w.commit(rev)
 	}
 	// Older trees have no policy or only a subset. Ignore working tree changes.
-	policy, err := w.git("show", "HEAD:"+policyFile)
-	if err != nil {
-		return fmt.Errorf("HEAD:%s: %w", policyFile, err)
+	head := "HEAD"
+	if w.task != nil {
+		head = w.task.rev.Head
 	}
-	return candidate.Check(w.root, w.env, rev, func(dir, tree, parent string) error {
+	policy, err := w.git("show", head+":"+policyFile)
+	if err != nil {
+		return fmt.Errorf("%s:%s: %w", head, policyFile, err)
+	}
+	return w.checkTree(rev, func(dir, tree, parent string) error {
 		fmt.Fprintf(w.out, "commit %s tree %s parent %s (登记清单前)\n", rev, tree, parent)
 		packages, err := inventory.List(dir, w.env)
 		if err != nil {
@@ -59,7 +63,11 @@ func (w workspace) history(rev string) error {
 func finalLayers() []string { return []string{"integration", "system", "race"} }
 
 func (w workspace) merge(base string) error {
-	return merge.Check(w.root, w.env, base, w.replay, func(rev string) error {
+	history, err := w.replayPlan()
+	if err != nil {
+		return err
+	}
+	return merge.Check(w.root, w.env, base, history, func(rev string) error {
 		return candidate.Check(w.root, w.env, rev, func(dir, tree, parent string) error {
 			fmt.Fprintf(w.out, "final %s tree %s parent %s\n", rev, tree, parent)
 			return w.full(dir, finalLayers(), catalog.CheckMerge)

@@ -2,6 +2,7 @@ package merge
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,15 @@ import (
 	"strings"
 	"testing"
 )
+
+// Adapt the original serial assertions without sharing mutable test state
+// between parallel visitors.
+func serial(visit func(string) error) History {
+	return History{Workers: 1, Output: io.Discard, Visit: func(rev Revision, w io.Writer) error {
+		io.WriteString(w, rev.ID)
+		return visit(rev.ID)
+	}}
+}
 
 type fixture struct {
 	t    *testing.T
@@ -64,7 +74,7 @@ func (r fixture) unexpected(rev string) error {
 
 func (r fixture) reject(base, diagnostic string) {
 	r.t.Helper()
-	err := Check(r.root, r.env, base, r.unexpected, r.unexpected)
+	err := Check(r.root, r.env, base, serial(r.unexpected), r.unexpected)
 	if err == nil || !strings.Contains(err.Error(), diagnostic) {
 		r.t.Fatalf("want %q, got %v", diagnostic, err)
 	}
@@ -91,13 +101,13 @@ func TestReplayMerge(t *testing.T) {
 	} {
 		var got []string
 		var final []string
-		err := Check(r.root, r.env, tc.base, func(rev string) error {
+		err := Check(r.root, r.env, tc.base, serial(func(rev string) error {
 			if len(final) != 0 {
 				t.Fatal("history after final")
 			}
 			got = append(got, rev)
 			return nil
-		}, func(rev string) error {
+		}), func(rev string) error {
 			final = append(final, rev)
 			return nil
 		})
@@ -120,12 +130,12 @@ func TestBrokenIntermediateCommit(t *testing.T) {
 	bad := r.commit("bad")
 	r.commit("fixed")
 	problem := errors.New("invalid input")
-	err := Check(r.root, r.env, base, func(rev string) error {
+	err := Check(r.root, r.env, base, serial(func(rev string) error {
 		if r.git("show", rev+":input") == "bad" {
 			return problem
 		}
 		return nil
-	}, r.unexpected)
+	}), r.unexpected)
 	if !errors.Is(err, problem) || !strings.Contains(err.Error(), bad) {
 		t.Fatalf("lost failure or commit ID: %v", err)
 	}
@@ -156,7 +166,7 @@ func TestRejectIncompleteHistory(t *testing.T) {
 
 func TestRejectInvalidRevision(t *testing.T) {
 	r := newRepo(t)
-	err := (repository{r.root, r.env}).replay(revisions{head: "missing"}, r.unexpected)
+	err := (repository{r.root, r.env}).replay(revisions{head: "missing"}, serial(r.unexpected))
 	if err == nil || !strings.Contains(err.Error(), "rev-list") {
 		t.Fatalf("expected failure listing history: %v", err)
 	}
@@ -185,7 +195,7 @@ func TestFinalCandidate(t *testing.T) {
 			r.commit("first")
 			r.git("branch", "target")
 			head := r.commit("last")
-			err := Check(r.root, r.env, "target", func(string) error { return nil }, func(rev string) error {
+			err := Check(r.root, r.env, "target", serial(func(string) error { return nil }), func(rev string) error {
 				if rev != head {
 					t.Fatalf("got %s, want %s", rev, head)
 				}

@@ -21,6 +21,7 @@ type workspace struct {
 	home string
 	env  []string
 	out  io.Writer
+	task *replayTask
 }
 
 func main() { launch(os.Args, os.Exit) }
@@ -53,13 +54,13 @@ func open(root string, out io.Writer) (workspace, error) {
 			return workspace{}, fmt.Errorf("需要仓内独立目录 %s (%v)", dir, err)
 		}
 	}
-	return workspace{root, home, []string{
+	return workspace{root: root, home: home, out: out, env: []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Join(home, "home"), "TMPDIR=" + tmp,
 		"GOCACHE=" + filepath.Join(home, "cache"), "GOMODCACHE=" + filepath.Join(home, "mod"),
 		"GOPATH=" + filepath.Join(home, "home", "go"),
 		"GOPROXY=off", "GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "CGO_ENABLED=0",
 		"GOFLAGS=-mod=readonly -buildvcs=false",
-	}, out}, nil
+	}}, nil
 }
 
 func run(root string, args []string, out io.Writer) error {

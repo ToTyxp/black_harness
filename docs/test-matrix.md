@@ -51,6 +51,7 @@ git grep -n '^func TestBBXMCPRuntime(' HEAD -- 'tests/system/*_test.go'
 | [审查门禁](../tests/system/bbx_review_gate_test.go)和[固定报告](../tests/system/bbx_review_runtime_test.go) | `TestBBXReviewGateFailure`、`TestBBXReviewRuntime` | 门禁拒绝时验测退出码、审查退出码、账本与未归档状态相符。传输成功但报告无效不得消耗有效轮次。通过后目标前进令旧证据过期。缺确认端口时必须拒绝且主干不动。 |
 | [发布回执](../tests/system/bbx_release_pipe_test.go) | `TestPublishedReleaseSurvivesClosedPipe` | 发布进程遇到真实断管时，核对已切换的三个指针、写回执失败诊断和退出码。该用例的冒烟对端是固定替身。 |
 | [钩子观测输入](../tests/system/bbx_observer_test.go) | `TestRuntimeHookObserverInput` | 只核 Go 生产者写出的事件身份、归属和重放字节。原版 Node 的读数、关联和只读校验另附。 |
+| [历史复验](../tests/system/check_history_test.go) | `TestParallelHistory` | 五笔提交中故意保留两类中间错误。核对每笔真实事件、独立报告、提交顺序和整体拒绝。超额配置应在开工前拒绝。 |
 | [工程检查器](../tests/system/check_test.go) | `TestCommitThroughInstalledHooks` | 在独立仓安装真实钩子，核对违规候选被拒、修复后提交成功和仓库状态。 |
 
 ### 需要另行验收的事项
@@ -108,6 +109,7 @@ git grep -n '^func TestBBXMCPRuntime(' HEAD -- 'tests/system/*_test.go'
 | 同组，账本、原语、端口和值对象 | `TestFactLedgerPortHandoff`、`TestLedgerBindingPersistence`、`TestRuntimeEnvGitWorktree`、`TestPathRulesFrozenOverlap` | `TestWorkerDeniedEvidence` | 绑定路径与消息须跨包往返。并发追加、断尾、索引损坏、重放和跨工作区隔离分别核对事件 ID、文件字节、统计和脱敏。定向检查 Unicode、符号链接与字节路径。 |
 | `repo-fences` 静态规则和套件认领 | `TestFast`、`TestPrimitiveOwnership`、`TestContractOwnership`、`TestBadRegistration` | `TestActivationNamedEntries`、`TestActivationSelectors` | 每条规则需要一个合规树和一个仅触发该规则的反例。登记文件、预期样本、包和入口必须同树。伪造登记、缺失用例、反向导入及错误目录均阻断。 |
 | 同组，提交路径、并行测试与诊断 | `TestAlternateIndex`、`TestMergeRejectsRepairedHistory`、`TestPackageIsolationAndFailureOrder`、`TestCommitThroughInstalledHooks` | `TestReplayMerge`、`TestRaceToolMissing` | 临时 Git 仓复现选择性暂存、坏中间提交、遗漏包、缓存、跳过及竞态工具缺失。确认首错、退出码和未覆盖块能回到原提交。 |
+| 同组，历史复验并发与隔离 | `TestFrozenReplay`、`internal/check/unit:TestBudgetLimits`、`TestParallelReplayKeepsOrder` | `TestConcurrentAffectedTrees`、`TestParallelHistory` | 任务按冻结首父和候选树确定影响范围。核对独立索引、临时目录、并发上限、损坏历史与候选移动。只有历史无缺漏且全部合格才验末树。真实历史的[串行与并行逐包对照](acceptance.md)另附两轮原始块与测试终态。 |
 
 ### 发布、总装和独立 Observer
 
