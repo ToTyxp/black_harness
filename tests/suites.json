@@ -61,7 +61,8 @@
       "trigger": "生产或测试代码改变", "scope": "禁止生产依赖测试、跳过与无运行结果，另审断言有效性",
       "required": ["cmd/bbx-check:TestMissingRaceTool", "internal/check/architecture:TestForbidden",
         "internal/check/report:TestCheckRejects", "internal/check/suite:TestRejectIncomplete",
-        "internal/check/unit:TestUnacceptableRun"],
+        "internal/check/unit:TestUnacceptableRun", "internal/check/unit:TestBudgetLimits",
+        "internal/check/unit:TestSharedProcessSuites", "internal/check/unit:TestIndependentRuns"],
       "evidence": "静态依赖和本轮测试事件", "reject": "空测试集冒充成功"
     },
     {

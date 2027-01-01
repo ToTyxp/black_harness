@@ -19,9 +19,27 @@ import (
 	"bbx-go/internal/check/report"
 )
 
+// Budget bounds package measurements across concurrent commits in one check.
+type Budget struct {
+	total     chan struct{}
+	perCommit int
+	suiteLock sync.Mutex
+}
+
+// NewBudget uses the positive limits selected by the caller.
+func NewBudget(total, perCommit int) *Budget {
+	return &Budget{total: make(chan struct{}, total), perCommit: perCommit}
+}
+
+// Run checks one candidate with an independent budget.
+func Run(root string, env []string, dir string, packages []inventory.Package, output io.Writer) error {
+	n := runtime.GOMAXPROCS(0)
+	return NewBudget(n, n).Run(root, env, dir, packages, output)
+}
+
 // Run requires absolute paths to the candidate root and a fresh evidence
 // directory. It forwards raw go test events even for unsuccessful packages.
-func Run(root string, env []string, dir string, packages []inventory.Package, output io.Writer) error {
+func (b *Budget) Run(root string, env []string, dir string, packages []inventory.Package, output io.Writer) error {
 	if len(packages) == 0 {
 		return errors.New("unit: empty package inventory")
 	}
@@ -31,16 +49,18 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 		err    error
 	}
 	results := make([]result, len(packages))
-	slots := make(chan struct{}, runtime.GOMAXPROCS(0))
+	slots := make(chan struct{}, b.perCommit)
 	var workers sync.WaitGroup
-	var suiteLock sync.Mutex
 	for i, pkg := range packages {
 		slots <- struct{}{}
 		workers.Go(func() {
+			// A queued process suite must leave the shared capacity available
+			// to unrelated packages in other commits.
 			if needsProcessLock(pkg.Path) {
-				suiteLock.Lock()
-				defer suiteLock.Unlock()
+				b.suiteLock.Lock()
+				defer b.suiteLock.Unlock()
 			}
+			b.total <- struct{}{}
 			dest := filepath.Join(dir, url.PathEscape(pkg.Path))
 			// Exclusive creation prevents a stale profile from satisfying this run.
 			err := os.Mkdir(dest, 0700)
@@ -48,6 +68,7 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 				err = runPackage(root, env, dest, pkg, &results[i].events)
 			}
 			results[i].err = err
+			<-b.total
 			<-slots
 		})
 	}
@@ -64,7 +85,7 @@ func Run(root string, env []string, dir string, packages []inventory.Package, ou
 }
 
 // These two process suites timed out during concurrent launches. Only
-// their measurements exclude one another within a single Run.
+// their measurements exclude one another within a single budget.
 func needsProcessLock(path string) bool {
 	return path == "bbx-go/assembly/release" || path == "bbx-go/boxes/codex_runner/daemon"
 }
