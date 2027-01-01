@@ -81,6 +81,8 @@ func TestRejectedTranscripts(t *testing.T) {
 	if err := os.WriteFile(name, []byte("a"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	must(t, os.Chmod(name, 0644))
+	requireLedgerMode(t, name, 0644)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +96,7 @@ func TestRejectedTranscripts(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
+	requireLedgerMode(t, name, 0600)
 	if err := checkRegular(root, "transcript", file, false); err == nil {
 		t.Fatal("closed file accepted")
 	}

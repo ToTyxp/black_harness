@@ -21,6 +21,8 @@ func TestLedgerPathChecks(t *testing.T) {
 	reject(t, withEvents(path, false, visit))
 	must(t, os.Remove(path))
 	must(t, os.Mkdir(path, 0755))
+	must(t, os.Chmod(path, 0755))
+	requireLedgerMode(t, path, 0755)
 	must(t, os.Mkdir(filepath.Join(path, lockName), 0700))
 	reject(t, withEvents(path, true, visit))
 	must(t, os.Remove(filepath.Join(path, lockName)))
@@ -40,10 +42,15 @@ func TestLedgerPathChecks(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(events, "missing")); !os.IsNotExist(err) {
 		t.Fatal("followed a symlink")
 	}
+	requireLedgerMode(t, path, 0700)
+}
+
+func requireLedgerMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
 	stat, err := os.Stat(path)
 	must(t, err)
-	if stat.Mode().Perm() != 0700 {
-		t.Fatal("expected private directory")
+	if got := stat.Mode().Perm(); got != want {
+		t.Fatalf("%s: permissions %04o, want %04o", path, got, want)
 	}
 }
 
