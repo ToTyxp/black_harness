@@ -51,7 +51,7 @@ func metadata(timeout int) map[string]object {
 	return map[string]object{
 		"plugin.json":                 {"name": runtimeBundle, "displayName": "BBX Runtime · 无头沙箱工兵底座", "version": "10.0.0", "description": "BBX V10 无头物理执行底座：三级 Git 工作树 OCC、临时检出副本验测、回环代理闭锁、常驻 Codex 热池、槽 2 单调安全守卫与追加事实账本。"},
 		"hooks.json":                  {"bbx-runtime-lifecycle": lifecycle},
-		"mcp_config.json":             {"mcpServers": object{mcp.ServerKey: object{"command": "${PLUGIN_ROOT}/bin/bbx-mcp", "args": []any{}, "timeoutSeconds": timeout}}},
+		"mcp_config.json":             {"mcpServers": object{mcp.ServerKey: object{"command": "/usr/bin/env", "args": []any{"${PLUGIN_ROOT}/bin/bbx-mcp"}, "timeoutSeconds": timeout}}},
 		"contracts/cli/contract.json": {"contract_version": grammar.ContractVersion, "bridge_handover": true},
 	}
 }

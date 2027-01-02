@@ -133,7 +133,9 @@ func TestReleaseContract(t *testing.T) {
 	config, err := readObject(rt + "/mcp_config.json")
 	check(t, err)
 	server := config["mcpServers"].(object)["bbx"].(object)
-	if plugin["version"] != f.Version || stop["timeout"] != f.HookTimeout || server["timeoutSeconds"] != f.HostTimeout || server["command"] != "${PLUGIN_ROOT}/bin/bbx-mcp" {
+	args, _ := server["args"].([]any)
+	if plugin["version"] != f.Version || stop["timeout"] != f.HookTimeout || server["timeoutSeconds"] != f.HostTimeout ||
+		server["command"] != "/usr/bin/env" || !slices.Equal(args, []any{"${PLUGIN_ROOT}/bin/bbx-mcp"}) {
 		t.Fatal(plugin, stop, server)
 	}
 	if other, err := BuildReleaseSnapshot(repo, releases, sha, false); err != nil || other != dir {
